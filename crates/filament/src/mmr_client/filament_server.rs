@@ -2461,12 +2461,27 @@ async fn wallet_send(
     Json(req): Json<SendRequest>,
 ) -> axum::response::Response {
     let (shard_id, amount_atoms) = (req.shard_id, req.amount_atoms);
-    // FIL-BEACON-1: `beacon: true` sends beacon coins; the tip is then the beacon's verified tip.
-    let tip_of = (!req.beacon).then_some(shard_id);
-    let Some(tip) = crate::mmr_client::escrow_api::local_tip(&*s.client.read().await, tip_of).await else {
-        let what = if req.beacon { "the beacon chain".to_string() } else { format!("shard {}", shard_id + 1) };
-        return (StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": format!("{what} not synced yet — a send needs its verified tip") }))).into_response();
+    // FIL-BEACON-1: `beacon: true` sends beacon coins; tip must be the thin verified height
+    // under `--thin-sync` (ChainState.tip stays at genesis and would stamp expiry=144).
+    let tip = if req.beacon {
+        let client = s.client.read().await;
+        let tip = client.beacon_tip_height().await;
+        let ready = tip > 0
+            || client.thin_beacon_slot().is_some()
+            || client.get_beacon_state().await.is_ok();
+        if !ready {
+            return (StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "the beacon chain not synced yet — a send needs its verified tip" }))).into_response();
+        }
+        tip
+    } else {
+        match crate::mmr_client::escrow_api::local_tip(&*s.client.read().await, Some(shard_id)).await {
+            Some(t) => t,
+            None => {
+                return (StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({ "error": format!("shard {} not synced yet — a send needs its verified tip", shard_id + 1) }))).into_response();
+            }
+        }
     };
     let wallet = sel_wallet.read().await;
     match wallet.submit_transaction(&req, tip).await {
