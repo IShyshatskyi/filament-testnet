@@ -148,6 +148,9 @@ is proved inside that block (`bind_payment`). The invoice carries an `assurance`
 | `keystone_quorum` | Dynamic shard: depth from a Keystone tip quorum, payment proved by a quorum of Keystones. |
 | `keystone_tip` | Thin sync off: depth from Keystone-reported tips, no payment proof. Weakest. |
 
+Tip-divergence escalation (when Keystones disagree) uses a separate outcome language —
+**pow-checked / weight-checked** — not these `assurance` labels.
+
 ---
 
 ## 5. Networks and genesis
@@ -160,11 +163,11 @@ preset and for the checked-in genesis files.
 | Network | Chains at genesis | Start difficulty | Target ceiling | Note |
 |---|---|---|---|---|
 | `mainnet` | 3 | 128 | 2^212 | ASIC |
-| `testnet1` | 3 | 128 | 2^244 | CPU, historical (2^240 before Nov 18, 2026) |
-| `testnet2` | 15 (s = 4) | 512 | 2^244 | CPU, the announced community network (2^240 before Nov 18, 2026) |
-| `testnet3` | 3 | 128 | 2^216 | ASIC |
-| `devnet` | 3 | 128 | 2^244 | Local; epochs of 256 blocks (2^240 and 4,096 before Nov 17, 2026). The name does not identify one chain: any soak genesis runs as `devnet`. |
-| `testnet-stress` | 3 | 128 | 2^244 | Epochs of 256 blocks; genesis hash pinned in the preset (2^240 before Nov 18, 2026). |
+| `testnet1` | 3 | 128 | 2^248 | CPU, historical (2^240 before Nov 29, 2026) |
+| `testnet2` | 15 (s = 4) | 512 | 2^248 | CPU, the announced community network (2^240 before Nov 29, 2026) |
+| `testnet3` | 63 | 2048 | 2^248 | CPU (live); ASIC profile postponed at 2^224 |
+| `devnet` | 3 | 128 | 2^244 | Local; epochs of 256 blocks (preset changed in PR #389; 2^240 and 4,096 before). The name does not identify one chain: any soak genesis runs as `devnet`. |
+| `testnet-stress` | 3 | 128 | 2^248 | Epochs of 256 blocks; genesis hash pinned in the preset (ceiling 2^244 before Nov 29, 2026). |
 
 For anything but a stock preset, pass the genesis file (`--genesis-file`, or `--genesis`):
 `MultiChainClient::init_from_genesis_file`. A file that does not load stops startup.
@@ -236,7 +239,7 @@ Settings persist in the data directory, and flags override only what they set.
 
 **HTTP API** on `127.0.0.1:7380` (loopback only). Groups: `/health`;
 `/sync/{status,trust,proof-latency}`; `/chain/{all,beacon,shard/{id}}`; `/peers`; `POST /proofs/verify` (positional: `{shard_id, height, output_idx, recipient?, amount_atoms?}`; a txid alone is refused, since proofs are positional; the reply carries `assurance` = `verified_chain` or `keystone_quorum`, the named checks and the reason);
-`/events` (SSE); `/config`, `/logs`, `/notifications`;
+`/events` (SSE); `/config`, `/logs`, `/notifications`; `/accounts/…`;
 `/wallet/{address,balance,utxos,history,fee,send,sign,sign-message,broadcast}`;
 `/invoice/{create,list,parse,{id},{id}/cancel,{id}/hints}`; `/contacts`; `/escrow/…`;
 `/f2f/{pubkey,messages,send}`. The wallet routes are experimental on testnet. Keep a Keystone's
@@ -257,14 +260,25 @@ wallet port off the public internet.
 A browser extension must be listed before it can send or change anything, and the wallet UI must be
 served from a local web server, not opened as a file.
 
+**`/sync/trust` (F2).** `connected` / `trusted` only count peers that have **answered** a real
+request (`PeerConnection.reached`). Startup peer discovery may still merge guessed Keystone REST
+URLs into the poll list, but those entries are **not** inserted into the trust set until a summary
+(or equivalent) succeeds. A never-reached discovery host therefore cannot satisfy
+`min_peers_for_trust`.
+
+**`keystone_quorum`.** Invoice confirmation under `assurance = keystone_quorum` counts only
+Keystones that return a successful payment proof over HTTP. An unreachable discovery URL cannot
+contribute to that quorum (failed fetches are skipped), so it also cannot inflate
+`keystone_quorum` assurance.
+
 **Beacon coins and several accounts.** One address holds shard coins and beacon coins; the wallet tracks both
 (`beacon_confirmed` / `beacon_unconfirmed` in `/wallet/balance`). `/wallet/send`, `/wallet/sign` and
 `/wallet/broadcast` take `"beacon": true` to spend beacon coins: the transaction is signed for chain id 0 and
 posted to the Keystone's `/mempool/submit/beacon`. Besides the account the process starts with (`main`), the client
 can hold more accounts, each with its own address and key (encrypted with its own password) or watch-only:
 `/accounts` (list, create), `/accounts/{import,watch}`, `/accounts/{id}/{unlock,lock,rename,backup}`,
-`DELETE /accounts/{id}?confirm=yes`; the wallet routes take `?account=<id>`. Like the rest of the wallet routes,
-these are experimental on testnet.
+`DELETE /accounts/{id}?confirm=yes`; the wallet routes take `?account=<id>` (or the header `x-filament-account`).
+Like the rest of the wallet routes, these are experimental on testnet.
 
 ---
 

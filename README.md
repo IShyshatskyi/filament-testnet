@@ -11,7 +11,7 @@ full nodes before it believes anything. Full nodes (**Keystone**) serve data; Fi
 This repository is the public **test-network** packaging. It is experimental and unaudited:
 read [DISCLAIMER.md](DISCLAIMER.md) before use. Cargo package and binary: **`filament`**.
 
-**Website:** [Filament-testnet on hcrn.net](https://hcrn.net/Filament_Testnet.html) · [HCRN home](https://hcrn.net/)
+**Website:** [Filament-testnet on hcrn.net](https://hcrn.net/Filament_Testnet.html) · [Test networks and hub](https://hcrn.net/Testnet.html) · [HCRN home](https://hcrn.net/)
 
 ## What it verifies
 
@@ -115,14 +115,18 @@ header forever.
 
 ## Networks
 
-| Network | Chains | Note |
+| Network | Chains at genesis | Note |
 |---|---|---|
 | `testnet2` | 15 | The announced community network (CPU mining) |
-| `testnet3` | 3 | ASIC-oriented |
+| `testnet3` | 63 | CPU mining; the ASIC profile is postponed |
 | `testnet1` | 3 | Historical |
 | `testnet-stress` | 3 | Short-lived load-test network |
 | `devnet` | 3 | Local development |
 | `mainnet` | 3 | Not launched |
+
+Start difficulty, target ceilings and the epoch lengths of each preset are in
+[docs/reference.md](docs/reference.md), section 5. The preset names are not a promise that a chain
+is running: test networks are short-lived and start fresh.
 
 `--network` must match the chain your Keystone serves. A mismatch appears as
 `Invalid chain summary proof`. For a local or custom chain, pass its genesis file with
@@ -130,6 +134,18 @@ header forever.
 
 There is **no always-on public Keystone** right now. Point Filament at one you run, or one whose
 operator gave you its URL, and check it first: `curl -s http://KEYSTONE_HOST:8080/health`.
+
+## Download
+
+Testnet builds are published as [GitHub Releases](https://github.com/IShyshatskyi/filament-testnet/releases)
+(marked pre-release). **This is testnet software and it may have bugs**: read [DISCLAIMER.md](DISCLAIMER.md) first, and
+never use a key that holds anything of value.
+
+* **Linux x86_64** (glibc 2.35 or newer): a tarball and `SHA256SUMS`. Check it before running:
+  `sha256sum -c SHA256SUMS`.
+* **macOS and Windows:** no binary yet; build from source as below.
+
+Each release says which commit it was built from.
 
 ## Quick start
 
@@ -155,6 +171,9 @@ curl -s http://127.0.0.1:7380/sync/status      # phase: synced, tip_height > 0
 
 Notes:
 
+* Always pass `--network`. The default is `testnet1`, and a mismatch with your Keystone shows up as
+  `Invalid chain summary proof` or `Wrong network`. `--version` and `--help` are not handled
+  separately: they start the client.
 * Two Keystones give a quorum. With one, add `--allow-single-keystone` and accept the weaker trust.
 * `--thin-sync` is off by default until it has run against a live fleet. Without it Filament polls the
   older, much larger chain summary.
@@ -166,6 +185,8 @@ Notes:
 * Path-2 P2P (push notifications of payments) is on unless you pass `--disable-p2p`. The Keystone's
   node P2P port is usually 18334 (`--keystone-p2p-port`). Check a node with
   `./scripts/p2p_handshake_probe.sh HOST:18334 testnet2`.
+* The test-network hub signs you in with your Filament address. The local API lets the hub's origin call
+  `GET /wallet/address` and `POST /wallet/sign-message` only; everything else stays closed to it.
 
 The full flag list is in [docs/reference.md](docs/reference.md), section 7.
 
