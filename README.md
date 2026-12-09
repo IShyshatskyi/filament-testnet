@@ -141,9 +141,10 @@ Testnet builds are published as [GitHub Releases](https://github.com/IShyshatsky
 (marked pre-release). **This is testnet software and it may have bugs**: read [DISCLAIMER.md](DISCLAIMER.md) first, and
 never use a key that holds anything of value.
 
-* **Linux x86_64** (glibc 2.35 or newer): a tarball and `SHA256SUMS`. Check it before running:
-  `sha256sum -c SHA256SUMS`.
-* **macOS and Windows:** no binary yet; build from source as below.
+* **Linux x86_64** (glibc 2.35 or newer), **Linux aarch64**, **Android aarch64** (Termux) and **Windows x86_64**: one
+  tarball each, with `SHA256SUMS`. Check the one you downloaded before running it:
+  `sha256sum -c --ignore-missing SHA256SUMS`.
+* **macOS:** no binary yet; build from source as below.
 
 Each release says which commit it was built from.
 
@@ -186,7 +187,9 @@ Notes:
   node P2P port is usually 18334 (`--keystone-p2p-port`). Check a node with
   `./scripts/p2p_handshake_probe.sh HOST:18334 testnet2`.
 * The test-network hub signs you in with your Filament address. The local API lets the hub's origin call
-  `GET /wallet/address` and `POST /wallet/sign-message` only; everything else stays closed to it.
+  `GET /wallet/address` and `POST /wallet/sign-message` only; everything else stays closed to it. The hub is
+  `https://portal.hcrn.net`. Builds up to `testnet-2026-12-04` still expect the hub's old address: start them with
+  `FILAMENT_PORTAL_ORIGINS=https://portal.hcrn.net`.
 
 The full flag list is in [docs/reference.md](docs/reference.md), section 7.
 

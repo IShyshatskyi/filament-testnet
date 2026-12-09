@@ -253,7 +253,7 @@ wallet port off the public internet.
 | A program on this machine (no `Origin` header) | Everything |
 | A page served from `localhost`, `127.0.0.1` or `[::1]`, such as the wallet UI | Everything |
 | An origin listed in `FILAMENT_ALLOWED_ORIGINS` (comma-separated), such as `chrome-extension://<id>` | Everything |
-| The testnet portal: `https://hcrn-portal.netlify.app`, or the list in `FILAMENT_PORTAL_ORIGINS` (empty means none) | `GET /wallet/address` and `POST /wallet/sign-message` only |
+| The testnet portal: `https://portal.hcrn.net`, or the list in `FILAMENT_PORTAL_ORIGINS` (empty means none) | `GET /wallet/address` and `POST /wallet/sign-message` only |
 | Any other web origin, including `null` (a page opened from a file) | Nothing (`403`) |
 | Any request whose `Host` is not a loopback name (DNS rebinding) | Nothing (`403`) |
 

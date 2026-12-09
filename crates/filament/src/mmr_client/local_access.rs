@@ -37,7 +37,7 @@ use serde_json::json;
 use tower_http::cors::{AllowHeaders, AllowMethods, AllowOrigin, CorsLayer};
 
 /// The hosted testnet portal, allowed to sign in with this wallet unless configured otherwise.
-pub const DEFAULT_PORTAL_ORIGIN: &str = "https://hcrn-portal.netlify.app";
+pub const DEFAULT_PORTAL_ORIGIN: &str = "https://portal.hcrn.net";
 
 /// The only requests a portal origin may make.
 const PORTAL_ROUTES: [(Method, &str); 2] = [
@@ -263,8 +263,8 @@ mod tests {
             "http://localhost.evil.example",
             "file://",
             "chrome-extension://abcdefgh",
-            "https://hcrn-portal.netlify.app.evil.example",
-            "http://hcrn-portal.netlify.app",
+            "https://portal.hcrn.net.evil.example",
+            "http://portal.hcrn.net",
         ] {
             for (method, path) in [
                 (Method::POST, "/wallet/send"),
