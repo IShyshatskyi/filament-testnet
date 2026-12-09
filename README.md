@@ -189,7 +189,7 @@ Notes:
 * The test-network hub signs you in with your Filament address. The local API lets the hub's origin call
   `GET /wallet/address` and `POST /wallet/sign-message` only; everything else stays closed to it. The hub is
   `https://portal.hcrn.net`. Builds up to `testnet-2026-12-04` still expect the hub's old address: start them with
-  `FILAMENT_PORTAL_ORIGINS=https://portal.hcrn.net`.
+  `FILAMENT_PORTAL_ORIGINS=https://portal.hcrn.net`. `testnet-2026-12-09` and later builds accept it by default.
 
 The full flag list is in [docs/reference.md](docs/reference.md), section 7.
 
