@@ -87,6 +87,7 @@ pub use mmr_client::filament_wallet::{
     FilamentWallet,
     SendRequest,
     SendResponse,
+    SpentOutpoint,
     TxHistoryEntry,
     UtxoEntry,
     ATOMS_PER_COIN,

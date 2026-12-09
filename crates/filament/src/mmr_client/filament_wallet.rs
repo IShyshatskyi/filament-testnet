@@ -77,12 +77,15 @@ pub struct UtxoEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TxHistoryEntry {
     pub id: u64,
+    /// Empty for indexer-sourced rows (no txid index — F-IDX-1). Prefer
+    /// [`Self::outpoint_label`] / `output_created_height`+`output_idx`.
     pub txid: String,
     #[serde(rename = "type")]
     pub kind: String,     // "receive" | "send" | "coinbase"
     pub value: f64,       // coins (negative = outgoing)
     pub from: String,
     pub to: String,
+    /// Event height: create height for receive, spend-block height for send.
     pub height: Option<u32>,
     pub confirmations: u32,
     pub fee: f64,
@@ -91,6 +94,32 @@ pub struct TxHistoryEntry {
     #[serde(default)]
     pub beacon: bool,
     pub ts_ms: u64,
+    /// Outpoint identity from Eratosthenes history (Anti-Patterns #13 / F-IDX-1).
+    /// For receives this equals `height`; for spends it is the created height of
+    /// the spent output (not the spend-block height).
+    #[serde(default)]
+    pub output_created_height: Option<u32>,
+    #[serde(default)]
+    pub output_idx: Option<u16>,
+}
+
+impl TxHistoryEntry {
+    /// Stable outpoint label `shard|h:idx` (or `beacon|h:idx`). Empty when
+    /// positional fields are missing (legacy / pending rows).
+    pub fn outpoint_label(&self) -> Option<String> {
+        let h = self.output_created_height?;
+        let i = self.output_idx?;
+        Some(if self.beacon {
+            format!("beacon|{h}:{i}")
+        } else {
+            format!("s{}|{h}:{i}", self.shard_id)
+        })
+    }
+
+    /// True when this history row names the same outpoint as `(created_height, idx)`.
+    pub fn is_outpoint(&self, created_height: u32, output_idx: u16) -> bool {
+        self.output_created_height == Some(created_height) && self.output_idx == Some(output_idx)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -144,10 +173,29 @@ impl SendRequest {
     }
 }
 
+/// One spent input of a locally-built send (F-IDX-1): matches indexer history
+/// spend rows by `(output_created_height, output_idx)`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SpentOutpoint {
+    pub height: u32,
+    pub output_idx: u16,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SendResponse {
     pub txid: String,
     pub status: String,
+    /// Full wire encoding (`serialize_with_witnesses` hex). Needed for Eratosthenes
+    /// `POST /tx/status` (F-IDX-2); `/wallet/send` used to return only the txid.
+    pub tx_hex: String,
+    /// Chain the transaction was submitted on (echoed for stage / soak callers).
+    #[serde(default)]
+    pub shard_id: u16,
+    #[serde(default)]
+    pub beacon: bool,
+    /// Inputs this send spent — used to match indexer history without a txid (F-IDX-1).
+    #[serde(default)]
+    pub spent_outpoints: Vec<SpentOutpoint>,
 }
 
 // ── FilamentWallet ────────────────────────────────────────────────────────────
@@ -177,6 +225,12 @@ pub struct FilamentWallet {
     /// queries out to, rather than trusting a single configured node.
     /// Populated from `FilamentNodeConfig::all_keystone_endpoints()`.
     keystone_endpoints: Vec<String>,
+    /// Keystone REST endpoints that peer discovery (peer cache, manual peers, DNS seeds, built-in seeds)
+    /// produced and that have not answered a sync round yet. The REST URL of such a peer is a guess
+    /// (its P2P host plus the default REST port). The wallet sends nothing to them (no fee query, no
+    /// signed transaction) until [`Self::promote_reached_keystone_endpoints`] moves them into
+    /// `keystone_endpoints`. Operator-configured endpoints never wait here.
+    unreached_endpoints: Vec<String>,
     /// Eratosthenes endpoints the wallet's UTXOs and history are read from
     /// (`/explorer/*`; Keystone has no address index). FIL-REFRESH-1.
     indexer_endpoints: Vec<String>,
@@ -275,9 +329,19 @@ async fn fetch_indexer_wallet(
                 let atoms = h.get("value").and_then(|x| x.as_u64()).unwrap_or(0) as f64 / ATOMS_PER_COIN;
                 let spend = h.get("kind").and_then(|x| x.as_str()) == Some("spend");
                 let tip = tips.get(&(beacon, shard_id)).copied();
+                // F-IDX-1: keep the positional outpoint; the indexer has no txid.
+                let output_created_height = h
+                    .get("output_created_height")
+                    .and_then(|x| x.as_u64())
+                    .map(|x| x as u32)
+                    .or(if spend { None } else { height });
+                let output_idx = h
+                    .get("output_idx")
+                    .and_then(|x| x.as_u64())
+                    .map(|x| x as u16);
                 history.push(TxHistoryEntry {
                     id: i as u64,
-                    txid: String::new(), // the indexer keeps no txid
+                    txid: String::new(),
                     kind: if spend { "send".into() } else { "receive".into() },
                     value: if spend { -atoms } else { atoms },
                     from: if spend { addr.to_string() } else { String::new() },
@@ -288,6 +352,8 @@ async fn fetch_indexer_wallet(
                     shard_id,
                     beacon,
                     ts_ms: 0,
+                    output_created_height,
+                    output_idx,
                 });
             }
         }
@@ -312,6 +378,7 @@ impl FilamentWallet {
             utxos: Vec::new(),
             history: Vec::new(),
             keystone_endpoints: keystone_endpoint.into_iter().collect(),
+            unreached_endpoints: Vec::new(),
             indexer_endpoints: Vec::new(),
             indexer_balance: None,
             #[cfg(feature = "full-node")]
@@ -387,7 +454,34 @@ impl FilamentWallet {
     /// MNT-7: set the full list of Keystone REST endpoints this wallet fans
     /// queries out to. See `FilamentNodeConfig::all_keystone_endpoints()`.
     pub fn set_keystone_endpoints(&mut self, eps: Vec<String>) {
+        self.unreached_endpoints.retain(|u| !eps.contains(u));
         self.keystone_endpoints = eps;
+    }
+
+    /// Endpoints that discovery produced and that have never answered. They are held back from every
+    /// wallet request until a sync round has been answered by them (see `unreached_endpoints`).
+    /// Endpoints already in the usable list are ignored.
+    pub fn set_discovered_keystone_endpoints(&mut self, eps: Vec<String>) {
+        self.unreached_endpoints =
+            eps.into_iter().filter(|e| !self.keystone_endpoints.contains(e)).collect();
+    }
+
+    /// Discovered endpoints still waiting for a first answer.
+    pub fn unreached_keystone_endpoints(&self) -> &[String] { &self.unreached_endpoints }
+
+    /// Move every held-back endpoint for which `has_answered(endpoint)` is true into the usable list
+    /// (appended, so configured endpoints keep their priority). Returns how many were promoted.
+    pub fn promote_reached_keystone_endpoints(&mut self, has_answered: impl Fn(&str) -> bool) -> usize {
+        let (reached, waiting): (Vec<String>, Vec<String>) =
+            std::mem::take(&mut self.unreached_endpoints).into_iter().partition(|e| has_answered(e));
+        self.unreached_endpoints = waiting;
+        let n = reached.len();
+        for e in reached {
+            if !self.keystone_endpoints.contains(&e) {
+                self.keystone_endpoints.push(e);
+            }
+        }
+        n
     }
 
     /// The configured Keystone REST endpoints, in priority order.
@@ -705,15 +799,32 @@ impl FilamentWallet {
         let (mut tx, witnesses) = self.build_signed_transaction_with_key(req, &selected, &key, current_height)?;
         tx.witnesses = witnesses;
         let txid = hex::encode(tx.txid(req.chain_id()).0);
+        let spent_outpoints: Vec<SpentOutpoint> = tx
+            .inputs
+            .iter()
+            .map(|i| SpentOutpoint {
+                height: i.prev_height,
+                output_idx: i.prev_output_idx,
+            })
+            .collect();
+        let bytes = tx.serialize_with_witnesses();
+        let tx_hex = hex::encode(&bytes);
         let answer = crate::mmr_client::keystone_submit::submit_raw_tx(
             &self.http,
             &self.keystone_endpoints,
             (!req.beacon).then_some(req.shard_id),
-            tx.serialize_with_witnesses(),
+            bytes,
         )
         .await?;
         let status = answer.get("status").and_then(|v| v.as_str()).unwrap_or("accepted").to_string();
-        Ok(SendResponse { txid, status })
+        Ok(SendResponse {
+            txid,
+            status,
+            tx_hex,
+            shard_id: req.shard_id,
+            beacon: req.beacon,
+            spent_outpoints,
+        })
     }
 
     #[cfg(not(feature = "full-node"))]
@@ -950,6 +1061,22 @@ mod indexer_refresh_tests {
         assert_eq!((h[0].kind.as_str(), h[1].kind.as_str()), ("receive", "send"));
         assert!((h[1].value + 0.5).abs() < 1e-12);
         assert_eq!(h[1].confirmations, 11);
+        // F-IDX-1: positional outpoint kept from the indexer (txid stays empty).
+        assert!(h[0].txid.is_empty() && h[1].txid.is_empty());
+        assert_eq!(
+            (h[0].output_created_height, h[0].output_idx),
+            (Some(100), Some(0)),
+            "receive outpoint"
+        );
+        assert_eq!(
+            (h[1].output_created_height, h[1].output_idx),
+            (Some(90), Some(1)),
+            "spend names the created height of the spent output, not the spend block"
+        );
+        assert_eq!(h[0].outpoint_label().as_deref(), Some("s2|100:0"));
+        assert_eq!(h[1].outpoint_label().as_deref(), Some("s2|90:1"));
+        assert!(h[1].is_outpoint(90, 1));
+        assert!(!h[1].is_outpoint(110, 1));
         let b = w.balance();
         assert_eq!((b.source.as_str(), b.too_many_outputs), ("indexer", false));
         assert!((b.confirmed - 1.75).abs() < 1e-12, "shard rows of /explorer/balance");
@@ -982,5 +1109,70 @@ mod indexer_refresh_tests {
         assert!(b.too_many_outputs);
         assert_eq!(b.source, "utxos");
         assert!((b.confirmed - 1.0).abs() < 1e-12);
+    }
+}
+
+#[cfg(all(test, feature = "full-node"))]
+mod endpoint_gate_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    /// A listener that counts every connection it accepts and closes it at once.
+    async fn counting_listener() -> (String, Arc<AtomicUsize>) {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let h = Arc::clone(&hits);
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = l.accept().await {
+                h.fetch_add(1, Ordering::SeqCst);
+                drop(sock);
+            }
+        });
+        (url, hits)
+    }
+
+    /// Review finding (Nov 26, 2026): an endpoint that peer discovery guessed (a P2P host with the default
+    /// REST port) received wallet requests before it had ever answered. It must receive none until a sync
+    /// round has been answered by it.
+    #[tokio::test]
+    async fn a_discovered_endpoint_gets_no_wallet_request_until_it_has_answered() {
+        let (url, hits) = counting_listener().await;
+        let mut w = FilamentWallet::new("addr".into(), None);
+        w.set_keystone_endpoints(Vec::new());
+        w.set_discovered_keystone_endpoints(vec![url.clone()]);
+        assert_eq!(w.unreached_keystone_endpoints(), [url.clone()]);
+
+        // Fee query: no usable endpoint, so the TX-12 floor answers and nothing is sent.
+        let fee = w.estimate_fee(250).await;
+        assert_eq!(fee.source, "fallback_tx12");
+        // A signed-transaction submit has no endpoint to try either.
+        let r = crate::mmr_client::keystone_submit::submit_raw_tx(&w.http, w.keystone_endpoints(), Some(0), vec![0u8; 8]).await;
+        assert!(r.is_err());
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "an endpoint that never answered must not be contacted");
+
+        // Once a sync round was answered by it, it is used.
+        let n = w.promote_reached_keystone_endpoints(|e| e == url);
+        assert_eq!(n, 1);
+        assert!(w.unreached_keystone_endpoints().is_empty());
+        let _ = w.estimate_fee(250).await;
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert!(hits.load(Ordering::SeqCst) >= 1, "after it answered a round the wallet uses it");
+    }
+
+    /// Operator-configured endpoints are never held back, and a discovered duplicate of one is dropped.
+    #[test]
+    fn configured_endpoints_are_used_at_once_and_duplicates_are_not_held() {
+        let mut w = FilamentWallet::new("addr".into(), None);
+        w.set_keystone_endpoints(vec!["http://k1:1".into()]);
+        w.set_discovered_keystone_endpoints(vec!["http://k1:1".into(), "http://guess:7379".into()]);
+        assert_eq!(w.keystone_endpoints(), ["http://k1:1".to_string()]);
+        assert_eq!(w.unreached_keystone_endpoints(), ["http://guess:7379".to_string()]);
+        // Nothing answered: nothing moves. Configured order is kept when one is promoted.
+        assert_eq!(w.promote_reached_keystone_endpoints(|_| false), 0);
+        assert_eq!(w.promote_reached_keystone_endpoints(|e| e == "http://guess:7379"), 1);
+        assert_eq!(w.keystone_endpoints(), ["http://k1:1".to_string(), "http://guess:7379".to_string()]);
     }
 }

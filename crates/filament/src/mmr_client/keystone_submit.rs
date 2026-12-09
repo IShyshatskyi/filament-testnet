@@ -154,9 +154,13 @@ mod tests {
         let req = SendRequest { to: "77".repeat(32), amount_atoms: 100_000_000, fee_atoms: 10_000, shard_id: 0, beacon: false };
         let resp = wallet.submit_transaction(&req, 50).await.unwrap();
         assert_eq!(resp.status, "accepted");
+        assert!(!resp.tx_hex.is_empty(), "F-IDX-2: send keeps the signed record");
+        assert_eq!(resp.shard_id, 0);
+        assert!(!resp.beacon);
 
         let (shard, bytes) = seen.lock().unwrap()[0].clone();
         assert_eq!(shard, Some(0));
+        assert_eq!(resp.tx_hex, hex::encode(&bytes));
         let tx = Transaction::deserialize_with_witnesses(&bytes).unwrap();
         assert_eq!(resp.txid, hex::encode(tx.txid(shard_chain_id(0)).0));
         let mut spent: Vec<(u32, u16)> = tx.inputs.iter().map(|i| (i.prev_height, i.prev_output_idx)).collect();
@@ -190,6 +194,8 @@ mod tests {
         assert_eq!(req.chain_id(), network_common::transaction::BEACON_CHAIN_ID);
         let resp = wallet.submit_transaction(&req, 900).await.unwrap();
         assert_eq!(resp.status, "accepted");
+        assert_eq!(resp.tx_hex, hex::encode(&seen.lock().unwrap()[0].1));
+        assert!(resp.beacon);
 
         let (route, bytes) = seen.lock().unwrap()[0].clone();
         assert_eq!(route, None, "the beacon route");

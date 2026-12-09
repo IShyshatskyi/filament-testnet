@@ -93,9 +93,15 @@ impl ShardThin {
 
     /// Thin sync follows this shard (confirmations come from its verified chain). `false` for a
     /// shard that cannot be followed, or whose activation no verified epoch record has shown yet
-    /// (DYN-1): those use the Keystone-quorum rule, labelled lower assurance.
+    /// (DYN-1). Not-open (`awaiting_activation`) must **not** fall back to `keystone_quorum`
+    /// (T-CS1 F-4); only an open-but-unfollowed shard may use that lower assurance.
     pub fn followable(&self) -> bool {
         !matches!(self.note, Some("unsupported_dynamic_shard") | Some("awaiting_activation"))
+    }
+
+    /// Verified rules say this shard is not open yet (no trusted count / activation).
+    pub fn not_open(&self) -> bool {
+        self.note == Some("awaiting_activation")
     }
 }
 

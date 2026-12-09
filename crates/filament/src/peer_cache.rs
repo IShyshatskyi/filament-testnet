@@ -114,6 +114,24 @@ impl PeerCache {
         self.save_all(&entries);
     }
 
+    /// Remove every entry whose host is under the retired seed domain
+    /// (`shishanet.io`). Returns how many entries were dropped. F2: older
+    /// builds may have cached those hosts; filtering at resolve time alone
+    /// left them on disk.
+    pub fn purge_retired_seed_hosts(&self) -> usize {
+        let before = self.load_all();
+        let after: Vec<PeerEntry> = before
+            .iter()
+            .filter(|e| !crate::seeds::is_retired_seed_host(&e.host))
+            .cloned()
+            .collect();
+        let removed = before.len().saturating_sub(after.len());
+        if removed > 0 {
+            self.save_all(&after);
+        }
+        removed
+    }
+
     /// Total number of cached entries (including stale ones).
     pub fn len(&self) -> usize {
         self.load_all().len()
@@ -177,6 +195,16 @@ mod tests {
         cache.mark_seen("node.example.com", 8333);
         cache.mark_seen("node.example.com", 8333); // second call — update, not duplicate
         assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn purge_retired_seed_hosts_removes_shishanet_io() {
+        let (_dir, cache) = tmp_cache();
+        cache.mark_seen("seed1.shishanet.io", 8333);
+        cache.mark_seen("keep.example.com", 8333);
+        assert_eq!(cache.purge_retired_seed_hosts(), 1);
+        let live = cache.live_peers();
+        assert_eq!(live, vec![("keep.example.com".into(), 8333)]);
     }
 
     #[test]

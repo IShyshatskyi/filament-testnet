@@ -49,12 +49,12 @@ bitcoin_anchor_timestamp = 1704067200
 
 [testnet3]
 network_id = "testnet3"
-genesis_hash = "d6180680892cf1da0266435ace905c2a35a21882791e4be45c66497c03000080"
+genesis_hash = "890e602cec499739008437abb495e5e41c099c4b7d38ef8c360661c203000800"
 genesis_height = 0
 genesis_timestamp = 1704067200
-genesis_difficulty = 128
-genesis_bits = 0x03000080
-genesis_mmr_root = "a6f37195b0c98ff3d8382770fc25c57129aa6a965a73c87d0adbb54e03000080"
+genesis_difficulty = 2048
+genesis_bits = 0x03000800
+genesis_mmr_root = "26800849cdb359cdb2751edb059ac798bb4271891866019d38fbd0a703000800"
 bitcoin_anchor_hash = "29d5d423d7cb7ea3ee94452d610acb9313a38ff9fd5200000000000000000000"
 bitcoin_anchor_height = 935091
 bitcoin_anchor_timestamp = 1704067200

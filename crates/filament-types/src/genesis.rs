@@ -37,17 +37,24 @@ pub mod bitcoin_anchors {
 
 pub const SHARD_CALIBRATION_CONSTANT: u64 = 16;
 
-/// CPU-oriented initial target ceiling, 2^244 (`devnet`, `testnet1`, `testnet2`, `testnet-stress`;
-/// 2^240 before Nov 18, 2026). Pinned against the node by `tests/vectors/consensus_v1.json`.
+/// CPU-oriented initial target ceiling for named testnets, 2^248 (byte[0]=1).
+/// Shared by `testnet1` / `testnet2` / `testnet3` / `testnet-stress` since Nov 29, 2026
+/// (was 2^244). Pinned against the node by `tests/vectors/consensus_v1.json`.
 pub const GENESIS_MAX_TARGET_CPU: [u8; 32] = {
+    let mut t = [0u8; 32];
+    t[0] = 0x01;
+    t
+};
+/// `devnet`'s initial target ceiling, 2^244 (byte[1]=0x10). Kept separate from named-testnet CPU.
+pub const GENESIS_MAX_TARGET_DEVNET: [u8; 32] = {
     let mut t = [0u8; 32];
     t[1] = 0x10;
     t
 };
-/// `testnet3`'s ASIC-oriented initial target ceiling, 2^216.
+/// Postponed ASIC-profile ceiling for wide testnets, 2^224 (byte[3]=1). Live `testnet3` uses CPU.
 pub const GENESIS_MAX_TARGET_TESTNET3: [u8; 32] = {
     let mut t = [0u8; 32];
-    t[4] = 0x01;
+    t[3] = 0x01;
     t
 };
 /// `mainnet`'s initial target ceiling, 2^212.
@@ -56,6 +63,8 @@ pub const GENESIS_MAX_TARGET_ASIC: [u8; 32] = {
     t[5] = 0x10;
     t
 };
+/// Compact rBits of the live `testnet3` starting difficulty (D = 2048).
+pub const GENESIS_TESTNET3_BITS: u32 = 0x0300_0800;
 
 /// Shard-expansion parameters of a genesis (the slice a light client needs). Defaults are the
 /// node's: 3 chains at s = 2, a 5/8 vote, one quarter step, 16 blocks of activation delay.
@@ -272,16 +281,19 @@ impl BeaconGenesisConfig {
     pub fn testnet1() -> Self {
         Self::preset(
             NetworkId::Testnet1, bitcoin_anchors::TESTNET1_ANCHOR_HASH, 935092, 1704067200, 1704067200, 128,
-            GENESIS_DEFAULT_BITS, GENESIS_MAX_TARGET_CPU, 2, 2, Self::delayed(4),
+            GENESIS_DEFAULT_BITS, GENESIS_MAX_TARGET_CPU, 2, 2,
+            // Nov 28, 2026: short-lived testnet epoch (was ExpandVotingConfig::default() = 4096).
+            ExpandVotingConfig { activation_delay: 4, epoch_length: 256, ..ExpandVotingConfig::default() },
             Self::one("test1q...", 10_000_000_000), "Shisha Network Testnet 1",
         )
     }
-    /// 15 chains at s = 4, starting difficulty 512.
+    /// 15 chains at s = 4, starting difficulty 512, governance epoch 256.
     pub fn testnet2() -> Self {
         let expansion = ExpandVotingConfig {
             initial_shard_count: 15,
             initial_s_bits: 4,
             activation_delay: 4,
+            epoch_length: 256,
             ..ExpandVotingConfig::default()
         };
         Self::preset(
@@ -290,19 +302,27 @@ impl BeaconGenesisConfig {
             Self::one("testnet-faucet", 10_000_000_000), "Shisha Network Testnet2 - Public 15-shard network",
         )
     }
+    /// 63 shards / s=6 / tree_depth=6, CPU ceiling 2^248, D=2048, epoch 256 (Nov 29, 2026).
     pub fn testnet3() -> Self {
+        let expansion = ExpandVotingConfig {
+            initial_shard_count: 63,
+            initial_s_bits: 6,
+            activation_delay: 4,
+            epoch_length: 256,
+            ..ExpandVotingConfig::default()
+        };
         Self::preset(
-            NetworkId::Testnet3, bitcoin_anchors::TESTNET3_ANCHOR_HASH, 935091, 1704067200, 1704067200, 128,
-            GENESIS_DEFAULT_BITS, GENESIS_MAX_TARGET_TESTNET3, 2, 2, Self::delayed(4),
-            Self::one("test2q...", 10_000_000_000), "Shisha Network Testnet 3",
+            NetworkId::Testnet3, bitcoin_anchors::TESTNET3_ANCHOR_HASH, 935091, 1704067200, 1704067200, 2048,
+            GENESIS_TESTNET3_BITS, GENESIS_MAX_TARGET_CPU, 6, 6, expansion,
+            Self::one("test2q...", 10_000_000_000), "Shisha Network Testnet 3 - 63 shards",
         )
     }
     pub fn devnet() -> Self {
         Self::preset(
             NetworkId::Devnet, bitcoin_anchors::DEVNET_ANCHOR_HASH, 935093, 1704067200, 1704067200, 128,
-            GENESIS_DEFAULT_BITS, GENESIS_MAX_TARGET_CPU, 2, 2,
-            // Governance epochs turn every 256 beacon blocks on devnet (4,096 before Nov 17, 2026).
-            ExpandVotingConfig { activation_delay: 1, epoch_length: 256, ..ExpandVotingConfig::default() },
+            GENESIS_DEFAULT_BITS, GENESIS_MAX_TARGET_DEVNET, 2, 2,
+            // Nov 28, 2026: governance epochs every 64 beacon blocks (was 256).
+            ExpandVotingConfig { activation_delay: 1, epoch_length: 64, ..ExpandVotingConfig::default() },
             Vec::new(),
             "Shisha Network Devnet",
         )

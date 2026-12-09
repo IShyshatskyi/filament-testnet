@@ -20,7 +20,10 @@
 //! Records are trusted only for epochs strictly before the beacon's current one: the block that starts
 //! the current epoch may still be reorganised, an earlier one is buried by a whole epoch of work.
 
-use network_common::common::proofs::ThinEpochRecordResponse;
+use network_common::common::proofs::{
+    adopted_epoch_record, verify_chain_summary_v2, ChainSummaryV2Error, MMRChainSummaryV2,
+    ThinEpochRecordResponse, CHAIN_SUMMARY_V2_PATH,
+};
 use network_common::transaction::BeaconEpochRecord;
 
 use crate::mmr_client::thin_chain::{ThinBeaconState, ThinSyncError};
@@ -57,6 +60,37 @@ pub fn newest_trusted_epoch(beacon: &ThinBeaconState, epoch_length: u32) -> u32 
     (tip / epoch_length.max(1)).saturating_sub(1)
 }
 
+/// On-demand fetch of one **trusted** epoch's record (T-CS1 F-4 polish).
+///
+/// Summary/v2 only carries `W`≤2 newest trusted slots. When Filament must check an older
+/// coinbase / admissible range epoch, call this (or [`ensure_epoch_counts`]) — never invent
+/// a count. Refuses epochs above [`newest_trusted_epoch`].
+pub async fn fetch_historical_epoch_record(
+    http: &reqwest::Client,
+    urls: &[String],
+    beacon: &ThinBeaconState,
+    bitcoin_anchor_hash: [u8; 32],
+    epoch_length: u32,
+    epoch: u32,
+    counts: &mut Vec<(u32, u16)>,
+) -> Result<u16, String> {
+    if epoch == 0 {
+        return Err("epoch 0 has no on-chain record; use genesis initial_shard_count".into());
+    }
+    let newest = newest_trusted_epoch(beacon, epoch_length);
+    if epoch > newest {
+        return Err(format!(
+            "epoch {epoch} is not trusted yet (newest trusted is {newest}); refusing on-demand adopt"
+        ));
+    }
+    if let Some(c) = known(counts, epoch) {
+        return Ok(c);
+    }
+    let rec = fetch_epoch_record(http, urls, beacon, bitcoin_anchor_hash, epoch_length, epoch).await?;
+    insert_count(counts, epoch, rec.active_shard_count);
+    Ok(rec.active_shard_count)
+}
+
 /// Fetch and verify one epoch's record from the first Keystone that gives a valid answer.
 pub async fn fetch_epoch_record(
     http: &reqwest::Client,
@@ -84,6 +118,67 @@ fn insert_count(counts: &mut Vec<(u32, u16)>, epoch: u32, count: u16) {
         Ok(i) => counts[i].1 = count,
         Err(i) => counts.insert(i, (epoch, count)),
     }
+}
+
+/// Merge trusted epoch counts from a verified [`MMRChainSummaryV2`] into `counts`.
+///
+/// T-CS1 F-4: Filament adopts `active_shard_count` (and returns the newest record for `k`)
+/// only after [`verify_chain_summary_v2`]. The summary tip height must match Filament's
+/// own verified beacon tip (same leaf) so we do not adopt params from a heavier/foreign tip.
+pub fn adopt_counts_from_summary_v2(
+    summary: &MMRChainSummaryV2,
+    genesis_anchor: [u8; 32],
+    epoch_length: u32,
+    beacon: &ThinBeaconState,
+    counts: &mut Vec<(u32, u16)>,
+) -> Result<BeaconEpochRecord, String> {
+    verify_chain_summary_v2(summary, genesis_anchor, epoch_length).map_err(|e: ChainSummaryV2Error| e.to_string())?;
+    let tip_h = summary.tip_block.height();
+    let our_tip = beacon.leaf_count().saturating_sub(1);
+    if tip_h != our_tip {
+        return Err(format!(
+            "summary tip height {tip_h} != Filament beacon tip {our_tip}; not adopting"
+        ));
+    }
+    if summary.recent_blocks_proof.leaf_count != beacon.leaf_count() {
+        return Err(format!(
+            "summary proof leaf_count {} != Filament beacon leaf_count {}",
+            summary.recent_blocks_proof.leaf_count,
+            beacon.leaf_count()
+        ));
+    }
+    for eb in &summary.epoch_boundaries {
+        let rec = eb
+            .record_proof
+            .verify(match &eb.block {
+                network_common::common::proofs::BlockData::Beacon(h) => &h.tx_merkle_root,
+                _ => return Err(format!("epoch {} boundary is not a beacon block", eb.epoch)),
+            })
+            .ok_or_else(|| format!("epoch {} record proof failed after verify", eb.epoch))?;
+        insert_count(counts, rec.epoch_index, rec.active_shard_count);
+    }
+    adopted_epoch_record(summary).ok_or_else(|| "v2 summary has no adopt-able trusted record".into())
+}
+
+/// Fetch `GET /chain/summary/v2` from the first Keystone that verifies, then adopt counts.
+pub async fn fetch_and_adopt_summary_v2(
+    http: &reqwest::Client,
+    urls: &[String],
+    beacon: &ThinBeaconState,
+    bitcoin_anchor_hash: [u8; 32],
+    epoch_length: u32,
+    counts: &mut Vec<(u32, u16)>,
+) -> Result<BeaconEpochRecord, String> {
+    let mut last = String::from("no Keystone answered summary/v2");
+    for url in urls {
+        let resp: Result<MMRChainSummaryV2, String> =
+            fetch_json(http, &format!("{url}{CHAIN_SUMMARY_V2_PATH}")).await.map_err(|e| e.to_string());
+        match resp.and_then(|s| adopt_counts_from_summary_v2(&s, bitcoin_anchor_hash, epoch_length, beacon, counts)) {
+            Ok(rec) => return Ok(rec),
+            Err(e) => last = format!("{url}: {e}"),
+        }
+    }
+    Err(last)
 }
 
 fn known(counts: &[(u32, u16)], epoch: u32) -> Option<u16> {

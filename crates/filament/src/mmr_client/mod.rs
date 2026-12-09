@@ -299,6 +299,9 @@ pub mod thin_shard;
 pub mod thin_epoch;
 #[cfg(feature = "full-node")]
 pub mod thin_sync;
+/// Tip-divergence escalation ladder (fork proof → weight/link by traffic cost).
+#[cfg(feature = "full-node")]
+pub mod divergence_escalation;
 // pub mod mmr;
 pub mod multi_chain_client;
 

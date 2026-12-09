@@ -237,7 +237,7 @@ cargo build --release -p filament --features full-node --bin filament
 
 Settings persist in the data directory, and flags override only what they set.
 
-**HTTP API** on `127.0.0.1:7380` (loopback only). Groups: `/health`;
+**HTTP API** on `127.0.0.1:7380` (loopback only). Groups: `/health` (`status`, `uptime_secs`, `version`); `GET /network` (the network name, its shard count at genesis and the epoch length, from the genesis file or the preset; the count can grow later through expansion votes);
 `/sync/{status,trust,proof-latency}`; `/chain/{all,beacon,shard/{id}}`; `/peers`; `POST /proofs/verify` (positional: `{shard_id, height, output_idx, recipient?, amount_atoms?}`; a txid alone is refused, since proofs are positional; the reply carries `assurance` = `verified_chain` or `keystone_quorum`, the named checks and the reason);
 `/events` (SSE); `/config`, `/logs`, `/notifications`; `/accounts/…`;
 `/wallet/{address,balance,utxos,history,fee,send,sign,sign-message,broadcast}`;

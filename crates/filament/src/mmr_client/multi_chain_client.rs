@@ -103,6 +103,14 @@ pub struct MultiChainClient {
     /// Thin shard states by shard id, for the shards the thin sync loop follows.
     #[cfg(feature = "full-node")]
     thin_shards: HashMap<u16, super::thin_sync::ShardThin>,
+
+    /// Newest trusted beacon epoch record adopted from `GET /chain/summary/v2` (T-CS1 F-4).
+    #[cfg(feature = "full-node")]
+    adopted_beacon_epoch: Option<network_common::transaction::BeaconEpochRecord>,
+
+    /// Tip-divergence escalation ladder (warn → fork proof → weight/link).
+    #[cfg(feature = "full-node")]
+    divergence_escalation: super::divergence_escalation::EscalationRegistry,
     
     /// Notification channels (tokio mpsc for async notifications)
     notification_tx: Option<tokio::sync::mpsc::UnboundedSender<ClientEvent>>,
@@ -191,6 +199,12 @@ pub struct PeerConnection {
     
     /// Last activity timestamp
     pub last_seen: u64,
+
+    /// True only after this peer answered a real request (chain summary, thin
+    /// sync, or equivalent). Discovery / manual inserts start false so
+    /// `/sync/trust` and `min_peers_for_trust` never treat a never-reached
+    /// entry as connected (F2).
+    pub reached: bool,
 }
 
 /// Peer capabilities
@@ -530,6 +544,26 @@ pub enum ClientEvent {
         chain_type:     ChainType,
         verified_peers: Vec<(String, u128, u32)>,
     },
+
+    /// Divergence escalation progressed (soft UI: “still checking…”).
+    /// Outcome language is pow-/weight-checked, not “verified”.
+    #[cfg(feature = "full-node")]
+    DivergenceEscalation {
+        chain_label: String,
+        phase: String,
+        reason: String,
+        heaviest_peer: String,
+        heaviest_height: u32,
+    },
+
+    /// Hard disagreement may clear: heaviest tip is now pow-checked.
+    #[cfg(feature = "full-node")]
+    DivergencePowChecked {
+        chain_label: String,
+        reason: String,
+        heaviest_peer: String,
+        heaviest_height: u32,
+    },
 }
 
 /// Cross-chain transaction tracker
@@ -652,6 +686,10 @@ impl MultiChainClient {
             thin_beacon: None,
             #[cfg(feature = "full-node")]
             thin_shards: HashMap::new(),
+            #[cfg(feature = "full-node")]
+            adopted_beacon_epoch: None,
+            #[cfg(feature = "full-node")]
+            divergence_escalation: super::divergence_escalation::EscalationRegistry::default(),
             notification_tx: Some(notification_tx),
             cross_chain_tracker: CrossChainTracker {
                 active_txs: HashMap::new(),
@@ -923,6 +961,17 @@ impl MultiChainClient {
         self.thin_shards.get(&shard_id).cloned()
     }
 
+    /// Newest trusted epoch record from summary v2, if adopted this session.
+    #[cfg(feature = "full-node")]
+    pub fn adopted_beacon_epoch(&self) -> Option<&network_common::transaction::BeaconEpochRecord> {
+        self.adopted_beacon_epoch.as_ref()
+    }
+
+    #[cfg(feature = "full-node")]
+    pub fn set_adopted_beacon_epoch(&mut self, rec: network_common::transaction::BeaconEpochRecord) {
+        self.adopted_beacon_epoch = Some(rec);
+    }
+
     /// Store a shard's thin state after a sync round.
     #[cfg(feature = "full-node")]
     pub fn set_thin_shard(&mut self, shard_id: u16, entry: super::thin_sync::ShardThin) {
@@ -947,6 +996,78 @@ impl MultiChainClient {
     #[cfg(feature = "full-node")]
     pub async fn report_shard_disagreement(&self, verified_peers: Vec<(String, u128, u32)>) {
         self.emit_event(ClientEvent::PeerDisagreement { chain_type: ChainType::Shard, verified_peers }).await;
+    }
+
+    /// Access the tip-divergence escalation registry (tests / sync loop).
+    #[cfg(feature = "full-node")]
+    pub fn divergence_escalation_mut(
+        &mut self,
+    ) -> &mut super::divergence_escalation::EscalationRegistry {
+        &mut self.divergence_escalation
+    }
+
+    /// Begin escalation after a disagreement warn (idempotent for same heaviest tip).
+    #[cfg(feature = "full-node")]
+    pub async fn begin_divergence_escalation(
+        &mut self,
+        chain: super::divergence_escalation::EscalationChain,
+        verified_peers: &[(String, u128, u32)],
+        local_height: u32,
+    ) {
+        use super::divergence_escalation::claims_from_verified_peers;
+        let claims = claims_from_verified_peers(verified_peers);
+        let cached = self
+            .divergence_escalation
+            .get(chain)
+            .and_then(|s| s.cached_weight);
+        let (label, phase, reason, peer, height) = {
+            let st = self
+                .divergence_escalation
+                .begin(chain, claims, local_height, cached);
+            (
+                st.chain.label(),
+                format!("{:?}", st.phase).to_ascii_lowercase(),
+                st.last_reason.clone(),
+                st.heaviest_peer.clone(),
+                st.heaviest_height,
+            )
+        };
+        let _ = self
+            .emit_event(ClientEvent::DivergenceEscalation {
+                chain_label: label,
+                phase,
+                reason,
+                heaviest_peer: peer,
+                heaviest_height: height,
+            })
+            .await;
+        // Ladder I/O is driven by `execute_planned_action` (filament_server);
+        // do not call `plan_next` here or the first ForkProof step is skipped.
+    }
+
+    /// Mark the chain pow-checked and emit clear signal for the disagreement UI.
+    #[cfg(feature = "full-node")]
+    pub async fn mark_divergence_pow_checked(
+        &mut self,
+        chain: super::divergence_escalation::EscalationChain,
+        reason: impl Into<String>,
+    ) {
+        let reason = reason.into();
+        let (label, peer, height) = {
+            self.divergence_escalation.mark_pow_checked(chain, reason.clone());
+            match self.divergence_escalation.get(chain) {
+                Some(st) => (st.chain.label(), st.heaviest_peer.clone(), st.heaviest_height),
+                None => return,
+            }
+        };
+        self.emit_event(ClientEvent::DivergencePowChecked {
+            chain_label: label,
+            reason,
+            heaviest_peer: peer,
+            heaviest_height: height,
+        })
+        .await;
+        let _ = self.divergence_escalation.clear_if_pow_checked(chain);
     }
 
     /// Beacon tip height: the thin state when thin sync is running, else the
@@ -1021,18 +1142,19 @@ impl MultiChainClient {
     pub async fn get_best_peer(&self, chain_type: ChainType) -> Option<String> {
         let peers = self.peers.read().await;
         
-        // Filter peers that can serve this chain type
+        // Filter peers that can serve this chain type and have been reached.
         let mut candidates: Vec<(&String, &PeerConnection)> = peers
             .iter()
             .filter(|(_, peer)| {
-                match chain_type {
-                    ChainType::Beacon => peer.capabilities.beacon_proofs,
-                    ChainType::Shard => {
-                        // For shard queries, peer must support shard proofs
-                        // Specific shard filtering will be done elsewhere
-                        peer.capabilities.shard_proofs
+                peer.reached
+                    && match chain_type {
+                        ChainType::Beacon => peer.capabilities.beacon_proofs,
+                        ChainType::Shard => {
+                            // For shard queries, peer must support shard proofs
+                            // Specific shard filtering will be done elsewhere
+                            peer.capabilities.shard_proofs
+                        }
                     }
-                }
             })
             .collect();
         
@@ -1065,9 +1187,12 @@ impl MultiChainClient {
 
         let mut candidates: Vec<(&String, &PeerConnection)> = peers
             .iter()
-            .filter(|(_, peer)| match chain_type {
-                ChainType::Beacon => peer.capabilities.beacon_proofs,
-                ChainType::Shard => peer.capabilities.shard_proofs,
+            .filter(|(_, peer)| {
+                peer.reached
+                    && match chain_type {
+                        ChainType::Beacon => peer.capabilities.beacon_proofs,
+                        ChainType::Shard => peer.capabilities.shard_proofs,
+                    }
             })
             .collect();
 
@@ -1101,10 +1226,15 @@ impl MultiChainClient {
 
         let mut candidates: Vec<(&String, &PeerConnection)> = peers
             .iter()
-            .filter(|(_, peer)| match chain_type {
-                ChainType::Beacon => peer.capabilities.beacon_proofs,
-                ChainType::Shard => peer.capabilities.shard_proofs
-                    && peer.capabilities.tracked_shards.contains(&shard_id),
+            .filter(|(_, peer)| {
+                peer.reached
+                    && match chain_type {
+                        ChainType::Beacon => peer.capabilities.beacon_proofs,
+                        ChainType::Shard => {
+                            peer.capabilities.shard_proofs
+                                && peer.capabilities.tracked_shards.contains(&shard_id)
+                        }
+                    }
             })
             .collect();
 
@@ -1132,12 +1262,24 @@ impl MultiChainClient {
     /// `peer_reputation` (unlike re-`add_peer`-ing the same `peer_id`, which
     /// would reset its score to neutral — this method exists specifically to
     /// avoid that). No-op if `peer_id` isn't already registered.
+    ///
+    /// Also marks the peer `reached` (a successful shard summary is contact).
     pub async fn mark_peer_shard_capable(&self, peer_id: &str, shard_id: u32) {
         if let Some(peer) = self.peers.write().await.get_mut(peer_id) {
+            peer.reached = true;
             peer.capabilities.shard_proofs = true;
             if !peer.capabilities.tracked_shards.contains(&shard_id) {
                 peer.capabilities.tracked_shards.push(shard_id);
             }
+        }
+    }
+
+    /// Mark a registered peer as reached after a successful contact. No-op if
+    /// unknown. Used when a summary/thin round succeeds for an endpoint that
+    /// was already inserted (e.g. manual add) without prior reachability.
+    pub async fn mark_peer_reached(&self, peer_id: &str) {
+        if let Some(peer) = self.peers.write().await.get_mut(peer_id) {
+            peer.reached = true;
         }
     }
 
@@ -1239,7 +1381,7 @@ impl MultiChainClient {
     }
     
     /// Emit event to all subscribers
-    async fn emit_event(&self, event: ClientEvent) {
+    pub(crate) async fn emit_event(&self, event: ClientEvent) {
         let subscribers = self.event_subscribers.read().await;
         
         for subscriber in subscribers.iter() {
@@ -1605,6 +1747,20 @@ impl MultiChainClient {
                 verified_peers: outcome.verified_peers.clone(),
             })
             .await;
+            #[cfg(feature = "full-node")]
+            {
+                let local_h = self
+                    .beacon
+                    .as_ref()
+                    .map(|b| b.state().height())
+                    .unwrap_or(0);
+                self.begin_divergence_escalation(
+                    super::divergence_escalation::EscalationChain::Beacon,
+                    &outcome.verified_peers,
+                    local_h,
+                )
+                .await;
+            }
         }
 
         Ok(outcome)
@@ -1673,6 +1829,21 @@ impl MultiChainClient {
                 verified_peers: outcome.verified_peers.clone(),
             })
             .await;
+            #[cfg(feature = "full-node")]
+            {
+                let local_h = self
+                    .shards
+                    .get(&shard_id)
+                    .map(|h| h.state().height())
+                    .unwrap_or(0);
+                let sid = u16::try_from(shard_id).unwrap_or(u16::MAX);
+                self.begin_divergence_escalation(
+                    super::divergence_escalation::EscalationChain::Shard(sid),
+                    &outcome.verified_peers,
+                    local_h,
+                )
+                .await;
+            }
         }
 
         Ok(outcome)
@@ -1816,7 +1987,29 @@ mod tests {
             },
             connected_at: 0,
             last_seen: 0,
+            reached: true,
         }
+    }
+
+    #[tokio::test]
+    async fn f2_unreached_peers_do_not_count_toward_trust() {
+        let storage = Box::new(InMemoryStorage::new());
+        let mut client = MultiChainClient::new(storage);
+        client.sync_config.min_peers_for_trust = 1;
+
+        let mut ghost = test_peer("discovery-seed.example:8333");
+        ghost.reached = false;
+        client.add_peer(ghost).await.unwrap();
+
+        assert!(client.get_top_peers(ChainType::Beacon, usize::MAX).await.is_empty());
+        assert!(!client.has_min_trusted_peers(ChainType::Beacon).await);
+
+        client.mark_peer_reached("discovery-seed.example:8333").await;
+        assert_eq!(
+            client.get_top_peers(ChainType::Beacon, usize::MAX).await,
+            vec!["discovery-seed.example:8333".to_string()]
+        );
+        assert!(client.has_min_trusted_peers(ChainType::Beacon).await);
     }
 
     #[test]

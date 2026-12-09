@@ -58,24 +58,31 @@ pub fn open_store(data_dir: &str) -> Result<EscrowStore> {
     Ok(EscrowStore::open(std::path::Path::new(data_dir))?)
 }
 
+/// Verified beacon tip height, `None` while the beacon is not synced at all.
+///
+/// Under `--thin-sync` the old `ChainState.tip` stays at genesis (height 0) while the thin
+/// state tracks the real tip, so everything that stamps a height into a transaction (expiry)
+/// or checks one against H must go through `beacon_tip_height`, never `get_beacon_state()`.
+/// Found live Nov 29, 2026 (F-TIP-1): a beacon send under `--thin-sync` got expiry 144 and
+/// was refused with `TransactionExpired`.
+#[cfg(feature = "full-node")]
+pub async fn verified_beacon_tip(client: &MultiChainClient) -> Option<u32> {
+    if client.thin_beacon_slot().is_none() && client.get_beacon_state().await.is_err() {
+        return None;
+    }
+    Some(client.beacon_tip_height().await)
+}
+
+/// Verified beacon tip height (no thin sync in this build: the light client's own tip).
+#[cfg(not(feature = "full-node"))]
+pub async fn verified_beacon_tip(client: &MultiChainClient) -> Option<u32> {
+    client.get_beacon_state().await.ok().map(|st| st.tip.height())
+}
+
 /// Verified tip height of the escrow's chain (`None` = beacon), from the light client.
 pub async fn local_tip(client: &MultiChainClient, shard_id: Option<u16>) -> Option<u32> {
     match shard_id {
-        // Under `--thin-sync`, `ChainState.tip` stays at genesis while sync status
-        // tracks the thin tip — always go through `beacon_tip_height`.
-        None => {
-            #[cfg(feature = "full-node")]
-            {
-                if client.thin_beacon_slot().is_some() || client.get_beacon_state().await.is_ok() {
-                    return Some(client.beacon_tip_height().await);
-                }
-                return None;
-            }
-            #[cfg(not(feature = "full-node"))]
-            {
-                client.get_beacon_state().await.ok().map(|st| st.tip.height())
-            }
-        }
+        None => verified_beacon_tip(client).await,
         Some(s) => {
             if let Ok(st) = client.get_shard_state(s as u32).await {
                 return Some(st.tip.height());

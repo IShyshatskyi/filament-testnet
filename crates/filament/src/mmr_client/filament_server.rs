@@ -181,6 +181,23 @@ mod beacon_genesis_init_tests {
         assert!(beacon_genesis_block_data("testnet-stress", Some("/no/such/file.toml")).is_err());
     }
 
+    #[test]
+    fn network_info_reports_the_genesis_shard_count() {
+        // Chains at genesis, as listed in the reference (section 5).
+        for (n, count) in [("testnet1", 3), ("testnet2", 15), ("testnet3", 63), ("testnet-stress", 3)] {
+            let v = network_info_json(n, None);
+            assert_eq!(v["genesis_shard_count"], count, "{n}: {v}");
+            assert_eq!(v["network"], n);
+            assert_eq!(v["source"], "preset");
+            assert!(v["epoch_length"].as_u64().unwrap_or(0) > 0, "{n}: {v}");
+        }
+        // Unknown network or unreadable genesis file: an error field, no invented count.
+        let bad = network_info_json("nope", None);
+        assert!(bad.get("error").is_some() && bad.get("genesis_shard_count").is_none(), "{bad}");
+        let missing = network_info_json("testnet2", Some("/no/such/file.toml"));
+        assert!(missing.get("error").is_some() && missing.get("genesis_shard_count").is_none(), "{missing}");
+    }
+
     #[tokio::test]
     async fn init_creates_the_beacon_handler_once() {
         let mut client = MultiChainClient::new(Box::new(InMemoryStorage::new()));
@@ -215,6 +232,119 @@ fn default_enable_p2p() -> bool { true }
 fn default_p2p_listen() -> String { "127.0.0.1:0".into() }
 
 fn default_confirmation_depth() -> u32 { 6 }
+
+/// The configured confirmation depth, or the library default when it is 0 (same rule as the invoice paths).
+fn effective_confirmation_depth(configured: u32) -> u32 {
+    if configured == 0 {
+        crate::mmr_client::watch_notify::MIN_CONFIRMATION_DEPTH
+    } else {
+        configured
+    }
+}
+
+/// What the FI-5 mempool watch tells the UI about one pending transaction (W-8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingTxEvent {
+    /// `confirmations >= depth`: `tx_confirmed`, and the watch stops.
+    Confirmed,
+    /// In a block but not yet `depth` deep: `tx_pending` with height and confirmations.
+    InBlock,
+    /// In the wallet history with no block yet: `tx_mempool`, once.
+    Mempool,
+}
+
+fn pending_tx_event(confirmations: u32, height: Option<u32>, depth: u32) -> PendingTxEvent {
+    if confirmations >= depth {
+        PendingTxEvent::Confirmed
+    } else if confirmations >= 1 || height.is_some() {
+        PendingTxEvent::InBlock
+    } else {
+        PendingTxEvent::Mempool
+    }
+}
+
+/// Consecutive 5 s ticks a transaction that was in a block must be missing from a non-empty wallet history
+/// before the UI is told it left the block. The history is refreshed every 6 ticks, so 12 spans two refreshes
+/// (one lagging endpoint does not announce anything).
+const MISSING_TICKS_BEFORE_LEFT_BLOCK: u32 = 12;
+
+/// What the mempool watch does for one pending transaction on one tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WatchAction {
+    /// Buried `confirmation_depth` deep: final notification, stop watching.
+    Confirmed,
+    /// First time seen in a block: "in a block" notification and `tx_pending`.
+    EnteredBlock,
+    /// Still in a block, confirmations or height changed: `tx_pending` only.
+    Progress,
+    /// Was in a block and is no longer seen in one: warning and `tx_left_block`; keep watching.
+    LeftBlock,
+    /// In the history with no block, not announced before: `tx_mempool`.
+    Mempool,
+    Quiet,
+}
+
+/// Per-transaction memory of the watch (not persisted: a restart forgets it).
+#[derive(Debug, Default)]
+struct PendingWatch {
+    /// (confirmations, height) last announced for a transaction that is in a block.
+    in_block: HashMap<String, (u32, Option<u32>)>,
+    /// Consecutive ticks such a transaction has been missing from the history.
+    missing: HashMap<String, u32>,
+}
+
+impl PendingWatch {
+    /// `row` is the matching history row as (confirmations, height). `history_empty` marks a history with no
+    /// rows at all, which a failed fetch also produces: it is no evidence that anything left a block.
+    fn observe(
+        &mut self,
+        txid: &str,
+        row: Option<(u32, Option<u32>)>,
+        history_empty: bool,
+        depth: u32,
+        seen_in_mempool: bool,
+    ) -> WatchAction {
+        let Some((confirmations, height)) = row else {
+            if history_empty || !self.in_block.contains_key(txid) {
+                self.missing.remove(txid);
+                return WatchAction::Quiet;
+            }
+            let ticks = self.missing.entry(txid.to_string()).or_insert(0);
+            *ticks += 1;
+            if *ticks >= MISSING_TICKS_BEFORE_LEFT_BLOCK {
+                self.forget(txid);
+                return WatchAction::LeftBlock;
+            }
+            return WatchAction::Quiet;
+        };
+        self.missing.remove(txid);
+        match pending_tx_event(confirmations, height, depth) {
+            PendingTxEvent::Confirmed => {
+                self.forget(txid);
+                WatchAction::Confirmed
+            }
+            PendingTxEvent::InBlock => match self.in_block.insert(txid.to_string(), (confirmations, height)) {
+                None => WatchAction::EnteredBlock,
+                Some(previous) if previous != (confirmations, height) => WatchAction::Progress,
+                Some(_) => WatchAction::Quiet,
+            },
+            PendingTxEvent::Mempool => {
+                if self.in_block.remove(txid).is_some() {
+                    WatchAction::LeftBlock
+                } else if !seen_in_mempool {
+                    WatchAction::Mempool
+                } else {
+                    WatchAction::Quiet
+                }
+            }
+        }
+    }
+
+    fn forget(&mut self, txid: &str) {
+        self.in_block.remove(txid);
+        self.missing.remove(txid);
+    }
+}
 
 impl Default for FilamentNodeConfig {
     fn default() -> Self {
@@ -463,16 +593,17 @@ fn light_client_summary_url(endpoint: &str, light_client_summary_port: u16) -> O
 }
 
 /// PD-INT-1: run peer discovery at startup — merge resolved peers into the
-/// wallet's Keystone REST endpoint list and seed `MultiChainClient` for trust
-/// reconciliation before the first sync tick.
+/// wallet's Keystone REST endpoint list so the sync loop can *try* them.
+///
+/// F2: does **not** insert discovery entries into `MultiChainClient`. Trust
+/// (`/sync/trust`, `min_peers_for_trust`) only counts peers that have
+/// answered a real summary/thin request (`PeerConnection.reached`). Guessed
+/// REST URLs still get polled; a never-reached host cannot satisfy `required`.
 pub async fn apply_startup_peer_discovery(
     config: &FilamentNodeConfig,
     wallet: &mut FilamentWallet,
-    client: &mut MultiChainClient,
+    _client: &mut MultiChainClient,
 ) {
-    use crate::mmr_client::multi_chain_client::{PeerCapabilities, PeerConnection};
-    use crate::peer_discovery::resolve_discovery_peers;
-
     let data_dir = std::path::Path::new(&config.data_dir);
     let cache = match crate::peer_cache::PeerCache::open(data_dir) {
         Ok(c) => c,
@@ -481,6 +612,12 @@ pub async fn apply_startup_peer_discovery(
             return;
         }
     };
+
+    // Drop any retired-domain hosts left in an older peer cache file.
+    let purged = cache.purge_retired_seed_hosts();
+    if purged > 0 {
+        info!("F2: purged {purged} retired-domain peer-cache entr(y/ies)");
+    }
 
     // PD-INT-2: resolve DNS seeds into the cache before synchronous resolve().
     let dns_written = crate::dns_seeds::refresh_dns_seeds_into_cache(
@@ -493,53 +630,41 @@ pub async fn apply_startup_peer_discovery(
         info!("PD-INT-2: cached {dns_written} DNS seed peer(s) at startup");
     }
 
-    let peers = resolve_discovery_peers(
-        &cache,
-        &config.manual_peers,
-        &config.dns_seeds,
-        &config.network,
-    );
-    let endpoints = config.effective_keystone_endpoints(Some(&cache));
-    wallet.set_keystone_endpoints(endpoints);
+    // Operator-configured endpoints are used at once. The ones discovery added are guesses (a P2P host
+    // with the default REST port): they stay out of the wallet's fee query and transaction submit until
+    // a sync round has been answered by them (`promote_answered_wallet_endpoints`).
+    let configured = config.all_keystone_endpoints();
+    let discovered: Vec<String> = config
+        .effective_keystone_endpoints(Some(&cache))
+        .into_iter()
+        .filter(|e| !configured.contains(e))
+        .collect();
+    wallet.set_keystone_endpoints(configured);
+    wallet.set_discovered_keystone_endpoints(discovered);
+}
 
-    if peers.is_empty() {
-        return;
+/// After a sync round: every discovered endpoint whose chain-summary URL answered (is a reached peer in
+/// the client) becomes usable for wallet requests. The reached set is keyed by the summary URL the sync
+/// loop uses as peer id, so the endpoint is mapped to it the same way the loop derives it.
+pub(crate) async fn promote_answered_wallet_endpoints(
+    wallet: &RwLock<FilamentWallet>,
+    client: &MultiChainClient,
+    light_client_summary_port: u16,
+) -> usize {
+    if wallet.read().await.unreached_keystone_endpoints().is_empty() {
+        return 0;
     }
-
-    let now_s = now_ms() / 1000;
-    let known: std::collections::HashSet<String> = client
+    let reached: std::collections::HashSet<String> = client
         .get_peers()
         .await
         .into_iter()
-        .map(|p| p.address)
+        .filter(|p| p.reached)
+        .map(|p| p.peer_id)
         .collect();
-
-    let mut added = 0usize;
-    for (host, port) in peers {
-        let addr = format!("{host}:{port}");
-        if known.contains(&addr) {
-            continue;
-        }
-        let peer = PeerConnection {
-            peer_id: format!("discovery-{addr}"),
-            address: addr,
-            capabilities: PeerCapabilities {
-                beacon_proofs: true,
-                shard_proofs: true,
-                tracked_shards: Vec::new(),
-                fast_sync: true,
-                archive_node: false,
-            },
-            connected_at: now_s,
-            last_seen: now_s,
-        };
-        if client.add_peer(peer).await.is_ok() {
-            added += 1;
-        }
-    }
-    if added > 0 {
-        info!("PD-INT-1: registered {added} discovery peer(s) from startup resolve");
-    }
+    wallet.write().await.promote_reached_keystone_endpoints(|ep| {
+        reached.contains(ep)
+            || light_client_summary_url(ep, light_client_summary_port).is_some_and(|u| reached.contains(&u))
+    })
 }
 
 // ── Notification ring ─────────────────────────────────────────────────────────
@@ -771,6 +896,38 @@ pub struct PendingTxMeta {
     submitted_ms: u64,
     /// True once we see it in wallet history with confirmations == 0.
     seen_in_mempool: bool,
+    /// Signed wire hex for advisory indexer stage (`POST /tx/status`, F-IDX-2).
+    /// Empty when the caller did not hand us the record (e.g. escrow recover).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    tx_hex: String,
+    /// Inputs this send spent (F-IDX-1). Indexer history has no txid, so FI-5
+    /// matches spend rows by these outpoints instead.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    spent_outpoints: Vec<crate::mmr_client::filament_wallet::SpentOutpoint>,
+    #[serde(default)]
+    beacon: bool,
+}
+
+/// F-IDX-1 / FI-5: does this history row belong to the watched send?
+/// Prefer spent-outpoint identity (indexer rows have empty `txid`); fall back
+/// to txid equality for legacy / local-only rows that still carry one.
+fn pending_matches_history(
+    meta: &PendingTxMeta,
+    h: &crate::mmr_client::filament_wallet::TxHistoryEntry,
+) -> bool {
+    if !meta.spent_outpoints.is_empty() {
+        if h.kind != "send" || h.beacon != meta.beacon {
+            return false;
+        }
+        if !meta.beacon && h.shard_id != meta.shard_id {
+            return false;
+        }
+        return meta
+            .spent_outpoints
+            .iter()
+            .any(|op| h.is_outpoint(op.height, op.output_idx));
+    }
+    !meta.txid.is_empty() && h.txid == meta.txid
 }
 
 // ── F2F inbox ─────────────────────────────────────────────────────────────────
@@ -1387,8 +1544,24 @@ pub async fn advance_watch_invoice_confirmations(
         confirm_from_thin_state(client, &store, keystone_endpoints, sse_tx, shard_id, min_depth).await;
     }
     if thin_sync {
-        // What is left are the shards thin sync cannot follow (dynamically activated).
+        // What is left are shards thin sync cannot follow. T-CS1 F-4: a shard the verified
+        // rules say is **not open** (`awaiting_activation`) must never confirm via
+        // `keystone_quorum`. Quorum remains only for an open shard Filament cannot follow
+        // (e.g. resource / unsupported), labelled lower assurance.
+        let client_r = client.read().await;
+        let mut quorum_ok: Vec<u16> = Vec::new();
         for shard_id in std::mem::take(&mut shard_ids) {
+            let note = client_r.thin_shard(shard_id).and_then(|t| t.note);
+            if matches!(note, Some("awaiting_activation")) {
+                log::debug!(
+                    "FUD-5: shard {shard_id}: awaiting_activation — refusing keystone_quorum confirm"
+                );
+                continue;
+            }
+            quorum_ok.push(shard_id);
+        }
+        drop(client_r);
+        for shard_id in quorum_ok {
             confirm_from_keystone_quorum(&store, keystone_endpoints, sse_tx, shard_id, min_depth, required_keystones).await;
         }
     }
@@ -1874,7 +2047,24 @@ impl FilamentAppState {
     }
 
     /// FI-5: register a txid for mempool/confirmation tracking and emit `tx_pending` SSE.
+    ///
+    /// Pass empty `tx_hex` when unknown — stage lookup then fails until the caller
+    /// supplies the record via `POST /wallet/tx/stage` (F-IDX-2).
     pub fn watch_tx(&self, txid: String, shard_id: u16, amount_atoms: u64) {
+        self.watch_outbound(txid, shard_id, amount_atoms, String::new(), Vec::new(), false);
+    }
+
+    /// FI-5 + F-IDX-1 + F-IDX-2: register a send with spent outpoints (history match)
+    /// and the signed wire record when known (advisory stage).
+    pub fn watch_outbound(
+        &self,
+        txid: String,
+        shard_id: u16,
+        amount_atoms: u64,
+        tx_hex: String,
+        spent_outpoints: Vec<crate::mmr_client::filament_wallet::SpentOutpoint>,
+        beacon: bool,
+    ) {
         if let Ok(mut map) = self.pending_txids.lock() {
             map.insert(txid.clone(), PendingTxMeta {
                 txid: txid.clone(),
@@ -1883,6 +2073,9 @@ impl FilamentAppState {
                 submitted_ms: SystemTime::now()
                     .duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64,
                 seen_in_mempool: false,
+                tx_hex,
+                spent_outpoints,
+                beacon,
             });
         }
         let _ = self.sse_tx.send(json!({
@@ -1890,6 +2083,7 @@ impl FilamentAppState {
             "txid":         txid,
             "shard_id":     shard_id,
             "amount_atoms": amount_atoms,
+            "beacon":       beacon,
         }).to_string());
     }
 
@@ -2059,8 +2253,90 @@ impl FilamentRuntime {
         let report = crate::mmr_client::thin_sync::thin_round(http, urls, &params, required, &mut slot).await;
         let mut client = self.client.write().await;
         client.set_thin_beacon_slot(slot);
+        // F2 review fix: thin sync never went through `add_peer`, so with the ghost entries gone `/sync/trust`
+        // would read 0 connected forever. Every endpoint that answered this round (even one whose answer was
+        // rejected: it was reached) is registered as reached.
+        register_reached_endpoints(&mut client, urls, &report.unreachable).await;
         if let Some(verified) = report.disagreement {
-            client.report_beacon_disagreement(verified).await;
+            use crate::mmr_client::thin_chain::ThinState;
+            let local_h = client
+                .thin_beacon_slot()
+                .and_then(|s| s.state().and_then(|st| st.height()))
+                .unwrap_or(0);
+            client.report_beacon_disagreement(verified.clone()).await;
+            client
+                .begin_divergence_escalation(
+                    crate::mmr_client::divergence_escalation::EscalationChain::Beacon,
+                    &verified,
+                    local_h,
+                )
+                .await;
+            drop(client);
+            self.run_divergence_escalation_http(
+                http,
+                crate::mmr_client::divergence_escalation::EscalationChain::Beacon,
+                params.bitcoin_anchor_hash,
+            )
+            .await;
+            return;
+        }
+    }
+
+    /// Drive one I/O step of the tip-divergence ladder for `chain`.
+    /// Events go through `ClientEvent` (SSE / Tauri subscribers pick them up).
+    async fn run_divergence_escalation_http(
+        &self,
+        http: &reqwest::Client,
+        chain: crate::mmr_client::divergence_escalation::EscalationChain,
+        genesis_anchor: [u8; 32],
+    ) {
+        use crate::mmr_client::divergence_escalation::{execute_planned_action, LadderOutcome};
+        use crate::mmr_client::multi_chain_client::ClientEvent;
+
+        let mut client = self.client.write().await;
+        let Some(state) = client.divergence_escalation_mut().get_mut(chain) else {
+            return;
+        };
+        if state.is_terminal() {
+            return;
+        }
+        let outcome = execute_planned_action(http, state, genesis_anchor).await;
+        match outcome {
+            LadderOutcome::PowChecked { reason } => {
+                log::info!("divergence escalation: {:?} pow-checked ({reason})", chain);
+                client.mark_divergence_pow_checked(chain, reason).await;
+            }
+            LadderOutcome::Failed { reason } => {
+                log::warn!("divergence escalation: {:?} failed ({reason})", chain);
+                let (label, peer, height) = match client.divergence_escalation_mut().get(chain) {
+                    Some(s) => (s.chain.label(), s.heaviest_peer.clone(), s.heaviest_height),
+                    None => return,
+                };
+                client
+                    .emit_event(ClientEvent::DivergenceEscalation {
+                        chain_label: label,
+                        phase: "failed".into(),
+                        reason,
+                        heaviest_peer: peer,
+                        heaviest_height: height,
+                    })
+                    .await;
+            }
+            LadderOutcome::Pending { reason, phase } => {
+                let (label, peer, height) = match client.divergence_escalation_mut().get(chain) {
+                    Some(s) => (s.chain.label(), s.heaviest_peer.clone(), s.heaviest_height),
+                    None => return,
+                };
+                client
+                    .emit_event(ClientEvent::DivergenceEscalation {
+                        chain_label: label,
+                        phase: format!("{phase:?}").to_ascii_lowercase(),
+                        reason,
+                        heaviest_peer: peer,
+                        heaviest_height: height,
+                    })
+                    .await;
+            }
         }
     }
 
@@ -2095,7 +2371,9 @@ impl FilamentRuntime {
         urls: &[String],
         (network, genesis_file, required): (String, Option<String>, usize),
     ) {
-        use crate::mmr_client::thin_epoch::{discover_dynamic_activation, ensure_epoch_counts};
+        use crate::mmr_client::thin_epoch::{
+            discover_dynamic_activation, ensure_epoch_counts, fetch_and_adopt_summary_v2,
+        };
         use crate::mmr_client::thin_shard::{anchor_from_header_proof, discover_anchor, ThinShardParams};
         use crate::mmr_client::thin_sync::ShardThin;
 
@@ -2110,11 +2388,46 @@ impl FilamentRuntime {
                 return;
             }
         };
+        // T-CS1 F-4 orchestration (owner): (1) local beacon + summary/v2 for params,
+        // (2) shard rounds reuse those params, (3) Keystone only when a header/epoch is missing.
+        let mut summary_seed: Vec<(u32, u16)> = Vec::new();
+        if let Some(beacon) = self.client.read().await.thin_beacon_slot().and_then(|s| s.state().cloned()) {
+            let el = network_common::expand_voting::epoch_length();
+            match fetch_and_adopt_summary_v2(
+                http,
+                urls,
+                &beacon,
+                genesis.bitcoin_anchor_hash,
+                el,
+                &mut summary_seed,
+            )
+            .await
+            {
+                Ok(rec) => {
+                    log::info!(
+                        "thin shard sync: adopted summary/v2 epoch {} count={} k_active={:#x}",
+                        rec.epoch_index,
+                        rec.active_shard_count,
+                        rec.k_active_kbits
+                    );
+                    self.client.write().await.set_adopted_beacon_epoch(rec);
+                }
+                Err(e) => log::debug!("thin shard sync: summary/v2 not adopted: {e}"),
+            }
+        }
         for shard_id in targets {
             let mut params = ThinShardParams::from_genesis(&genesis, shard_id);
             let mut entry: ShardThin = self.client.read().await.thin_shard(shard_id).unwrap_or_default();
             params.dynamic_activation = entry.dynamic_activation;
+            // Local-first: reuse epoch_counts already verified (summary/v2 or prior on-demand).
             params.epoch_counts = entry.epoch_counts.clone();
+            for &(e, c) in &summary_seed {
+                match params.epoch_counts.binary_search_by_key(&e, |(ep, _)| *ep) {
+                    Ok(i) => params.epoch_counts[i].1 = c,
+                    Err(i) => params.epoch_counts.insert(i, (e, c)),
+                }
+            }
+            entry.epoch_counts = params.epoch_counts.clone();
             let beacon = self.client.read().await.thin_beacon_slot().and_then(|s| s.state().cloned());
             // DYN-1: a shard an expand vote opened is found from verified epoch records, never guessed.
             if params.is_dynamic() && params.activation_height().is_none() {
@@ -2184,7 +2497,29 @@ impl FilamentRuntime {
             let mut client = self.client.write().await;
             client.set_thin_shard(shard_id, entry);
             if let Some(verified) = report.disagreement {
-                client.report_shard_disagreement(verified).await;
+                use crate::mmr_client::thin_chain::ThinState;
+                let local_h = client
+                    .thin_shard(shard_id)
+                    .and_then(|e| e.slot.state().and_then(|st| st.height()))
+                    .unwrap_or(0);
+                let anchor = client
+                    .thin_shard_anchor(shard_id)
+                    .unwrap_or(genesis.bitcoin_anchor_hash);
+                client.report_shard_disagreement(verified.clone()).await;
+                client
+                    .begin_divergence_escalation(
+                        crate::mmr_client::divergence_escalation::EscalationChain::Shard(shard_id),
+                        &verified,
+                        local_h,
+                    )
+                    .await;
+                drop(client);
+                self.run_divergence_escalation_http(
+                    http,
+                    crate::mmr_client::divergence_escalation::EscalationChain::Shard(shard_id),
+                    anchor,
+                )
+                .await;
             }
         }
     }
@@ -2192,6 +2527,21 @@ impl FilamentRuntime {
     /// MNT-2/3/4: fetch light-client chain summaries and reconcile trust state.
     /// Returns `(label, result)` pairs for optional HTTP notification wiring.
     pub async fn sync_peer_chain_summaries(
+        &self,
+        peer_cache: Option<&crate::peer_cache::PeerCache>,
+    ) -> Vec<(String, Result<crate::mmr_client::multi_chain_client::ReconciliationOutcome, String>)> {
+        let outcomes = self.sync_peer_chain_summaries_round(peer_cache).await;
+        // Endpoints that discovery added and that answered this round may now receive wallet requests.
+        let port = self.config.read().await.light_client_summary_port;
+        let client = self.client.read().await;
+        let n = promote_answered_wallet_endpoints(&self.wallet, &client, port).await;
+        if n > 0 {
+            log::info!("wallet: {n} discovered Keystone endpoint(s) answered a sync round and are now used for wallet requests");
+        }
+        outcomes
+    }
+
+    async fn sync_peer_chain_summaries_round(
         &self,
         peer_cache: Option<&crate::peer_cache::PeerCache>,
     ) -> Vec<(String, Result<crate::mmr_client::multi_chain_client::ReconciliationOutcome, String>)> {
@@ -2249,6 +2599,7 @@ impl FilamentRuntime {
                 .collect();
             for resp in &beacon_responses {
                 if known.contains(&resp.peer_id) {
+                    client.mark_peer_reached(&resp.peer_id).await;
                     continue;
                 }
                 let now_s = now_ms() / 1000;
@@ -2265,11 +2616,30 @@ impl FilamentRuntime {
                         },
                         connected_at: now_s,
                         last_seen: now_s,
+                        // Successful summary fetch = reached (F2).
+                        reached: true,
                     })
                     .await;
             }
             let reconcile_result = client.reconcile_beacon_summaries(beacon_responses).await;
+            let disagreed = reconcile_result
+                .as_ref()
+                .map(|o| o.disagreement)
+                .unwrap_or(false);
             drop(client);
+            if disagreed {
+                if let Ok(anchor) = thin_sync_params(
+                    &self.config.read().await.network,
+                    self.config.read().await.genesis_file.as_deref(),
+                ) {
+                    self.run_divergence_escalation_http(
+                        &http,
+                        crate::mmr_client::divergence_escalation::EscalationChain::Beacon,
+                        anchor.bitcoin_anchor_hash,
+                    )
+                    .await;
+                }
+            }
             outcomes.push(("beacon".into(), reconcile_result));
         }
 
@@ -2300,7 +2670,31 @@ impl FilamentRuntime {
             let reconcile_result = client
                 .reconcile_shard_summaries(shard_id, shard_responses)
                 .await;
+            let disagreed = reconcile_result
+                .as_ref()
+                .map(|o| o.disagreement)
+                .unwrap_or(false);
+            let shard_anchor = client.thin_shard_anchor(shard_id as u16);
             drop(client);
+            if disagreed {
+                let sid = shard_id as u16;
+                let anchor = if let Some(a) = shard_anchor {
+                    a
+                } else if let Ok(p) = thin_sync_params(
+                    &self.config.read().await.network,
+                    self.config.read().await.genesis_file.as_deref(),
+                ) {
+                    p.bitcoin_anchor_hash
+                } else {
+                    continue;
+                };
+                self.run_divergence_escalation_http(
+                    &http,
+                    crate::mmr_client::divergence_escalation::EscalationChain::Shard(sid),
+                    anchor,
+                )
+                .await;
+            }
             outcomes.push((format!("shard {shard_id}"), reconcile_result));
         }
 
@@ -2418,7 +2812,11 @@ fn chain_to_json(state: &ChainState, sync: ChainSyncStatus) -> Value {
 // ── Handlers ──────────────────────────────────────────────────────────────────
 
 async fn health(State(s): State<FilamentAppState>) -> impl IntoResponse {
-    Json(json!({ "status": "healthy", "uptime_secs": s.start_time.elapsed().as_secs() }))
+    Json(json!({
+        "status": "healthy",
+        "uptime_secs": s.start_time.elapsed().as_secs(),
+        "version": env!("CARGO_PKG_VERSION"),
+    }))
 }
 
 async fn wallet_address(WalletSel(wallet): WalletSel) -> impl IntoResponse {
@@ -2461,27 +2859,13 @@ async fn wallet_send(
     Json(req): Json<SendRequest>,
 ) -> axum::response::Response {
     let (shard_id, amount_atoms) = (req.shard_id, req.amount_atoms);
-    // FIL-BEACON-1: `beacon: true` sends beacon coins; tip must be the thin verified height
-    // under `--thin-sync` (ChainState.tip stays at genesis and would stamp expiry=144).
-    let tip = if req.beacon {
-        let client = s.client.read().await;
-        let tip = client.beacon_tip_height().await;
-        let ready = tip > 0
-            || client.thin_beacon_slot().is_some()
-            || client.get_beacon_state().await.is_ok();
-        if !ready {
-            return (StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({ "error": "the beacon chain not synced yet — a send needs its verified tip" }))).into_response();
-        }
-        tip
-    } else {
-        match crate::mmr_client::escrow_api::local_tip(&*s.client.read().await, Some(shard_id)).await {
-            Some(t) => t,
-            None => {
-                return (StatusCode::SERVICE_UNAVAILABLE,
-                    Json(json!({ "error": format!("shard {} not synced yet — a send needs its verified tip", shard_id + 1) }))).into_response();
-            }
-        }
+    // FIL-BEACON-1: `beacon: true` sends beacon coins. The tip stamped into the transaction's expiry
+    // must be the verified beacon tip (thin height under `--thin-sync`), see `verified_beacon_tip`.
+    let tip_of = (!req.beacon).then_some(shard_id);
+    let Some(tip) = crate::mmr_client::escrow_api::local_tip(&*s.client.read().await, tip_of).await else {
+        let what = if req.beacon { "the beacon chain".to_string() } else { format!("shard {}", shard_id + 1) };
+        return (StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": format!("{what} not synced yet — a send needs its verified tip") }))).into_response();
     };
     let wallet = sel_wallet.read().await;
     match wallet.submit_transaction(&req, tip).await {
@@ -2489,14 +2873,189 @@ async fn wallet_send(
             let preview = &req.to[..8.min(req.to.len())];
             s.notify("INFO", "wallet", "Transaction submitted",
                 &format!("Sent {} atoms to {}…", amount_atoms, preview), Some("wallet"));
-            // FI-5: start watching this txid (the watcher follows shard transactions only).
-            if !req.beacon {
-                s.watch_tx(resp.txid.clone(), shard_id, amount_atoms);
-            }
+            // FI-5 + F-IDX-1/2: spent outpoints for history match; signed record for stage.
+            s.watch_outbound(
+                resp.txid.clone(),
+                shard_id,
+                amount_atoms,
+                resp.tx_hex.clone(),
+                resp.spent_outpoints.clone(),
+                req.beacon,
+            );
             (StatusCode::OK, Json(resp)).into_response()
         }
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
+}
+
+/// F-IDX-2: advisory transaction stage from a configured Eratosthenes indexer.
+/// Looks up the signed record Filament kept after send/broadcast and POSTs it to
+/// `POST /tx/status`. Never drives invoice confirmation (trust rule).
+async fn wallet_tx_stage_get(
+    State(s): State<FilamentAppState>,
+    Path(txid): Path<String>,
+) -> axum::response::Response {
+    let meta = {
+        let map = match s.pending_txids.lock() {
+            Ok(m) => m,
+            Err(_) => {
+                return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "pending map poisoned" }))).into_response();
+            }
+        };
+        map.get(&txid).cloned()
+    };
+    let Some(meta) = meta else {
+        return (StatusCode::NOT_FOUND, Json(json!({
+            "error": "unknown txid — send or broadcast first, or POST /wallet/tx/stage with tx_hex",
+            "txid": txid,
+        }))).into_response();
+    };
+    if meta.tx_hex.is_empty() {
+        return (StatusCode::CONFLICT, Json(json!({
+            "error": "no signed record stored for this txid — POST /wallet/tx/stage with tx_hex",
+            "txid": txid,
+        }))).into_response();
+    }
+    query_indexer_tx_status(&s, &meta.tx_hex, meta.shard_id, meta.beacon, &meta.txid).await
+}
+
+#[derive(Deserialize)]
+struct StageRequest {
+    /// Look up a previously sent/broadcast txid Filament still holds.
+    #[serde(default)]
+    txid: Option<String>,
+    /// Or supply the signed wire hex directly (also registers it for later GET).
+    #[serde(default)]
+    tx_hex: Option<String>,
+    #[serde(default)]
+    shard_id: u16,
+    #[serde(default)]
+    beacon: bool,
+}
+
+async fn wallet_tx_stage_post(
+    State(s): State<FilamentAppState>,
+    Json(req): Json<StageRequest>,
+) -> axum::response::Response {
+    let (tx_hex, shard_id, beacon, txid_hint) = if let Some(hex) = req.tx_hex.filter(|h| !h.is_empty()) {
+        (hex, req.shard_id, req.beacon, req.txid)
+    } else if let Some(txid) = req.txid.filter(|t| !t.is_empty()) {
+        let meta = s.pending_txids.lock().ok().and_then(|m| m.get(&txid).cloned());
+        let Some(meta) = meta else {
+            return (StatusCode::NOT_FOUND, Json(json!({
+                "error": "unknown txid — send/broadcast first, or include tx_hex",
+                "txid": txid,
+            }))).into_response();
+        };
+        if meta.tx_hex.is_empty() {
+            return (StatusCode::CONFLICT, Json(json!({
+                "error": "no signed record stored for this txid — include tx_hex",
+                "txid": txid,
+            }))).into_response();
+        }
+        (meta.tx_hex, meta.shard_id, meta.beacon, Some(txid))
+    } else {
+        return (StatusCode::BAD_REQUEST, Json(json!({
+            "error": "provide txid (of a kept send) or tx_hex",
+        }))).into_response();
+    };
+
+    match fetch_indexer_tx_status(&s, &tx_hex, shard_id, beacon).await {
+        Ok(mut out) => {
+            let reported = out.get("txid").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let store_id = match txid_hint {
+                Some(t) if !t.is_empty() => t,
+                _ => reported,
+            };
+            if !store_id.is_empty() {
+                s.watch_outbound(store_id, shard_id, 0, tx_hex, Vec::new(), beacon);
+            }
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert("advisory".into(), json!(true));
+                obj.insert("source".into(), json!("indexer"));
+            }
+            (StatusCode::OK, Json(out)).into_response()
+        }
+        Err((code, err)) => (code, Json(json!({
+            "error": err,
+            "txid": txid_hint.unwrap_or_default(),
+            "advisory": true,
+            "source": "indexer",
+        }))).into_response(),
+    }
+}
+
+async fn query_indexer_tx_status(
+    s: &FilamentAppState,
+    tx_hex: &str,
+    shard_id: u16,
+    beacon: bool,
+    txid_hint: &str,
+) -> axum::response::Response {
+    match fetch_indexer_tx_status(s, tx_hex, shard_id, beacon).await {
+        Ok(mut out) => {
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert("advisory".into(), json!(true));
+                obj.insert("source".into(), json!("indexer"));
+            }
+            (StatusCode::OK, Json(out)).into_response()
+        }
+        Err((code, err)) => (code, Json(json!({
+            "error": err,
+            "txid": txid_hint,
+            "advisory": true,
+            "source": "indexer",
+        }))).into_response(),
+    }
+}
+
+async fn fetch_indexer_tx_status(
+    s: &FilamentAppState,
+    tx_hex: &str,
+    shard_id: u16,
+    beacon: bool,
+) -> Result<Value, (StatusCode, String)> {
+    let endpoints = {
+        let w = s.wallet.read().await;
+        w.indexer_endpoints().to_vec()
+    };
+    if endpoints.is_empty() {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "no indexer configured — set indexer_endpoints / --indexer".into(),
+        ));
+    }
+    let clean = tx_hex.trim().trim_start_matches("0x").trim_start_matches("0X");
+    let bytes = hex::decode(clean)
+        .ok()
+        .filter(|b| !b.is_empty())
+        .ok_or((StatusCode::BAD_REQUEST, "tx_hex is not valid hex".into()))?;
+    let qs = if beacon {
+        "chain=beacon".to_string()
+    } else {
+        format!("shard={shard_id}")
+    };
+    let http = reqwest::Client::new();
+    let mut last_err = String::from("all indexer endpoints failed");
+    for ep in &endpoints {
+        let url = format!("{}/tx/status?{qs}", ep.trim_end_matches('/'));
+        match http.post(&url).body(bytes.clone()).send().await {
+            Ok(r) => {
+                let status = r.status();
+                let body: Value = r.json().await.unwrap_or(Value::Null);
+                if status.is_success() && body.get("status").is_some() {
+                    return Ok(body);
+                }
+                last_err = body
+                    .get("error")
+                    .and_then(|e| e.as_str())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| format!("indexer HTTP {}", status.as_u16()));
+            }
+            Err(e) => last_err = e.to_string(),
+        }
+    }
+    Err((StatusCode::BAD_GATEWAY, last_err))
 }
 
 /// FA-13: Build and sign a transaction with a caller-supplied Schnorr key.
@@ -2727,6 +3286,28 @@ async fn sync_status(State(s): State<FilamentAppState>) -> impl IntoResponse {
     Json(s.sync_stats.read().await.clone())
 }
 
+/// The facts of `network` that come from its genesis (a file, else the compiled-in preset): how many
+/// shards exist from block 0 and the governance epoch length. The count can only grow later (shard
+/// expansion votes), so it is "at genesis", never "now".
+fn network_info_json(network: &str, genesis_file: Option<&str>) -> Value {
+    match beacon_genesis_config(network, genesis_file) {
+        Ok(g) => json!({
+            "network": network,
+            "genesis_shard_count": g.shard_expansion.initial_shard_count,
+            "epoch_length": g.shard_expansion.epoch_length,
+            "source": if genesis_file.is_some() { "genesis_file" } else { "preset" },
+        }),
+        Err(e) => json!({ "network": network, "error": e }),
+    }
+}
+
+/// `GET /network` — the network this Filament was started for and its genesis shard count. The UI uses
+/// the count to say how many shards exist when only some are followed (L-UI-3, L-UI-4).
+async fn network_info(State(s): State<FilamentAppState>) -> impl IntoResponse {
+    let cfg = s.config.read().await;
+    Json(network_info_json(&cfg.network, cfg.genesis_file.as_deref()))
+}
+
 /// `GET /sync/trust` — MNT-5: surfaces the multi-node trust state
 /// `MultiChainClient` tracks (MNT-2/6) for the beacon chain — how many
 /// reputable, capability-matching peers are connected, whether that meets
@@ -2765,8 +3346,47 @@ async fn sync_proof_latency(State(s): State<FilamentAppState>) -> impl IntoRespo
     }))
 }
 
+/// Register the endpoints that answered a round as reached peers (F2). `unreachable` are the ones that did
+/// not answer. Known peers (by the URL the sync loop uses as id) are marked reached; unknown ones are added.
+pub(crate) async fn register_reached_endpoints(
+    client: &mut MultiChainClient,
+    urls: &[String],
+    unreachable: &[String],
+) {
+    use crate::mmr_client::multi_chain_client::{PeerCapabilities, PeerConnection};
+    let known: std::collections::HashSet<String> =
+        client.get_peers().await.into_iter().map(|p| p.peer_id).collect();
+    let now_s = now_ms() / 1000;
+    for url in urls.iter().filter(|u| !unreachable.contains(u)) {
+        if known.contains(url) {
+            client.mark_peer_reached(url).await;
+            continue;
+        }
+        let _ = client
+            .add_peer(PeerConnection {
+                peer_id: url.clone(),
+                address: url.clone(),
+                capabilities: PeerCapabilities {
+                    beacon_proofs: true,
+                    shard_proofs: false,
+                    tracked_shards: Vec::new(),
+                    fast_sync: false,
+                    archive_node: false,
+                },
+                connected_at: now_s,
+                last_seen: now_s,
+                reached: true,
+            })
+            .await;
+    }
+}
+
 /// MNT-5 / PD-INT verification: beacon trust floor snapshot shared by HTTP
 /// `GET /sync/trust`, Tauri `get_peer_trust`, and integration tests.
+///
+/// F2: `connected` / `trusted` only count peers with `reached == true`
+/// (`get_top_peers` filters that). Discovery or manual inserts that have
+/// never answered do not appear here and cannot satisfy `required`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BeaconPeerTrustSnapshot {
     pub connected: usize,
@@ -2792,6 +3412,7 @@ pub async fn beacon_peer_trust_snapshot(client: &MultiChainClient) -> BeaconPeer
                 "beacon_proofs": p.capabilities.beacon_proofs,
                 "shard_proofs": p.capabilities.shard_proofs,
                 "connected_since_secs": since,
+                "reached": p.reached,
             })
         })
         .collect();
@@ -2856,6 +3477,14 @@ async fn peers_add(
         save_config_to_disk(&cfg).await;
     }
 
+    if crate::seeds::is_retired_seed_host(&host) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "retired seed domain is not accepted" })),
+        )
+            .into_response();
+    }
+
     let now_s = now_ms() / 1000;
     let peer = PeerConnection {
         peer_id: format!("manual-{}", req.addr),
@@ -2869,6 +3498,8 @@ async fn peers_add(
         },
         connected_at: now_s,
         last_seen: now_s,
+        // Not yet contacted — must not satisfy /sync/trust until a summary lands.
+        reached: false,
     };
     let mut client = s.client.write().await;
     match client.add_peer(peer).await {
@@ -2933,6 +3564,8 @@ async fn peers_remove(
 /// B5, shared by the HTTP route and the desktop app: verify one shard output against the Keystones
 /// in `cfg`. A shard Filament follows and has synced is checked against its own verified chain; any
 /// other (or thin sync off) falls back to the Keystone quorum, and the verdict says which.
+/// T-CS1: a shard still `awaiting_activation` (not open under verified rules) is refused — never
+/// labelled `keystone_quorum`.
 pub async fn verify_output_with_config(
     client: &Arc<RwLock<MultiChainClient>>,
     cfg: &FilamentNodeConfig,
@@ -2944,18 +3577,46 @@ pub async fn verify_output_with_config(
 ) -> crate::mmr_client::thin_shard::ProofVerdict {
     let endpoints = cfg.all_keystone_endpoints();
     let required = cfg.required_keystones();
-    let followed = if cfg.thin_sync {
-        client.read().await.thin_shard(shard_id).filter(|t| t.followable())
-    } else {
-        None
-    };
+    if cfg.thin_sync {
+        let entry = client.read().await.thin_shard(shard_id);
+        if entry.as_ref().and_then(|t| t.note) == Some("awaiting_activation") {
+            return crate::mmr_client::thin_shard::ProofVerdict {
+                valid: false,
+                assurance: "not_open",
+                shard_id,
+                height,
+                output_idx,
+                tx_merkle_root: None,
+                recipient: None,
+                value_atoms: None,
+                value_committed: None,
+                checks: vec![crate::mmr_client::thin_shard::VerifyCheck {
+                    name: "shard_open_under_verified_rules",
+                    ok: false,
+                }],
+                keystones_asked: 0,
+                keystones_agreeing: 0,
+                reason: Some(
+                    "shard is awaiting_activation: verified beacon rules say it is not open yet; \
+                     refusing keystone_quorum"
+                        .into(),
+                ),
+            };
+        }
+        let followed = entry.filter(|t| t.followable());
+        let http = reqwest::Client::new();
+        let state = followed
+            .as_ref()
+            .filter(|e| e.slot.status(Instant::now()) == "synced")
+            .and_then(|e| e.slot.state());
+        return crate::mmr_client::thin_shard::verify_output(
+            &http, &endpoints, state, shard_id, height, output_idx, recipient, amount_atoms, required,
+        )
+        .await;
+    }
     let http = reqwest::Client::new();
-    let state = followed
-        .as_ref()
-        .filter(|e| e.slot.status(Instant::now()) == "synced")
-        .and_then(|e| e.slot.state());
     crate::mmr_client::thin_shard::verify_output(
-        &http, &endpoints, state, shard_id, height, output_idx, recipient, amount_atoms, required,
+        &http, &endpoints, None, shard_id, height, output_idx, recipient, amount_atoms, required,
     )
     .await
 }
@@ -3107,9 +3768,14 @@ async fn wallet_broadcast(
         Ok(json) => {
             if let Some(txid) = json.get("txid").and_then(|v| v.as_str()) {
                 s.notify("INFO", "wallet", "Transaction broadcast", &format!("tx {}… accepted by Keystone", &txid[..8.min(txid.len())]), Some("wallet"));
-                if !req.beacon {
-                    s.watch_tx(txid.to_string(), req.shard_id, 0);
-                }
+                s.watch_outbound(
+                    txid.to_string(),
+                    req.shard_id,
+                    0,
+                    req.tx_hex.clone(),
+                    Vec::new(),
+                    req.beacon,
+                );
             }
             (StatusCode::OK, Json(json)).into_response()
         }
@@ -3275,6 +3941,8 @@ pub fn wallet_account_routes() -> Router<FilamentAppState> {
         .route("/wallet/utxos",     get(wallet_utxos))
         .route("/wallet/history",   get(wallet_history))
         .route("/wallet/send",      post(wallet_send))
+        .route("/wallet/tx/{txid}/stage", get(wallet_tx_stage_get))
+        .route("/wallet/tx/stage",  post(wallet_tx_stage_post))
         .route("/wallet/fee",       get(wallet_fee_estimate))
         .route("/wallet/sign",      post(wallet_sign))
         .route("/wallet/sign-message", post(wallet_sign_message))
@@ -4051,6 +4719,8 @@ async fn background_task(s: FilamentAppState) {
     let mut interval = tokio::time::interval(Duration::from_secs(5));
     let mut wallet_tick: u32 = 0;
     let mut sync_peer_tick: u32 = 0;
+    // W-8: what has been announced per pending txid, so events and notifications go out on changes only.
+    let mut watch = PendingWatch::default();
     loop {
         interval.tick().await;
 
@@ -4211,6 +4881,10 @@ async fn background_task(s: FilamentAppState) {
             };
 
             if !pending_snap.is_empty() {
+                let conf_depth = {
+                    let cfg = s.config.read().await;
+                    effective_confirmation_depth(cfg.confirmation_depth)
+                };
                 let mut history = s.wallet.read().await.history().to_vec();
                 for w in s.accounts.read().await.extra_wallets() {
                     history.extend(w.read().await.history().iter().cloned());
@@ -4224,21 +4898,54 @@ async fn background_task(s: FilamentAppState) {
                         stale_ids.push(meta.txid.clone());
                         continue;
                     }
-                    if let Some(entry) = history.iter().find(|h| h.txid == meta.txid) {
-                        if entry.confirmations >= 1 {
+                    // F-IDX-1: indexer history has empty txid — match spend rows by
+                    // the outpoints this send spent. Fall back to txid for legacy /
+                    // local-only rows that still carry one.
+                    let entry = history.iter().find(|h| pending_matches_history(meta, h));
+                    // W-8: do not call 1-conf "confirmed". Entering a block is announced once, progress goes
+                    // out as `tx_pending`, and "confirmed" waits for `confirmation_depth`.
+                    let row = entry.map(|e| (e.confirmations, e.height));
+                    let action = watch.observe(
+                        &meta.txid, row, history.is_empty(), conf_depth, meta.seen_in_mempool,
+                    );
+                    let short = &meta.txid[..8.min(meta.txid.len())];
+                    let progress = |kind: &str| {
+                        let (confirmations, height) = row.unwrap_or((0, None));
+                        json!({
+                            "type":          kind,
+                            "txid":          meta.txid,
+                            "shard_id":      meta.shard_id,
+                            "confirmations": confirmations,
+                            "height":        height,
+                        })
+                        .to_string()
+                    };
+                    match action {
+                        WatchAction::Confirmed => {
                             confirmed_ids.push(meta.txid.clone());
                             s.notify("INFO", "wallet", "Transaction confirmed",
-                                &format!("txid {}… confirmed ({} confs)",
-                                    &meta.txid[..8.min(meta.txid.len())], entry.confirmations),
+                                &format!("txid {short}… confirmed ({} confs)", row.map_or(0, |r| r.0)),
                                 Some("wallet"));
-                            let _ = s.sse_tx.send(json!({
-                                "type":          "tx_confirmed",
-                                "txid":          meta.txid,
-                                "shard_id":      meta.shard_id,
-                                "confirmations": entry.confirmations,
-                                "height":        entry.height,
-                            }).to_string());
-                        } else if !meta.seen_in_mempool {
+                            let _ = s.sse_tx.send(progress("tx_confirmed"));
+                        }
+                        WatchAction::EnteredBlock => {
+                            s.notify("INFO", "wallet", "Payment is in a block",
+                                &format!("txid {short}… is in a block ({} of {conf_depth} confirmations)",
+                                    row.map_or(0, |r| r.0)),
+                                Some("wallet"));
+                            let _ = s.sse_tx.send(progress("tx_pending"));
+                        }
+                        WatchAction::Progress => {
+                            let _ = s.sse_tx.send(progress("tx_pending"));
+                        }
+                        WatchAction::LeftBlock => {
+                            s.notify("WARN", "wallet", "Payment no longer seen in a block",
+                                &format!("txid {short}… was in a block and is not now; it may have been \
+                                    reorganised out. Still watching."),
+                                Some("wallet"));
+                            let _ = s.sse_tx.send(progress("tx_left_block"));
+                        }
+                        WatchAction::Mempool => {
                             mempool_ids.push(meta.txid.clone());
                             let _ = s.sse_tx.send(json!({
                                 "type":     "tx_mempool",
@@ -4246,12 +4953,13 @@ async fn background_task(s: FilamentAppState) {
                                 "shard_id": meta.shard_id,
                             }).to_string());
                         }
+                        WatchAction::Quiet => {}
                     }
                 }
 
                 if let Ok(mut map) = s.pending_txids.lock() {
                     for id in &confirmed_ids { map.remove(id); }
-                    for id in &stale_ids    { map.remove(id); }
+                    for id in &stale_ids    { map.remove(id); watch.forget(id); }
                     for id in &mempool_ids  {
                         if let Some(m) = map.get_mut(id) { m.seen_in_mempool = true; }
                     }
@@ -4350,28 +5058,65 @@ pub async fn start_server(
         Some(state.sse_tx.clone()),
     ).await;
 
-    // MNT-4: surface peer disagreement to the UI via SSE.
+    // MNT-4 + tip-divergence escalation: surface disagreement / ladder to the UI via SSE.
     {
         let sse_tx = state.sse_tx.clone();
         state.client.write().await.subscribe(Arc::new(move |event| {
-            let ClientEvent::PeerDisagreement { chain_type, verified_peers } = event else {
-                return;
-            };
-            let verified: Vec<Value> = verified_peers
-                .iter()
-                .map(|(id, weight, height)| {
-                    json!({
-                        "peer_id": id,
-                        "weight": weight.to_string(),
-                        "height": height,
-                    })
-                })
-                .collect();
-            let _ = sse_tx.send(json!({
-                "type": "peer_disagreement",
-                "chain_type": chain_type,
-                "verified_peers": verified,
-            }).to_string());
+            match event {
+                ClientEvent::PeerDisagreement { chain_type, verified_peers } => {
+                    let verified: Vec<Value> = verified_peers
+                        .iter()
+                        .map(|(id, weight, height)| {
+                            json!({
+                                "peer_id": id,
+                                "weight": weight.to_string(),
+                                "height": height,
+                            })
+                        })
+                        .collect();
+                    let _ = sse_tx.send(json!({
+                        "type": "peer_disagreement",
+                        "chain_type": chain_type,
+                        "verified_peers": verified,
+                    }).to_string());
+                }
+                ClientEvent::DivergenceEscalation {
+                    chain_label,
+                    phase,
+                    reason,
+                    heaviest_peer,
+                    heaviest_height,
+                } => {
+                    let _ = sse_tx.send(json!({
+                        "type": "divergence_escalation",
+                        "chain_label": chain_label,
+                        "phase": phase,
+                        "reason": reason,
+                        "heaviest_peer": heaviest_peer,
+                        "heaviest_height": heaviest_height,
+                    }).to_string());
+                }
+                ClientEvent::DivergencePowChecked {
+                    chain_label,
+                    reason,
+                    heaviest_peer,
+                    heaviest_height,
+                } => {
+                    let _ = sse_tx.send(json!({
+                        "type": "divergence_pow_checked",
+                        "chain_label": chain_label,
+                        "reason": reason,
+                        "heaviest_peer": heaviest_peer,
+                        "heaviest_height": heaviest_height,
+                    }).to_string());
+                    let _ = sse_tx.send(json!({
+                        "type": "peer_disagreement_cleared",
+                        "chain_label": chain_label,
+                        "reason": "pow_checked",
+                    }).to_string());
+                }
+                _ => {}
+            }
         })).await;
     }
 
@@ -4383,6 +5128,7 @@ pub async fn start_server(
         .route("/chain/all",        get(chain_all))
         .route("/chain/beacon",     get(chain_beacon))
         .route("/chain/shard/{id}", get(chain_shard))
+        .route("/network",          get(network_info))
         .route("/sync/status",      get(sync_status))
         .route("/sync/trust",       get(sync_trust))
         .route("/sync/proof-latency", get(sync_proof_latency))
@@ -4507,7 +5253,152 @@ mod pd_ui_4_tests {
     }
 }
 
+#[cfg(test)]
+mod f2_trust_tests {
+    use super::*;
 
+    /// Review fix: in thin-sync mode the endpoints that answered must count toward `/sync/trust`.
+    #[tokio::test]
+    async fn thin_round_answering_endpoints_count_toward_trust() {
+        let mut client = MultiChainClient::new(Box::new(crate::mmr_client::storage::InMemoryStorage::new()));
+        let urls = vec!["http://k1:8080".to_string(), "http://k2:8080".to_string(), "http://k3:8080".to_string()];
+        let unreachable = vec!["http://k3:8080".to_string()];
+        register_reached_endpoints(&mut client, &urls, &unreachable).await;
+        let snap = beacon_peer_trust_snapshot(&client).await;
+        assert_eq!(snap.connected, 2, "the two that answered count, the unreachable one does not");
+        assert!(snap.trusted);
+        // a second round with k2 now unreachable keeps k1 reached and does not re-add k3
+        register_reached_endpoints(&mut client, &urls, &["http://k2:8080".to_string(), "http://k3:8080".to_string()]).await;
+        assert_eq!(client.get_peers().await.len(), 2);
+    }
+
+    /// Review finding: discovered endpoints are promoted into the wallet's usable list only when their
+    /// chain-summary URL (the sync loop's peer id) is a reached peer.
+    #[tokio::test]
+    async fn promote_uses_the_summary_url_the_sync_loop_registered() {
+        let mut client = MultiChainClient::new(Box::new(crate::mmr_client::storage::InMemoryStorage::new()));
+        let mut wallet = FilamentWallet::new("addr".into(), None);
+        wallet.set_keystone_endpoints(vec!["http://cfg:18081".into()]);
+        wallet.set_discovered_keystone_endpoints(vec!["http://seed-a:7379".into(), "http://seed-b:7379".into()]);
+        let wallet = RwLock::new(wallet);
+
+        // Nothing answered yet: nothing is promoted.
+        assert_eq!(promote_answered_wallet_endpoints(&wallet, &client, 8080).await, 0);
+        assert_eq!(wallet.read().await.keystone_endpoints(), ["http://cfg:18081".to_string()]);
+
+        // The sync loop polls the summary URL (same host, summary port); seed-a answered, seed-b did not.
+        let urls = vec!["http://seed-a:8080".to_string(), "http://seed-b:8080".to_string()];
+        register_reached_endpoints(&mut client, &urls, &["http://seed-b:8080".to_string()]).await;
+        assert_eq!(promote_answered_wallet_endpoints(&wallet, &client, 8080).await, 1);
+        let w = wallet.read().await;
+        assert_eq!(w.keystone_endpoints(), ["http://cfg:18081".to_string(), "http://seed-a:7379".to_string()]);
+        assert_eq!(w.unreached_keystone_endpoints(), ["http://seed-b:7379".to_string()]);
+    }
+
+    /// Review finding, end to end through the real startup function: a peer that discovery adds (here a
+    /// manual peer, whose REST URL is a guess) must receive no wallet request before it has answered a
+    /// sync round, while the operator-configured endpoint is usable at once.
+    #[tokio::test]
+    async fn startup_discovery_holds_back_unanswered_peers_from_wallet_requests() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let h = std::sync::Arc::clone(&hits);
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = l.accept().await {
+                h.fetch_add(1, Ordering::SeqCst);
+                drop(sock);
+            }
+        });
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut cfg = FilamentNodeConfig::default();
+        cfg.data_dir = dir.path().to_string_lossy().into_owned();
+        cfg.keystone_rest_endpoints = vec!["http://cfg.example:18081".into()];
+        cfg.manual_peers = vec![("127.0.0.1".into(), 8334)];
+        cfg.keystone_rest_port = port;
+        cfg.dns_seeds = Vec::new();
+        let mut wallet = FilamentWallet::new("addr".into(), None);
+        let mut client = MultiChainClient::new(Box::new(crate::mmr_client::storage::InMemoryStorage::new()));
+        apply_startup_peer_discovery(&cfg, &mut wallet, &mut client).await;
+
+        let guessed = format!("http://127.0.0.1:{port}");
+        assert_eq!(wallet.keystone_endpoints(), ["http://cfg.example:18081".to_string()]);
+        assert!(wallet.unreached_keystone_endpoints().contains(&guessed), "the guessed endpoint waits");
+        // Fee query goes to the configured endpoint only (it does not resolve, so it falls back); the guessed
+        // one is never contacted.
+        let _ = wallet.estimate_fee(250).await;
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "an endpoint that never answered must not be contacted");
+    }
+
+    use network_common::common::proofs::types::{BeaconBlockData, BlockData};
+
+    /// Startup discovery must not insert never-reached peers into the trust set
+    /// (private-devnet F2: `/sync/trust` reported seed hosts as connected).
+    #[tokio::test]
+    async fn apply_startup_discovery_does_not_inflate_trust() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let cache = crate::peer_cache::PeerCache::open(dir.path()).unwrap();
+        cache.mark_seen("ghost.example.com", 8333);
+        cache.mark_seen("seed1.shishanet.io", 8333); // retired — purged
+
+        let mut config = FilamentNodeConfig {
+            data_dir: dir.path().to_string_lossy().into_owned(),
+            dns_seeds: Vec::new(),
+            ..FilamentNodeConfig::default()
+        };
+        config.upsert_manual_peer("manual.example.com", 8333);
+
+        let mut client = MultiChainClient::new(Box::new(crate::mmr_client::storage::InMemoryStorage::new()));
+        client
+            .init_beacon_chain(BlockData::Beacon(BeaconBlockData {
+                height: 0,
+                block_hash: Default::default(),
+                prev_mmr_root: Default::default(),
+                current_mmr_root: Default::default(),
+                version: 1,
+                delta: 0,
+                difficulty: 1,
+                bits: 0x1d10_0000,
+                nonce: 0,
+                tx_merkle_root: [0u8; 32],
+                merged_mining_root: [0u8; 32],
+            }))
+            .await
+            .unwrap();
+        let mut wallet = FilamentWallet::new("ab".repeat(32), None);
+
+        apply_startup_peer_discovery(&config, &mut wallet, &mut client).await;
+
+        assert!(
+            client.get_peers().await.is_empty(),
+            "discovery must not register MultiChainClient peers before contact"
+        );
+        let snap = beacon_peer_trust_snapshot(&client).await;
+        assert_eq!(snap.connected, 0);
+        assert!(!snap.trusted);
+        assert!(cache.live_peers().iter().all(|(h, _)| !crate::seeds::is_retired_seed_host(h)));
+        // Guessed REST URLs are still polled by the sync loop (it takes its URLs from the config), but the
+        // wallet holds them back from fee queries and submits until one has answered a round.
+        assert!(
+            wallet
+                .unreached_keystone_endpoints()
+                .iter()
+                .any(|ep| ep.contains("ghost.example.com") || ep.contains("manual.example.com")),
+            "discovered hosts should wait in the held-back list: {:?}",
+            wallet.unreached_keystone_endpoints()
+        );
+        assert!(
+            wallet
+                .keystone_endpoints()
+                .iter()
+                .all(|ep| !ep.contains("ghost.example.com") && !ep.contains("manual.example.com")),
+            "a guessed host must not be in the usable wallet list before it answered: {:?}",
+            wallet.keystone_endpoints()
+        );
+    }
+}
 
 #[cfg(test)]
 mod status_tests {
@@ -4715,6 +5606,75 @@ mod escrow_route_tests {
     }
 }
 
+/// F-IDX-1 / FI-5: pending send ↔ indexer history matching.
+#[cfg(test)]
+mod f_idx1_pending_match_tests {
+    use super::*;
+    use crate::mmr_client::filament_wallet::{SpentOutpoint, TxHistoryEntry};
+
+    fn send_row(created: u32, idx: u16, shard: u16) -> TxHistoryEntry {
+        TxHistoryEntry {
+            id: 1,
+            txid: String::new(),
+            kind: "send".into(),
+            value: -1.0,
+            from: String::new(),
+            to: String::new(),
+            height: Some(created + 10),
+            confirmations: 3,
+            fee: 0.0,
+            shard_id: shard,
+            beacon: false,
+            ts_ms: 0,
+            output_created_height: Some(created),
+            output_idx: Some(idx),
+        }
+    }
+
+    fn meta(spent: Vec<(u32, u16)>, shard: u16) -> PendingTxMeta {
+        PendingTxMeta {
+            txid: "deadbeef".into(),
+            shard_id: shard,
+            amount_atoms: 1,
+            submitted_ms: 0,
+            seen_in_mempool: false,
+            tx_hex: String::new(),
+            spent_outpoints: spent
+                .into_iter()
+                .map(|(height, output_idx)| SpentOutpoint { height, output_idx })
+                .collect(),
+            beacon: false,
+        }
+    }
+
+    #[test]
+    fn matches_spend_by_outpoint_not_txid() {
+        let m = meta(vec![(90, 1)], 2);
+        let hit = send_row(90, 1, 2);
+        let miss_idx = send_row(90, 2, 2);
+        let miss_shard = send_row(90, 1, 3);
+        let mut receive = send_row(90, 1, 2);
+        receive.kind = "receive".into();
+        assert!(pending_matches_history(&m, &hit));
+        assert!(!pending_matches_history(&m, &miss_idx));
+        assert!(!pending_matches_history(&m, &miss_shard));
+        assert!(!pending_matches_history(&m, &receive));
+    }
+
+    #[test]
+    fn falls_back_to_txid_when_no_spent_outpoints() {
+        let mut m = meta(vec![], 0);
+        m.txid = "abc".into();
+        let mut row = send_row(1, 0, 0);
+        row.txid = "abc".into();
+        row.output_created_height = None;
+        row.output_idx = None;
+        assert!(pending_matches_history(&m, &row));
+        row.txid = "zzz".into();
+        assert!(!pending_matches_history(&m, &row));
+    }
+}
+
 /// FIL-ACCOUNTS-1: several accounts inside one process, over the real route table.
 #[cfg(test)]
 mod accounts_route_tests {
@@ -4736,27 +5696,53 @@ mod accounts_route_tests {
     }
 
     /// Indexer: Bob's address has 0.4 shard coins and 3 beacon coins; everyone else has nothing.
+    /// Also answers `POST /tx/status` with a canned `pending` (F-IDX-2 stage proxy tests).
     async fn fake_indexer(bob: String) -> String {
-        let app = Router::new().route(
-            "/explorer/utxos",
-            get(move |Query(q): Query<HashMap<String, String>>| {
-                let bob = bob.clone();
-                async move {
-                    let rows = if q.get("address") == Some(&bob) {
-                        json!([
-                            { "chain": "shard", "shard_id": 0, "height": 10, "output_idx": 1, "value": 40_000_000u64 },
-                            { "chain": "beacon", "shard_id": null, "height": 20, "output_idx": 0, "value": 300_000_000u64 }
-                        ])
+        let app = Router::new()
+            .route(
+                "/explorer/utxos",
+                get(move |Query(q): Query<HashMap<String, String>>| {
+                    let bob = bob.clone();
+                    async move {
+                        let rows = if q.get("address") == Some(&bob) {
+                            json!([
+                                { "chain": "shard", "shard_id": 0, "height": 10, "output_idx": 1, "value": 40_000_000u64 },
+                                { "chain": "beacon", "shard_id": null, "height": 20, "output_idx": 0, "value": 300_000_000u64 }
+                            ])
+                        } else {
+                            json!([])
+                        };
+                        Json(json!({ "utxos": rows, "truncated": false, "as_of": [
+                            { "chain": "beacon", "shard_id": null, "indexed_height": 50 },
+                            { "chain": "shard", "shard_id": 0, "indexed_height": 40 }
+                        ]}))
+                    }
+                }),
+            )
+            .route(
+                "/tx/status",
+                post(|Query(q): Query<HashMap<String, String>>, body: Bytes| async move {
+                    let chain = if q.get("chain").map(|s| s.as_str()) == Some("beacon") {
+                        "beacon"
                     } else {
-                        json!([])
+                        "shard_0"
                     };
-                    Json(json!({ "utxos": rows, "truncated": false, "as_of": [
-                        { "chain": "beacon", "shard_id": null, "indexed_height": 50 },
-                        { "chain": "shard", "shard_id": 0, "indexed_height": 40 }
-                    ]}))
-                }
-            }),
-        );
+                    // Echo a stable fake txid derived from the body length so GET-after-POST works.
+                    let txid = format!("{:064x}", body.len() as u64);
+                    Json(json!({
+                        "txid": txid,
+                        "chain": chain,
+                        "as_of_height": 40,
+                        "status": "pending",
+                        "fee_per_1000b": 10,
+                        "wire_size": body.len(),
+                        "newly_admitted": false,
+                        "age_secs": 1,
+                        "at_risk": false,
+                        "risk": []
+                    }))
+                }),
+            );
         serve(app).await
     }
 
@@ -4798,6 +5784,112 @@ mod accounts_route_tests {
         wallet.set_indexer_endpoints(vec![ix]);
         let config = FilamentNodeConfig { data_dir: dir.to_string_lossy().into_owned(), dns_seeds: Vec::new(), ..FilamentNodeConfig::default() };
         FilamentAppState::new(client, wallet, config)
+    }
+
+    #[tokio::test]
+    async fn several_accounts_over_http() {
+        let bob_key = SecretKey::from_slice(&[0x22; 32]).unwrap();
+        let bob_addr = hex::encode(xonly(&bob_key));
+        let seen: Seen = Arc::default();
+        let (ks, ix) = (fake_keystone(seen.clone()).await, fake_indexer(bob_addr.clone()).await);
+        let dir = tempfile::tempdir().unwrap();
+        let state = app_state(dir.path(), ks, ix).await;
+        let base = serve(wallet_account_routes().with_state(state.clone())).await;
+        let http = reqwest::Client::new();
+        let post_json = |path: String, body: Value| {
+            let http = http.clone();
+            let base = base.clone();
+            async move {
+                let r = http.post(format!("{base}{path}")).json(&body).send().await.unwrap();
+                (r.status().as_u16(), r.json::<Value>().await.unwrap_or(Value::Null))
+            }
+        };
+        let get_json = |path: String| {
+            let http = http.clone();
+            let base = base.clone();
+            async move {
+                let r = http.get(format!("{base}{path}")).send().await.unwrap();
+                (r.status().as_u16(), r.json::<Value>().await.unwrap_or(Value::Null))
+            }
+        };
+
+        // Create one account, import Bob's known key, watch a third address.
+        let (c, alice) = post_json("/accounts".into(), json!({ "label": "Alice", "password": "alice-password" })).await;
+        assert_eq!(c, 200, "{alice}");
+        let alice_id = alice["id"].as_str().unwrap().to_string();
+        let (c, bob) = post_json("/accounts/import".into(), json!({ "label": "Bob", "private_key_hex": "22".repeat(32), "password": "bob-password" })).await;
+        assert_eq!(c, 200, "{bob}");
+        assert_eq!(bob["address"], bob_addr);
+        let bob_id = bob["id"].as_str().unwrap().to_string();
+        let (c, _) = post_json("/accounts/watch".into(), json!({ "label": "Cold", "address": "ab".repeat(32) })).await;
+        assert_eq!(c, 200);
+
+        let (_, list) = get_json("/accounts".into()).await;
+        let labels: Vec<&str> = list["accounts"].as_array().unwrap().iter().map(|a| a["label"].as_str().unwrap()).collect();
+        assert_eq!(labels, vec!["Main", "Alice", "Bob", "Cold"]);
+        assert!(!list.to_string().contains(&"22".repeat(32)), "no secret in a response");
+
+        // One refresh fills every account from the indexer.
+        state.runtime().refresh_wallet_from_keystone().await.ok();
+        let (_, main_bal) = get_json("/wallet/balance".into()).await;
+        let (_, bob_bal) = get_json(format!("/wallet/balance?account={bob_id}")).await;
+        let (_, alice_bal) = get_json(format!("/wallet/balance?account={alice_id}")).await;
+        assert_eq!(main_bal["confirmed"], 0.0);
+        assert_eq!(alice_bal["confirmed"], 0.0);
+        assert!((bob_bal["confirmed"].as_f64().unwrap() - 0.4).abs() < 1e-12, "{bob_bal}");
+        assert!((bob_bal["beacon_confirmed"].as_f64().unwrap() - 3.0).abs() < 1e-12, "{bob_bal}");
+        let (_, bob_addr_json) = get_json(format!("/wallet/address?account={bob_id}")).await;
+        assert_eq!(bob_addr_json["address"], bob_addr);
+        let (c, _) = get_json("/wallet/balance?account=acct-nope".into()).await;
+        assert_eq!(c, 404);
+
+        // Bob sends beacon coins: his output, his key, the beacon chain.
+        let to = "77".repeat(32);
+        let send = json!({ "to": to, "amount_atoms": 100_000_000u64, "fee_atoms": 10_000u64, "beacon": true });
+        let (c, r) = post_json(format!("/wallet/send?account={bob_id}"), send.clone()).await;
+        assert_eq!(c, 200, "{r}");
+        let (route, bytes) = seen.lock().unwrap()[0].clone();
+        assert_eq!(route, None);
+        let tx = network_common::transaction::Transaction::deserialize_with_witnesses(&bytes).unwrap();
+        assert_eq!(r["txid"], hex::encode(tx.txid(0).0));
+        assert_eq!(r["tx_hex"], hex::encode(&bytes), "F-IDX-2: send returns the signed record");
+        assert_eq!(r["beacon"], true);
+        assert_eq!(tx.inputs.iter().map(|i| (i.prev_height, i.prev_output_idx)).collect::<Vec<_>>(), vec![(20, 0)]);
+        // F-IDX-1: send response names the spent outpoints for FI-5 matching.
+        assert_eq!(
+            r["spent_outpoints"],
+            json!([{ "height": 20, "output_idx": 0 }]),
+            "{r}"
+        );
+        {
+            use network_common::crypto::tx_sighash::{prevouts_hash, sighash_v2, verify_schnorr_witness};
+            let ph = prevouts_hash(&[(300_000_000, xonly(&bob_key))]);
+            verify_schnorr_witness(&tx.witnesses[0], &xonly(&bob_key), &sighash_v2(&tx.txid(0).0, &ph, 0), 0)
+                .expect("signed by Bob's key for the beacon chain");
+        }
+        // The same request for Alice (no funds) and for main (a different key, no funds) fails on funds, not on keys.
+        let (c, r) = post_json(format!("/wallet/send?account={alice_id}"), send.clone()).await;
+        assert_eq!(c, 400, "{r}");
+        assert!(r["error"].as_str().unwrap().contains("Insufficient"), "{r}");
+
+        // Lock Bob: he can no longer spend, and a wrong password does not unlock.
+        assert_eq!(post_json(format!("/accounts/{bob_id}/lock"), json!({})).await.0, 200);
+        let (c, r) = post_json(format!("/wallet/send?account={bob_id}"), send.clone()).await;
+        assert_eq!(c, 400);
+        assert!(r["error"].as_str().unwrap().contains("no signing key"), "{r}");
+        let (c, r) = post_json(format!("/accounts/{bob_id}/unlock"), json!({ "password": "not the password" })).await;
+        assert_eq!((c, r["error"].as_str().unwrap()), (400, "wrong password"));
+        assert_eq!(post_json(format!("/accounts/{bob_id}/unlock"), json!({ "password": "bob-password" })).await.0, 200);
+        assert_eq!(post_json(format!("/wallet/send?account={bob_id}"), send).await.0, 200);
+
+        // Backup needs the password; removal needs ?confirm=yes and deletes the key file.
+        let (c, r) = post_json(format!("/accounts/{alice_id}/backup"), json!({ "password": "alice-password" })).await;
+        assert_eq!(c, 200);
+        assert!(r["backup"].as_str().unwrap().contains(alice["address"].as_str().unwrap()));
+        assert_eq!(http.delete(format!("{base}/accounts/{alice_id}")).send().await.unwrap().status().as_u16(), 400);
+        assert_eq!(http.delete(format!("{base}/accounts/{alice_id}?confirm=yes")).send().await.unwrap().status().as_u16(), 200);
+        assert!(!dir.path().join("accounts").join(&alice_id).exists());
+        assert_eq!(http.delete(format!("{base}/accounts/main?confirm=yes")).send().await.unwrap().status().as_u16(), 400);
     }
 
     /// A wallet service whose main account holds a signing key and spendable beacon coins.
@@ -4883,8 +5975,9 @@ mod accounts_route_tests {
         assert_eq!(cli.status().as_u16(), 200);
     }
 
+    /// F-IDX-2: after send, Filament keeps the signed record and proxies stage from the indexer.
     #[tokio::test]
-    async fn several_accounts_over_http() {
+    async fn send_keeps_signed_record_and_stage_is_advisory_from_indexer() {
         let bob_key = SecretKey::from_slice(&[0x22; 32]).unwrap();
         let bob_addr = hex::encode(xonly(&bob_key));
         let seen: Seen = Arc::default();
@@ -4893,91 +5986,146 @@ mod accounts_route_tests {
         let state = app_state(dir.path(), ks, ix).await;
         let base = serve(wallet_account_routes().with_state(state.clone())).await;
         let http = reqwest::Client::new();
-        let post_json = |path: String, body: Value| {
-            let http = http.clone();
-            let base = base.clone();
-            async move {
-                let r = http.post(format!("{base}{path}")).json(&body).send().await.unwrap();
-                (r.status().as_u16(), r.json::<Value>().await.unwrap_or(Value::Null))
-            }
-        };
-        let get_json = |path: String| {
-            let http = http.clone();
-            let base = base.clone();
-            async move {
-                let r = http.get(format!("{base}{path}")).send().await.unwrap();
-                (r.status().as_u16(), r.json::<Value>().await.unwrap_or(Value::Null))
-            }
-        };
 
-        // Create one account, import Bob's known key, watch a third address.
-        let (c, alice) = post_json("/accounts".into(), json!({ "label": "Alice", "password": "alice-password" })).await;
-        assert_eq!(c, 200, "{alice}");
-        let alice_id = alice["id"].as_str().unwrap().to_string();
-        let (c, bob) = post_json("/accounts/import".into(), json!({ "label": "Bob", "private_key_hex": "22".repeat(32), "password": "bob-password" })).await;
-        assert_eq!(c, 200, "{bob}");
-        assert_eq!(bob["address"], bob_addr);
-        let bob_id = bob["id"].as_str().unwrap().to_string();
-        let (c, _) = post_json("/accounts/watch".into(), json!({ "label": "Cold", "address": "ab".repeat(32) })).await;
-        assert_eq!(c, 200);
-
-        let (_, list) = get_json("/accounts".into()).await;
-        let labels: Vec<&str> = list["accounts"].as_array().unwrap().iter().map(|a| a["label"].as_str().unwrap()).collect();
-        assert_eq!(labels, vec!["Main", "Alice", "Bob", "Cold"]);
-        assert!(!list.to_string().contains(&"22".repeat(32)), "no secret in a response");
-
-        // One refresh fills every account from the indexer.
+        let bob_resp = http
+            .post(format!("{base}/accounts/import"))
+            .json(&json!({ "label": "Bob", "private_key_hex": "22".repeat(32), "password": "bob-password" }))
+            .send().await.unwrap();
+        assert_eq!(bob_resp.status().as_u16(), 200);
+        let bob: Value = bob_resp.json().await.unwrap();
+        let bob_id = bob["id"].as_str().unwrap();
         state.runtime().refresh_wallet_from_keystone().await.ok();
-        let (_, main_bal) = get_json("/wallet/balance".into()).await;
-        let (_, bob_bal) = get_json(format!("/wallet/balance?account={bob_id}")).await;
-        let (_, alice_bal) = get_json(format!("/wallet/balance?account={alice_id}")).await;
-        assert_eq!(main_bal["confirmed"], 0.0);
-        assert_eq!(alice_bal["confirmed"], 0.0);
-        assert!((bob_bal["confirmed"].as_f64().unwrap() - 0.4).abs() < 1e-12, "{bob_bal}");
-        assert!((bob_bal["beacon_confirmed"].as_f64().unwrap() - 3.0).abs() < 1e-12, "{bob_bal}");
-        let (_, bob_addr_json) = get_json(format!("/wallet/address?account={bob_id}")).await;
-        assert_eq!(bob_addr_json["address"], bob_addr);
-        let (c, _) = get_json("/wallet/balance?account=acct-nope".into()).await;
-        assert_eq!(c, 404);
 
-        // Bob sends beacon coins: his output, his key, the beacon chain.
-        let to = "77".repeat(32);
-        let send = json!({ "to": to, "amount_atoms": 100_000_000u64, "fee_atoms": 10_000u64, "beacon": true });
-        let (c, r) = post_json(format!("/wallet/send?account={bob_id}"), send.clone()).await;
-        assert_eq!(c, 200, "{r}");
-        let (route, bytes) = seen.lock().unwrap()[0].clone();
-        assert_eq!(route, None);
-        let tx = network_common::transaction::Transaction::deserialize_with_witnesses(&bytes).unwrap();
-        assert_eq!(r["txid"], hex::encode(tx.txid(0).0));
-        assert_eq!(tx.inputs.iter().map(|i| (i.prev_height, i.prev_output_idx)).collect::<Vec<_>>(), vec![(20, 0)]);
-        {
-            use network_common::crypto::tx_sighash::{prevouts_hash, sighash_v2, verify_schnorr_witness};
-            let ph = prevouts_hash(&[(300_000_000, xonly(&bob_key))]);
-            verify_schnorr_witness(&tx.witnesses[0], &xonly(&bob_key), &sighash_v2(&tx.txid(0).0, &ph, 0), 0)
-                .expect("signed by Bob's key for the beacon chain");
+        let send = json!({ "to": "77".repeat(32), "amount_atoms": 100_000_000u64, "fee_atoms": 10_000u64, "beacon": true });
+        let r = http
+            .post(format!("{base}/wallet/send?account={bob_id}"))
+            .json(&send)
+            .send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+        let body: Value = r.json().await.unwrap();
+        let txid = body["txid"].as_str().unwrap().to_string();
+        let tx_hex = body["tx_hex"].as_str().unwrap().to_string();
+        assert!(!tx_hex.is_empty());
+
+        let stage = http
+            .get(format!("{base}/wallet/tx/{txid}/stage"))
+            .send().await.unwrap();
+        assert_eq!(stage.status().as_u16(), 200, "stage GET after send");
+        let stage_body: Value = stage.json().await.unwrap();
+        assert_eq!(stage_body["status"], "pending");
+        assert_eq!(stage_body["advisory"], true);
+        assert_eq!(stage_body["source"], "indexer");
+        assert_eq!(stage_body["chain"], "beacon");
+
+        let post = http
+            .post(format!("{base}/wallet/tx/stage"))
+            .json(&json!({ "tx_hex": tx_hex, "beacon": true }))
+            .send().await.unwrap();
+        assert_eq!(post.status().as_u16(), 200);
+        let post_body: Value = post.json().await.unwrap();
+        assert_eq!(post_body["status"], "pending");
+        assert_eq!(post_body["advisory"], true);
+    }
+}
+
+#[cfg(test)]
+mod w8_pending_event_tests {
+    use super::*;
+
+    #[test]
+    fn zero_depth_means_the_library_default() {
+        assert_eq!(effective_confirmation_depth(0), crate::mmr_client::watch_notify::MIN_CONFIRMATION_DEPTH);
+        assert_eq!(effective_confirmation_depth(1), 1);
+        assert_eq!(effective_confirmation_depth(12), 12);
+    }
+
+    #[test]
+    fn one_confirmation_is_not_confirmed_at_depth_six() {
+        assert_eq!(pending_tx_event(1, Some(100), 6), PendingTxEvent::InBlock);
+        assert_eq!(pending_tx_event(5, Some(100), 6), PendingTxEvent::InBlock);
+        assert_eq!(pending_tx_event(6, Some(100), 6), PendingTxEvent::Confirmed);
+        assert_eq!(pending_tx_event(9, Some(100), 6), PendingTxEvent::Confirmed);
+    }
+
+    #[test]
+    fn a_smoke_soak_depth_of_one_confirms_at_one() {
+        assert_eq!(pending_tx_event(0, Some(100), 1), PendingTxEvent::InBlock);
+        assert_eq!(pending_tx_event(1, Some(100), 1), PendingTxEvent::Confirmed);
+    }
+
+    #[test]
+    fn no_block_yet_is_the_mempool_stage_and_a_height_alone_is_in_block() {
+        assert_eq!(pending_tx_event(0, None, 6), PendingTxEvent::Mempool);
+        assert_eq!(pending_tx_event(0, Some(100), 6), PendingTxEvent::InBlock);
+    }
+}
+
+#[cfg(test)]
+mod w8_pending_watch_tests {
+    use super::*;
+
+    const T: &str = "aa11";
+
+    fn see(w: &mut PendingWatch, row: Option<(u32, Option<u32>)>) -> WatchAction {
+        w.observe(T, row, false, 6, false)
+    }
+
+    #[test]
+    fn a_block_is_announced_once_then_progress_then_confirmed() {
+        let mut w = PendingWatch::default();
+        assert_eq!(see(&mut w, Some((1, Some(10)))), WatchAction::EnteredBlock);
+        assert_eq!(see(&mut w, Some((1, Some(10)))), WatchAction::Quiet);
+        assert_eq!(see(&mut w, Some((3, Some(10)))), WatchAction::Progress);
+        assert_eq!(see(&mut w, Some((6, Some(10)))), WatchAction::Confirmed);
+        assert!(w.in_block.is_empty() && w.missing.is_empty());
+    }
+
+    #[test]
+    fn at_depth_one_there_is_only_the_confirmed_note() {
+        let mut w = PendingWatch::default();
+        assert_eq!(w.observe(T, Some((1, Some(10))), false, 1, false), WatchAction::Confirmed);
+    }
+
+    #[test]
+    fn back_to_no_block_is_left_the_block_then_mempool() {
+        let mut w = PendingWatch::default();
+        see(&mut w, Some((2, Some(10))));
+        assert_eq!(see(&mut w, Some((0, None))), WatchAction::LeftBlock);
+        assert_eq!(see(&mut w, Some((0, None))), WatchAction::Mempool);
+        assert_eq!(w.observe(T, Some((0, None)), false, 6, true), WatchAction::Quiet);
+        assert_eq!(see(&mut w, Some((1, Some(12)))), WatchAction::EnteredBlock, "a later block is announced again");
+    }
+
+    #[test]
+    fn missing_from_the_history_needs_two_refreshes_and_resets_when_seen() {
+        let mut w = PendingWatch::default();
+        see(&mut w, Some((2, Some(10))));
+        for _ in 1..MISSING_TICKS_BEFORE_LEFT_BLOCK {
+            assert_eq!(see(&mut w, None), WatchAction::Quiet);
         }
-        // The same request for Alice (no funds) and for main (a different key, no funds) fails on funds, not on keys.
-        let (c, r) = post_json(format!("/wallet/send?account={alice_id}"), send.clone()).await;
-        assert_eq!(c, 400, "{r}");
-        assert!(r["error"].as_str().unwrap().contains("Insufficient"), "{r}");
+        assert_eq!(see(&mut w, Some((2, Some(10)))), WatchAction::Quiet, "seen again: counter resets");
+        for _ in 1..MISSING_TICKS_BEFORE_LEFT_BLOCK {
+            assert_eq!(see(&mut w, None), WatchAction::Quiet);
+        }
+        assert_eq!(see(&mut w, None), WatchAction::LeftBlock);
+        assert_eq!(see(&mut w, None), WatchAction::Quiet, "announced once");
+    }
 
-        // Lock Bob: he can no longer spend, and a wrong password does not unlock.
-        assert_eq!(post_json(format!("/accounts/{bob_id}/lock"), json!({})).await.0, 200);
-        let (c, r) = post_json(format!("/wallet/send?account={bob_id}"), send.clone()).await;
-        assert_eq!(c, 400);
-        assert!(r["error"].as_str().unwrap().contains("no signing key"), "{r}");
-        let (c, r) = post_json(format!("/accounts/{bob_id}/unlock"), json!({ "password": "not the password" })).await;
-        assert_eq!((c, r["error"].as_str().unwrap()), (400, "wrong password"));
-        assert_eq!(post_json(format!("/accounts/{bob_id}/unlock"), json!({ "password": "bob-password" })).await.0, 200);
-        assert_eq!(post_json(format!("/wallet/send?account={bob_id}"), send).await.0, 200);
+    #[test]
+    fn an_empty_history_is_no_evidence() {
+        let mut w = PendingWatch::default();
+        see(&mut w, Some((2, Some(10))));
+        for _ in 0..(3 * MISSING_TICKS_BEFORE_LEFT_BLOCK) {
+            assert_eq!(w.observe(T, None, true, 6, false), WatchAction::Quiet);
+        }
+        assert!(w.in_block.contains_key(T));
+    }
 
-        // Backup needs the password; removal needs ?confirm=yes and deletes the key file.
-        let (c, r) = post_json(format!("/accounts/{alice_id}/backup"), json!({ "password": "alice-password" })).await;
-        assert_eq!(c, 200);
-        assert!(r["backup"].as_str().unwrap().contains(alice["address"].as_str().unwrap()));
-        assert_eq!(http.delete(format!("{base}/accounts/{alice_id}")).send().await.unwrap().status().as_u16(), 400);
-        assert_eq!(http.delete(format!("{base}/accounts/{alice_id}?confirm=yes")).send().await.unwrap().status().as_u16(), 200);
-        assert!(!dir.path().join("accounts").join(&alice_id).exists());
-        assert_eq!(http.delete(format!("{base}/accounts/main?confirm=yes")).send().await.unwrap().status().as_u16(), 400);
+    #[test]
+    fn a_send_never_seen_in_a_block_cannot_leave_one() {
+        let mut w = PendingWatch::default();
+        for _ in 0..(3 * MISSING_TICKS_BEFORE_LEFT_BLOCK) {
+            assert_eq!(see(&mut w, None), WatchAction::Quiet);
+        }
     }
 }
