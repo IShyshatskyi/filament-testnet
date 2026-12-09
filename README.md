@@ -141,10 +141,11 @@ Testnet builds are published as [GitHub Releases](https://github.com/IShyshatsky
 (marked pre-release). **This is testnet software and it may have bugs**: read [DISCLAIMER.md](DISCLAIMER.md) first, and
 never use a key that holds anything of value.
 
-* **Linux x86_64** (glibc 2.35 or newer), **Linux aarch64**, **Android aarch64** (Termux) and **Windows x86_64**: one
-  tarball each, with `SHA256SUMS`. Check the one you downloaded before running it:
-  `sha256sum -c --ignore-missing SHA256SUMS`.
-* **macOS:** no binary yet; build from source as below.
+* **Linux x86_64** (glibc 2.35 or newer), **Linux aarch64**, **Android aarch64** (Termux), **Windows x86_64** and
+  **macOS** (Intel and Apple Silicon): one tarball each, with `SHA256SUMS`. Check the one you downloaded before
+  running it: `sha256sum -c --ignore-missing SHA256SUMS` (on macOS: `shasum -a 256 -c --ignore-missing SHA256SUMS`).
+* **macOS binaries are not notarized**, so macOS blocks them after a browser download. Run
+  `xattr -d com.apple.quarantine filament` once, or open the file with right-click, Open.
 
 Each release says which commit it was built from.
 
