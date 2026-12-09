@@ -12,7 +12,7 @@ This is experimental testnet software. See [DISCLAIMER.md](DISCLAIMER.md).
 
 **Do not** open a public issue for a security bug.
 
-Email **hcrncontact@gmail.com** with `[security]` in the subject and:
+Email **contact@hcrn.net** with `[security]` in the subject and:
 
 1. A description and the impact (a proof accepted that should not be, a funds or key issue, remote code execution, a denial of service).
 2. The affected version (`VERSION` file or commit) and network.
