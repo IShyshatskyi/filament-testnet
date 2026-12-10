@@ -320,6 +320,13 @@ pub mod escrow_api;
 #[cfg(feature = "full-node")]
 pub mod keystone_submit;
 
+/// The persisted record of what was sent, stuck rules and fee replacement.
+#[cfg(feature = "full-node")]
+pub mod sent_txs;
+
+#[cfg(feature = "full-node")]
+pub mod sent_api;
+
 #[cfg(feature = "full-node")]
 pub mod ipp_client;
 

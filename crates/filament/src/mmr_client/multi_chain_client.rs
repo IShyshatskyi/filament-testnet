@@ -136,6 +136,9 @@ pub struct MultiChainClient {
 
     /// Governance epoch length of the active network (genesis parameter); handlers get it at creation.
     epoch_length: u32,
+
+    /// Shard blocks per beacon block of the active network (genesis parameter); handlers get it at creation.
+    shard_calibration: u32,
     
     /// Whether to automatically track new shards discovered on network
     auto_discover_shards: bool,
@@ -697,6 +700,7 @@ impl MultiChainClient {
             pending_cross_chain_ops: HashMap::new(),
             max_shards,
             epoch_length: network_common::common::expand_voting::DEFAULT_EPOCH_LENGTH,
+            shard_calibration: network_common::common::genesis::genesis_config::SHARD_CALIBRATION_CONSTANT as u32,
             auto_discover_shards: false,
             network_id,
             client_version: "0.1.0".to_string(),
@@ -1486,6 +1490,7 @@ impl MultiChainClient {
             info!("Network: {:?} (genesis file network {:?})", self.network_id, cfg.beacon.network_id);
         }
         self.set_epoch_length(cfg.beacon.shard_expansion.epoch_length);
+        self.set_shard_calibration(cfg.beacon.shard_calibration);
         self.init_beacon_chain(BlockData::Beacon(BeaconBlockData::from_beacon_block(&block))).await?;
         Ok(hash)
     }
@@ -1513,6 +1518,19 @@ impl MultiChainClient {
         for h in self.shards.values_mut() {
             h.set_epoch_length(self.epoch_length);
         }
+    }
+
+    /// Set the network's shard calibration (genesis `shard_calibration`); already-created shard handlers are updated too.
+    pub fn set_shard_calibration(&mut self, shard_calibration: u32) {
+        self.shard_calibration = shard_calibration.max(1);
+        for h in self.shards.values_mut() {
+            h.set_shard_calibration(self.shard_calibration);
+        }
+    }
+
+    /// Shard calibration this client uses.
+    pub fn shard_calibration(&self) -> u32 {
+        self.shard_calibration
     }
 
     /// Governance epoch length this client uses.
@@ -1572,6 +1590,7 @@ impl MultiChainClient {
         // Create shard handler with shard ID validation
         let mut handler = ShardChainHandler::new(shard_id, genesis, shard_storage, hash_sorting_bits);
         handler.set_epoch_length(self.epoch_length);
+        handler.set_shard_calibration(self.shard_calibration);
 
         self.shards.insert(shard_id, handler);
         // Use chain_id as key instead of ChainType

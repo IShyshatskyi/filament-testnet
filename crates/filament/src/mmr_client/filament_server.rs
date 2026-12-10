@@ -29,8 +29,14 @@ use tokio::sync::{broadcast, RwLock};
 
 use crate::mmr_client::chain_handler::{ChainState, ChainType};
 use crate::mmr_client::filament_wallet::{FilamentWallet, SendRequest};
+use crate::mmr_client::keystone_submit;
 use crate::mmr_client::local_access;
 use crate::mmr_client::multi_chain_client::{ChainSyncStatus, ClientEvent, MultiChainClient};
+
+/// The name people read: shards are numbered from 1, though ids and the API's `shard_id` start at 0.
+fn shard_label(shard_id: impl Into<u64>) -> String {
+    format!("Shard {}", shard_id.into() + 1)
+}
 
 // ── Configuration ─────────────────────────────────────────────────────────────
 
@@ -438,11 +444,9 @@ pub async fn init_beacon_for_config(
     }
     let genesis = beacon_genesis_block_data(&config.network, config.genesis_file.as_deref())?;
     // Epoch length is a genesis parameter of this network (a Keystone never supplies it).
-    client.set_epoch_length(
-        beacon_genesis_config(&config.network, config.genesis_file.as_deref())?
-            .shard_expansion
-            .epoch_length,
-    );
+    let beacon_cfg = beacon_genesis_config(&config.network, config.genesis_file.as_deref())?;
+    client.set_epoch_length(beacon_cfg.shard_expansion.epoch_length);
+    client.set_shard_calibration(beacon_cfg.shard_calibration);
     client.init_beacon_chain(genesis).await
 }
 
@@ -1991,6 +1995,8 @@ pub struct FilamentAppState {
     pub f2f_inbox:  Arc<Mutex<VecDeque<F2fInboxItem>>>,
     /// Pending tx watch set (FI-5): maps txid hex → metadata.
     pub pending_txids: Arc<Mutex<HashMap<String, PendingTxMeta>>>,
+    /// What was sent, persisted (`<data_dir>/sent_txs.json`).
+    pub sent: Arc<Mutex<crate::mmr_client::sent_txs::SentStore>>,
     /// Optional ShishaNet PeerManager for Path-2 P2P inbound notifs.
     pub p2p: Arc<RwLock<Option<Arc<crate::mmr_client::filament_p2p::FilamentP2p>>>>,
     /// FIL-ACCOUNTS-1: the extra accounts of this process (`main` is `wallet`).
@@ -2014,6 +2020,7 @@ impl FilamentAppState {
             keystone_endpoints: wallet.keystone_endpoints().to_vec(),
             indexer_endpoints: wallet.indexer_endpoints().to_vec(),
         };
+        let sent_dir = std::path::PathBuf::from(&config.data_dir);
         let wallet = Arc::new(RwLock::new(wallet));
         let accounts_dir = std::path::Path::new(&config.data_dir).join("accounts");
         let accounts = crate::wallet::accounts::AccountBook::open(&accounts_dir, Arc::clone(&wallet), template.clone())
@@ -2032,6 +2039,7 @@ impl FilamentAppState {
             sync_stats: Arc::new(RwLock::new(SyncStats::new())),
             start_time: Instant::now(),
             f2f_inbox:  Arc::new(Mutex::new(VecDeque::with_capacity(64))),
+            sent: Arc::new(Mutex::new(crate::mmr_client::sent_txs::SentStore::open(&sent_dir))),
             pending_txids: Arc::new(Mutex::new(HashMap::new())),
             p2p: Arc::new(RwLock::new(None)),
             accounts: Arc::new(RwLock::new(accounts)),
@@ -2753,7 +2761,7 @@ fn thin_shard_json(shard_id: u16, t: &crate::mmr_client::thin_sync::ShardThin) -
     };
     json!({
         "chain_id": u32::from(shard_id) + 1,
-        "label": format!("Shard {shard_id}"),
+        "label": shard_label(shard_id),
         "color": "var(--c-shard)",
         "is_beacon": false,
         "height": height,
@@ -2795,7 +2803,7 @@ fn chain_to_json(state: &ChainState, sync: ChainSyncStatus) -> Value {
     } else { 0 };
     json!({
         "chain_id": state.chain_id,
-        "label": if is_beacon { "Beacon".to_string() } else { format!("Shard {}", shard_idx) },
+        "label": if is_beacon { "Beacon".to_string() } else { shard_label(shard_idx) },
         "color": if is_beacon { "var(--c-beacon)" } else { "var(--c-shard)" },
         "is_beacon": is_beacon,
         "height": height,
@@ -2856,8 +2864,13 @@ async fn wallet_fee_estimate(
 async fn wallet_send(
     State(s): State<FilamentAppState>,
     WalletSel(sel_wallet): WalletSel,
-    Json(req): Json<SendRequest>,
+    Json(body): Json<SendBody>,
 ) -> axum::response::Response {
+    let SendBody { req, keystones } = body;
+    let named = match crate::mmr_client::sent_api::parse_nodes(&keystones) {
+        Ok(n) => n,
+        Err(r) => return r,
+    };
     let (shard_id, amount_atoms) = (req.shard_id, req.amount_atoms);
     // FIL-BEACON-1: `beacon: true` sends beacon coins. The tip stamped into the transaction's expiry
     // must be the verified beacon tip (thin height under `--thin-sync`), see `verified_beacon_tip`.
@@ -2867,9 +2880,40 @@ async fn wallet_send(
         return (StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({ "error": format!("{what} not synced yet — a send needs its verified tip") }))).into_response();
     };
-    let wallet = sel_wallet.read().await;
-    match wallet.submit_transaction(&req, tip).await {
-        Ok(resp) => {
+    let (signed, configured, owner) = {
+        let wallet = sel_wallet.read().await;
+        (wallet.sign_send(&req, tip), wallet.keystone_endpoints().to_vec(), wallet.address().to_string())
+    };
+    let signed = match signed {
+        Ok(signed) => signed,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    };
+
+    // Named nodes: those and no other. Otherwise the configured list, first accept wins.
+    let http = reqwest::Client::new();
+    let chain = (!req.beacon).then_some(shard_id);
+    let (answer, results) = if named.is_empty() {
+        keystone_submit::submit_first_accept(&http, &configured, chain, &signed.bytes).await
+    } else {
+        let results = keystone_submit::submit_each(&http, &named, chain, signed.bytes.clone()).await;
+        let answer = results.iter().find_map(|r| r.answer.clone().filter(|_| r.ok));
+        (answer.ok_or_else(|| keystone_submit::no_accept(&results)), results)
+    };
+    let entry = crate::mmr_client::sent_txs::SentTx::record(
+        &signed.tx,
+        signed.txid.clone(),
+        &owner,
+        shard_id,
+        req.beacon,
+        signed.input_atoms.clone(),
+        tip,
+        crate::mmr_client::sent_api::now_ms(),
+    );
+    crate::mmr_client::sent_api::record_send(&s, entry, &results);
+
+    match answer {
+        Ok(answer) => {
+            let resp = signed.response(&req, &answer);
             let preview = &req.to[..8.min(req.to.len())];
             s.notify("INFO", "wallet", "Transaction submitted",
                 &format!("Sent {} atoms to {}…", amount_atoms, preview), Some("wallet"));
@@ -2882,10 +2926,29 @@ async fn wallet_send(
                 resp.spent_outpoints.clone(),
                 req.beacon,
             );
-            (StatusCode::OK, Json(resp)).into_response()
+            let mut reply = json!(resp);
+            if !named.is_empty() {
+                reply["results"] = json!(results);
+            }
+            (StatusCode::OK, Json(reply)).into_response()
         }
-        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+        Err(e) => {
+            let mut reply = json!({ "error": e });
+            if !named.is_empty() {
+                reply["results"] = json!(results);
+            }
+            (StatusCode::BAD_REQUEST, Json(reply)).into_response()
+        }
     }
+}
+
+/// `POST /wallet/send`: a [`SendRequest`] plus, optionally, the only nodes to send it to.
+#[derive(Deserialize)]
+struct SendBody {
+    #[serde(flatten)]
+    req: SendRequest,
+    #[serde(default)]
+    keystones: Vec<String>,
 }
 
 /// F-IDX-2: advisory transaction stage from a configured Eratosthenes indexer.
@@ -2960,7 +3023,7 @@ async fn wallet_tx_stage_post(
         }))).into_response();
     };
 
-    match fetch_indexer_tx_status(&s, &tx_hex, shard_id, beacon).await {
+    match fetch_indexer_tx_status(&s, &tx_hex, shard_id, beacon, true).await {
         Ok(mut out) => {
             let reported = out.get("txid").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let store_id = match txid_hint {
@@ -2992,7 +3055,7 @@ async fn query_indexer_tx_status(
     beacon: bool,
     txid_hint: &str,
 ) -> axum::response::Response {
-    match fetch_indexer_tx_status(s, tx_hex, shard_id, beacon).await {
+    match fetch_indexer_tx_status(s, tx_hex, shard_id, beacon, true).await {
         Ok(mut out) => {
             if let Some(obj) = out.as_object_mut() {
                 obj.insert("advisory".into(), json!(true));
@@ -3009,11 +3072,14 @@ async fn query_indexer_tx_status(
     }
 }
 
-async fn fetch_indexer_tx_status(
+/// `admit = false` asks an indexer to answer from what it knows and not to take the transaction into
+/// its mempool (which would relay it again).
+pub(crate) async fn fetch_indexer_tx_status(
     s: &FilamentAppState,
     tx_hex: &str,
     shard_id: u16,
     beacon: bool,
+    admit: bool,
 ) -> Result<Value, (StatusCode, String)> {
     let endpoints = {
         let w = s.wallet.read().await;
@@ -3030,16 +3096,19 @@ async fn fetch_indexer_tx_status(
         .ok()
         .filter(|b| !b.is_empty())
         .ok_or((StatusCode::BAD_REQUEST, "tx_hex is not valid hex".into()))?;
-    let qs = if beacon {
+    let mut qs = if beacon {
         "chain=beacon".to_string()
     } else {
         format!("shard={shard_id}")
     };
+    if !admit {
+        qs.push_str("&admit=false");
+    }
     let http = reqwest::Client::new();
     let mut last_err = String::from("all indexer endpoints failed");
     for ep in &endpoints {
         let url = format!("{}/tx/status?{qs}", ep.trim_end_matches('/'));
-        match http.post(&url).body(bytes.clone()).send().await {
+        match http.post(&url).body(bytes.clone()).timeout(Duration::from_secs(5)).send().await {
             Ok(r) => {
                 let status = r.status();
                 let body: Value = r.json().await.unwrap_or(Value::Null);
@@ -3746,6 +3815,9 @@ async fn config_set(
 #[derive(Deserialize)]
 struct BroadcastRequest {
     tx_hex:   String,
+    /// Send to these nodes only (every one of them); empty = the configured list, first accept wins.
+    #[serde(default)]
+    keystones: Vec<String>,
     #[serde(default)]
     shard_id: u16,
     /// Broadcast on the beacon chain (`/mempool/submit/beacon`); `shard_id` is then ignored.
@@ -3758,28 +3830,69 @@ struct BroadcastRequest {
 /// endpoint to accept wins; the rest aren't waited on.
 async fn wallet_broadcast(
     State(s): State<FilamentAppState>,
+    WalletSel(sel_wallet): WalletSel,
     Json(req): Json<BroadcastRequest>,
 ) -> axum::response::Response {
     // FIL-BCAST-1: raw bytes to Keystone POST /mempool/submit (there is no Keystone
     // /wallet/broadcast route; this used to forward JSON there and always failed).
-    let endpoints = s.config.read().await.effective_keystone_endpoints(None);
+    let named = match crate::mmr_client::sent_api::parse_nodes(&req.keystones) {
+        Ok(n) => n,
+        Err(r) => return r,
+    };
+    let (bytes, tx) = match keystone_submit::parse_signed(&req.tx_hex) {
+        Ok(parsed) => parsed,
+        Err(e) => return (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
+    };
     let target = (!req.beacon).then_some(req.shard_id);
-    match crate::mmr_client::keystone_submit::broadcast_hex_chain(&reqwest::Client::new(), &endpoints, target, &req.tx_hex).await {
-        Ok(json) => {
-            if let Some(txid) = json.get("txid").and_then(|v| v.as_str()) {
-                s.notify("INFO", "wallet", "Transaction broadcast", &format!("tx {}… accepted by Keystone", &txid[..8.min(txid.len())]), Some("wallet"));
-                s.watch_outbound(
-                    txid.to_string(),
-                    req.shard_id,
-                    0,
-                    req.tx_hex.clone(),
-                    Vec::new(),
-                    req.beacon,
-                );
+    let chain_id = match target {
+        Some(shard) => network_common::transaction::shard_chain_id(shard),
+        None => network_common::transaction::BEACON_CHAIN_ID,
+    };
+    let txid = hex::encode(tx.txid(chain_id).0);
+    let http = reqwest::Client::new();
+    let (answer, results) = if named.is_empty() {
+        let endpoints = s.config.read().await.effective_keystone_endpoints(None);
+        keystone_submit::submit_first_accept(&http, &endpoints, target, &bytes).await
+    } else {
+        let results = keystone_submit::submit_each(&http, &named, target, bytes).await;
+        let answer = results.iter().find_map(|r| r.answer.clone().filter(|_| r.ok));
+        (answer.ok_or_else(|| keystone_submit::no_accept(&results)), results)
+    };
+    let owner = sel_wallet.read().await.address().to_string();
+    let tip = crate::mmr_client::escrow_api::local_tip(&*s.client.read().await, target).await.unwrap_or(0);
+    // Input values are unknown for a transaction Filament did not build: it can be sent again, not replaced.
+    let entry = crate::mmr_client::sent_txs::SentTx::record(
+        &tx,
+        txid.clone(),
+        &owner,
+        req.shard_id,
+        req.beacon,
+        Vec::new(),
+        tip,
+        crate::mmr_client::sent_api::now_ms(),
+    );
+    crate::mmr_client::sent_api::record_send(&s, entry, &results);
+
+    match answer {
+        Ok(mut json) => {
+            if let Some(obj) = json.as_object_mut() {
+                obj.entry("txid").or_insert(Value::String(txid.clone()));
+                if !named.is_empty() {
+                    obj.insert("results".into(), json!(results));
+                }
             }
+            let txid = json.get("txid").and_then(|v| v.as_str()).unwrap_or(&txid).to_string();
+            s.notify("INFO", "wallet", "Transaction broadcast", &format!("tx {}… accepted by Keystone", &txid[..8.min(txid.len())]), Some("wallet"));
+            s.watch_outbound(txid, req.shard_id, 0, req.tx_hex.clone(), Vec::new(), req.beacon);
             (StatusCode::OK, Json(json)).into_response()
         }
-        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
+        Err(e) => {
+            let mut reply = json!({ "error": e });
+            if !named.is_empty() {
+                reply["results"] = json!(results);
+            }
+            (StatusCode::BAD_GATEWAY, Json(reply)).into_response()
+        }
     }
 }
 
@@ -4764,7 +4877,7 @@ async fn background_task(s: FilamentAppState) {
                 let (s_phase, s_height, s_progress) = sync_status_parts(&shard_status, shard_tip);
                 chain_entries.push(ChainSyncEntry {
                     chain_id: shard_id + 1,
-                    label: format!("Shard {}", shard_id),
+                    label: shard_label(shard_id),
                     phase: s_phase,
                     height: s_height,
                     tip: shard_tip,
@@ -4784,7 +4897,7 @@ async fn background_task(s: FilamentAppState) {
                     let (phase, height, progress) = sync_status_parts(&status, tip);
                     chain_entries.push(ChainSyncEntry {
                         chain_id: u32::from(id) + 1,
-                        label: format!("Shard {id}"),
+                        label: shard_label(id),
                         phase,
                         height,
                         tip,
@@ -5125,6 +5238,7 @@ pub async fn start_server(
     let app = Router::new()
         .route("/health",           get(health))
         .merge(wallet_account_routes())
+        .merge(crate::mmr_client::sent_api::sent_routes())
         .route("/chain/all",        get(chain_all))
         .route("/chain/beacon",     get(chain_beacon))
         .route("/chain/shard/{id}", get(chain_shard))
@@ -5171,6 +5285,17 @@ pub async fn start_server(
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod shard_label_tests {
+    use super::shard_label;
+
+    #[test]
+    fn shard_names_count_from_one() {
+        assert_eq!(shard_label(0u16), "Shard 1");
+        assert_eq!(shard_label(14u32), "Shard 15");
+    }
 }
 
 #[cfg(test)]

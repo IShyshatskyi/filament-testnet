@@ -240,10 +240,37 @@ Settings persist in the data directory, and flags override only what they set.
 **HTTP API** on `127.0.0.1:7380` (loopback only). Groups: `/health` (`status`, `uptime_secs`, `version`); `GET /network` (the network name, its shard count at genesis and the epoch length, from the genesis file or the preset; the count can grow later through expansion votes);
 `/sync/{status,trust,proof-latency}`; `/chain/{all,beacon,shard/{id}}`; `/peers`; `POST /proofs/verify` (positional: `{shard_id, height, output_idx, recipient?, amount_atoms?}`; a txid alone is refused, since proofs are positional; the reply carries `assurance` = `verified_chain` or `keystone_quorum`, the named checks and the reason);
 `/events` (SSE); `/config`, `/logs`, `/notifications`; `/accounts/…`;
-`/wallet/{address,balance,utxos,history,fee,send,sign,sign-message,broadcast}`;
+`/wallet/{address,balance,utxos,history,fee,send,sign,sign-message,broadcast}`; `/wallet/sent…` (below);
 `/invoice/{create,list,parse,{id},{id}/cancel,{id}/hints}`; `/contacts`; `/escrow/…`;
 `/f2f/{pubkey,messages,send}`. The wallet routes are experimental on testnet. Keep a Keystone's
 wallet port off the public internet.
+
+**Sent transactions.** Filament keeps what `/wallet/send`, `/wallet/broadcast`, rebroadcast and replace
+submitted in `<data_dir>/sent_txs.json` (mode 0600: signed transactions, never keys; the newest 500, up to
+60 days). A send is kept when a node accepted it, or when none refused it (the answer may have been lost).
+
+| Route | Does |
+|---|---|
+| `GET /wallet/sent?status=1` | The list with a `stage` each: `pending`, `stuck`, `included`, `replaced`, `conflicted`, `unknown`, `unchecked`. `status=1` asks the indexer. |
+| `GET /wallet/sent/{txid}` | One entry, the indexer's answer, why it counts as stuck and what can be done |
+| `GET /wallet/sent/{txid}/hex` | The signed bytes, as a receipt of what was signed |
+| `POST /wallet/sent/{txid}/rebroadcast` `{keystones?}` | Sends the same bytes again. Nothing is signed. |
+| `POST /wallet/sent/{txid}/replace` `{fee_atoms, keystones?, dry_run?}` | Signs a replacement with a higher total fee |
+
+`/wallet/send` and `/wallet/broadcast` also take `keystones`: a list of node URLs, and then only those get the
+transaction (without it, the configured list and the first node that accepts). All of these take `?account=`.
+
+A replacement spends the same inputs and pays every payee the same amount; only the fee and your change
+output differ, and the signed result is checked for that before it is sent. A node keeps the first spend it
+saw (there is no replace-by-fee), so a node that holds the original refuses the replacement: name a different
+node. Only one of the two can ever be included.
+
+A send is stuck when it is not in a block after `FILAMENT_STUCK_AFTER_SECS` (default 600), or the indexer
+reports it dropped or at risk, or has no record of it two minutes after a node accepted it. Status checks ask
+the indexer with `admit=false`, so that checking does not rebroadcast; an indexer that predates the flag
+ignores it. A replaced original is never asked about.
+
+None of these routes is open to the testnet portal origin.
 
 **Who can call it.** There is no login, so every request is checked before any route runs
 (`local_access.rs`):

@@ -289,6 +289,11 @@ mod tests {
             (Method::GET, "/wallet/address/"),
             (Method::POST, "/config"),
             (Method::GET, "/accounts"),
+            (Method::GET, "/wallet/sent"),
+            (Method::GET, "/wallet/sent/ab"),
+            (Method::GET, "/wallet/sent/ab/hex"),
+            (Method::POST, "/wallet/sent/ab/rebroadcast"),
+            (Method::POST, "/wallet/sent/ab/replace"),
         ] {
             assert!(
                 !p.origin_allowed(portal, &method, path),

@@ -6,48 +6,131 @@
 // escrow recovery. (Keystone's `/wallet/send` is a stub that returns a zero txid and
 // `/wallet/broadcast` does not exist — FIL-SEND-1 / FIL-BCAST-1.)
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// Post `bytes` to the first endpoint that accepts them. MNT-7 propagation redundancy, not a
-/// trust check: one accept is enough. The error carries the last refusal (Keystone answers
-/// `{"status":"rejected","reason":…}`).
+/// What one node answered.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeResult {
+    pub keystone: String,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// The node answered and refused, as opposed to not being reached.
+    #[serde(default)]
+    pub refused: bool,
+}
+
+async fn post_to(http: &reqwest::Client, endpoint: &str, shard_id: Option<u16>, bytes: Vec<u8>) -> NodeResult {
+    let base = endpoint.trim_end_matches('/');
+    let url = match shard_id {
+        Some(s) => format!("{base}/mempool/submit?shard={s}"),
+        None => format!("{base}/mempool/submit/beacon"),
+    };
+    let mut result = NodeResult { keystone: base.to_string(), ok: false, answer: None, error: None, refused: false };
+    match http
+        .post(&url)
+        .header("content-type", "application/octet-stream")
+        .body(bytes)
+        .timeout(std::time::Duration::from_secs(10))
+        .send()
+        .await
+    {
+        Ok(resp) => {
+            let ok = resp.status().is_success();
+            let status = resp.status().as_u16();
+            let body: Value = resp.json().await.unwrap_or_else(|_| serde_json::json!({ "status": status }));
+            if ok {
+                result.ok = true;
+                result.answer = Some(body);
+            } else {
+                result.refused = true;
+                // A node answers `{"status":"rejected","reason":…}`: show the reason, not the JSON.
+                result.error = Some(body["reason"].as_str().map(str::to_string).unwrap_or_else(|| body.to_string()));
+            }
+        }
+        Err(e) => result.error = Some(e.to_string()),
+    }
+    result
+}
+
+/// Try the endpoints in order and stop at the first that accepts. MNT-7 propagation redundancy, not a
+/// trust check: one accept is enough. Returns the answer (or the last refusal) and every attempt made.
+pub async fn submit_first_accept(
+    http: &reqwest::Client,
+    endpoints: &[String],
+    shard_id: Option<u16>,
+    bytes: &[u8],
+) -> (Result<Value, String>, Vec<NodeResult>) {
+    let mut tried = Vec::new();
+    for ep in endpoints {
+        let result = post_to(http, ep, shard_id, bytes.to_vec()).await;
+        let answer = result.answer.clone().filter(|_| result.ok);
+        tried.push(result);
+        if let Some(answer) = answer {
+            return (Ok(answer), tried);
+        }
+    }
+    (Err(no_accept(&tried)), tried)
+}
+
+/// Send to every one of the named endpoints, and to no other.
+pub async fn submit_each(
+    http: &reqwest::Client,
+    endpoints: &[String],
+    shard_id: Option<u16>,
+    bytes: Vec<u8>,
+) -> Vec<NodeResult> {
+    futures_util::future::join_all(endpoints.iter().map(|ep| post_to(http, ep, shard_id, bytes.clone()))).await
+}
+
+/// The error text when nothing accepted: the last answer (`{"status":"rejected","reason":…}`).
+pub fn no_accept(tried: &[NodeResult]) -> String {
+    match tried.last() {
+        None => "no Keystone endpoint configured".into(),
+        Some(r) => format!(
+            "no Keystone accepted the transaction ({}: {})",
+            r.keystone,
+            r.error.as_deref().unwrap_or("no answer")
+        ),
+    }
+}
+
+/// Post `bytes` to the first endpoint that accepts them.
 pub async fn submit_raw_tx(
     http: &reqwest::Client,
     endpoints: &[String],
     shard_id: Option<u16>,
     bytes: Vec<u8>,
 ) -> Result<Value, String> {
-    if endpoints.is_empty() {
-        return Err("no Keystone endpoint configured".into());
+    submit_first_accept(http, endpoints, shard_id, &bytes).await.0
+}
+
+/// A node URL a request may name: `http(s)://host[:port][/path]`, scheme and host lower-cased, no
+/// trailing slash, no user, query or fragment.
+pub fn normalize_keystone_url(raw: &str) -> Option<String> {
+    let url = reqwest::Url::parse(raw.trim()).ok()?;
+    let plain = matches!(url.scheme(), "http" | "https")
+        && url.host_str().is_some()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none();
+    plain.then(|| url.as_str().trim_end_matches('/').to_string())
+}
+
+/// Decode a signed transaction given as hex and check that every input has a witness.
+pub fn parse_signed(tx_hex: &str) -> Result<(Vec<u8>, network_common::transaction::Transaction), String> {
+    let bytes = hex::decode(tx_hex.trim()).map_err(|_| "transaction must be hex".to_string())?;
+    let tx = network_common::transaction::Transaction::deserialize_with_witnesses(&bytes).map_err(|e| {
+        format!("not a signed transaction (expected serialize_with_witnesses bytes): {e:?}")
+    })?;
+    if tx.witnesses.len() != tx.inputs.len() {
+        return Err(format!("{} inputs but {} witnesses — sign every input first", tx.inputs.len(), tx.witnesses.len()));
     }
-    let mut last = String::new();
-    for ep in endpoints {
-        let base = ep.trim_end_matches('/');
-        let url = match shard_id {
-            Some(s) => format!("{base}/mempool/submit?shard={s}"),
-            None => format!("{base}/mempool/submit/beacon"),
-        };
-        match http
-            .post(&url)
-            .header("content-type", "application/octet-stream")
-            .body(bytes.clone())
-            .timeout(std::time::Duration::from_secs(10))
-            .send()
-            .await
-        {
-            Ok(resp) => {
-                let ok = resp.status().is_success();
-                let status = resp.status().as_u16();
-                let body: Value = resp.json().await.unwrap_or_else(|_| serde_json::json!({ "status": status }));
-                if ok {
-                    return Ok(body);
-                }
-                last = format!("{base}: {body}");
-            }
-            Err(e) => last = format!("{base}: {e}"),
-        }
-    }
-    Err(format!("no Keystone accepted the transaction ({last})"))
+    Ok((bytes, tx))
 }
 
 /// Broadcast a signed transaction given as hex. The bytes must be
@@ -71,13 +154,7 @@ pub async fn broadcast_hex_chain(
     shard_id: Option<u16>,
     tx_hex: &str,
 ) -> Result<Value, String> {
-    let bytes = hex::decode(tx_hex.trim()).map_err(|_| "transaction must be hex".to_string())?;
-    let tx = network_common::transaction::Transaction::deserialize_with_witnesses(&bytes).map_err(|e| {
-        format!("not a signed transaction (expected serialize_with_witnesses bytes): {e:?}")
-    })?;
-    if tx.witnesses.len() != tx.inputs.len() {
-        return Err(format!("{} inputs but {} witnesses — sign every input first", tx.inputs.len(), tx.witnesses.len()));
-    }
+    let (bytes, tx) = parse_signed(tx_hex)?;
     let chain_id = match shard_id {
         Some(s) => network_common::transaction::shard_chain_id(s),
         None => network_common::transaction::BEACON_CHAIN_ID,
@@ -225,6 +302,31 @@ mod tests {
         let hex_tx = hex::encode(&bytes);
         let out = broadcast_hex_chain(&reqwest::Client::new(), &wallet.keystone_endpoints().to_vec(), None, &hex_tx).await.unwrap();
         assert_eq!(out["txid"], serde_json::json!(resp.txid));
+    }
+
+    #[tokio::test]
+    async fn a_refusal_carries_the_nodes_reason_as_plain_text() {
+        let app = Router::new().route(
+            "/mempool/submit",
+            post(|| async {
+                (axum::http::StatusCode::BAD_REQUEST, Json(serde_json::json!({ "status": "rejected", "reason": "fee too low" })))
+            }),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ep = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let results = submit_each(&reqwest::Client::new(), &[ep], Some(0), vec![1]).await;
+        assert!(results[0].refused && !results[0].ok);
+        assert_eq!(results[0].error.as_deref(), Some("fee too low"));
+    }
+
+    #[test]
+    fn node_urls_are_normalised_and_odd_ones_refused() {
+        assert_eq!(normalize_keystone_url(" HTTP://Node.Example:18180/ ").as_deref(), Some("http://node.example:18180"));
+        assert_eq!(normalize_keystone_url("https://host/keystone/").as_deref(), Some("https://host/keystone"));
+        for bad in ["", "node:18180", "ftp://x", "http://u@host", "http://host/?a=1", "javascript:alert(1)"] {
+            assert_eq!(normalize_keystone_url(bad), None, "{bad}");
+        }
     }
 
     #[tokio::test]

@@ -198,6 +198,32 @@ pub struct SendResponse {
     pub spent_outpoints: Vec<SpentOutpoint>,
 }
 
+/// A send that is signed and not yet submitted.
+#[cfg(feature = "full-node")]
+pub struct SignedSend {
+    pub txid: String,
+    pub tx: Transaction,
+    pub bytes: Vec<u8>,
+    pub spent_outpoints: Vec<SpentOutpoint>,
+    /// What each input is worth, in input order.
+    pub input_atoms: Vec<u64>,
+}
+
+#[cfg(feature = "full-node")]
+impl SignedSend {
+    /// The reply to `/wallet/send` once a node accepted it with `answer`.
+    pub fn response(&self, req: &SendRequest, answer: &serde_json::Value) -> SendResponse {
+        SendResponse {
+            txid: self.txid.clone(),
+            status: answer.get("status").and_then(|v| v.as_str()).unwrap_or("accepted").to_string(),
+            tx_hex: hex::encode(&self.bytes),
+            shard_id: req.shard_id,
+            beacon: req.beacon,
+            spent_outpoints: self.spent_outpoints.clone(),
+        }
+    }
+}
+
 // ── FilamentWallet ────────────────────────────────────────────────────────────
 
 /// MNT-7: outcome of fanning a wallet-data refresh out to every configured
@@ -788,6 +814,20 @@ impl FilamentWallet {
     /// expiry); the txid returned is the one the node reports.
     #[cfg(feature = "full-node")]
     pub async fn submit_transaction(&self, req: &SendRequest, current_height: u32) -> Result<SendResponse, String> {
+        let signed = self.sign_send(req, current_height)?;
+        let answer = crate::mmr_client::keystone_submit::submit_raw_tx(
+            &self.http,
+            &self.keystone_endpoints,
+            (!req.beacon).then_some(req.shard_id),
+            signed.bytes.clone(),
+        )
+        .await?;
+        Ok(signed.response(req, &answer))
+    }
+
+    /// Select coins, build and sign a send with the wallet's held key. Nothing is submitted.
+    #[cfg(feature = "full-node")]
+    pub fn sign_send(&self, req: &SendRequest, current_height: u32) -> Result<SignedSend, String> {
         let key = self
             .signing_key
             .ok_or("no signing key attached — unlock the hot key (desktop) or start Filament with --signing-key-file")?;
@@ -796,6 +836,7 @@ impl FilamentWallet {
         } else {
             self.select_utxos_for_amount(req.amount_atoms, req.fee_atoms, Some(req.shard_id))?
         };
+        let input_atoms: Vec<u64> = selected.iter().map(|u| (u.value * ATOMS_PER_COIN).round() as u64).collect();
         let (mut tx, witnesses) = self.build_signed_transaction_with_key(req, &selected, &key, current_height)?;
         tx.witnesses = witnesses;
         let txid = hex::encode(tx.txid(req.chain_id()).0);
@@ -808,23 +849,7 @@ impl FilamentWallet {
             })
             .collect();
         let bytes = tx.serialize_with_witnesses();
-        let tx_hex = hex::encode(&bytes);
-        let answer = crate::mmr_client::keystone_submit::submit_raw_tx(
-            &self.http,
-            &self.keystone_endpoints,
-            (!req.beacon).then_some(req.shard_id),
-            bytes,
-        )
-        .await?;
-        let status = answer.get("status").and_then(|v| v.as_str()).unwrap_or("accepted").to_string();
-        Ok(SendResponse {
-            txid,
-            status,
-            tx_hex,
-            shard_id: req.shard_id,
-            beacon: req.beacon,
-            spent_outpoints,
-        })
+        Ok(SignedSend { txid, tx, bytes, spent_outpoints, input_atoms })
     }
 
     #[cfg(not(feature = "full-node"))]

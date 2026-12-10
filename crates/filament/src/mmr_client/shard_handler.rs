@@ -35,6 +35,15 @@ pub enum CrossShardStatus {
     Failed,
 }
 
+/// The beacon governance epoch a shard height falls in: one epoch spans `epoch_length * shard_calibration` shard
+/// heights (`shard_calibration` is the network's own genesis value, 16 on the standard networks, 1 on fast ones).
+pub fn epoch_for_shard_height(height: u32, epoch_length: u32, shard_calibration: u32) -> u32 {
+    let span = (epoch_length.max(1) as u64)
+        .saturating_mul(shard_calibration.max(1) as u64)
+        .min(u32::MAX as u64) as u32;
+    height / span.max(1)
+}
+
 /// Shard chain specific handler
 pub struct ShardChainHandler {
     /// Base chain handler
@@ -48,7 +57,9 @@ pub struct ShardChainHandler {
 
     /// Governance epoch length of this network, from its genesis (never a process global).
     epoch_length: u32,
-    
+
+    /// Shard blocks per beacon block on this network (genesis `shard_calibration`; 16 on the standard networks, 1 on fast ones).
+    shard_calibration: u32,
     
     /// Cross-shard transaction cache
     cross_shard_tx_cache: HashMap<[u8; 32], CrossShardTxInfo>,
@@ -84,6 +95,7 @@ impl ShardChainHandler {
             shard_id,
             current_epoch: 0,
             epoch_length: network_common::common::expand_voting::DEFAULT_EPOCH_LENGTH,
+            shard_calibration: network_common::common::genesis::genesis_config::SHARD_CALIBRATION_CONSTANT as u32,
             cross_shard_tx_cache: HashMap::new(),
         }
     }
@@ -91,6 +103,11 @@ impl ShardChainHandler {
     /// Set the network's governance epoch length (from its genesis `shard_expansion.epoch_length`).
     pub fn set_epoch_length(&mut self, epoch_length: u32) {
         self.epoch_length = epoch_length.max(1);
+    }
+
+    /// Set the network's shard calibration (genesis `shard_calibration`). Without it the standard 16 is assumed.
+    pub fn set_shard_calibration(&mut self, shard_calibration: u32) {
+        self.shard_calibration = shard_calibration.max(1);
     }
     
     /// Get current chain state
@@ -184,15 +201,12 @@ impl ShardChainHandler {
     fn update_epoch(&mut self) {
         let height = self.handler.state().height();
         // A shard height maps to the beacon governance epoch through the
-        // genesis-fixed calibration (one shard block = 1/16 beacon block), so
+        // genesis-fixed calibration (one shard block = 1/`shard_calibration` beacon block), so
         // one governance epoch spans `epoch_length() * calibration` shard
         // heights. `update_from_beacon` is the authoritative path; this is the
         // fallback when no beacon epoch is pushed.
-        let span = (self.epoch_length.max(1) as u64)
-            .saturating_mul(network_common::common::genesis::genesis_config::SHARD_CALIBRATION_CONSTANT)
-            .min(u32::MAX as u64) as u32;
-        let new_epoch = height / span.max(1);
-        
+        let new_epoch = epoch_for_shard_height(height, self.epoch_length, self.shard_calibration);
+
         if new_epoch != self.current_epoch {
             info!(
                 "Shard {}: Epoch transition {} -> {}",
@@ -208,6 +222,19 @@ impl ShardChainHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_epoch_of_a_shard_height_follows_the_networks_calibration() {
+        // Standard network: 4096 * 16 shard heights per epoch.
+        assert_eq!(epoch_for_shard_height(65_535, 4096, 16), 0);
+        assert_eq!(epoch_for_shard_height(65_536, 4096, 16), 1);
+        // Calibration 1 (fast profiles): the same height is epoch 16, not 1 (the old constant-16 answer).
+        assert_eq!(epoch_for_shard_height(65_536, 4096, 1), 16);
+        assert_eq!(epoch_for_shard_height(511, 512, 1), 0);
+        assert_eq!(epoch_for_shard_height(512, 512, 1), 1);
+        // Zero is read as 1, never a division by zero.
+        assert_eq!(epoch_for_shard_height(10, 0, 0), 10);
+    }
     use network_common::common::proofs::types::BeaconBlockData;
     use network_common::common::crypto::weighted_hash::WeightedHash;
     use crate::mmr_client::storage::InMemoryStorage;
