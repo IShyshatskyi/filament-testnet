@@ -222,20 +222,25 @@ cargo build --release -p filament --features full-node --bin filament
 
 | Flag | Meaning |
 |---|---|
-| `--network` | `mainnet`, `testnet1`, `testnet2`, `testnet3`, `devnet`, `testnet-stress` |
+| `--network` | `mainnet`, `testnet1` (default), `testnet2`, `testnet3`, `devnet`, `testnet-stress`. Selects the preset genesis when no genesis file is given, and the P2P network magic. |
 | `--genesis-file PATH` (`--genesis`) | The genesis file the nodes load. Required for anything but a stock preset, including live cells (generated or time-patched genesis); keep `--network` alongside it for the P2P magic. |
-| `--keystone URL`, `--keystone-extra URL` (repeatable) | Keystone REST endpoints. Wallet operations fan out to all of them. |
-| `--keystone-summary-port N` | Port of the light-client API on each Keystone host (default 8080). Each Keystone URL's port is replaced with `N` for summary polling, so a port in the URL alone is not enough. `0` keeps each URL's port. Live cells serve it on the Keystone HTTP port the operator published (18180 on recent cells, sometimes 18081). |
+| `--keystone URL`, `--keystone-extra URL` (repeatable) | Keystone endpoints, written `http://HOST:PORT`. Wallet operations fan out to all of them, and their hosts are polled for chain summaries (see the next row). |
+| `--keystone-summary-port N` | Port of the light-client API on each Keystone host (default 8080). Each Keystone URL's port is replaced with `N` for summary polling, so a port in the URL alone is not enough. `0` keeps each URL's port. A URL that does not end in a port number (no port, or a trailing `/` or path) is skipped for summary polling. A Keystone serves this API on its HTTP port, 8080 by default and bound to loopback until its operator publishes it; live cells use the published port (18180 on recent cells, sometimes 18081). |
 | `--keystone-p2p-port N` | node P2P port on each Keystone host (default 18334; 0 skips the dial) |
 | `--manual-peer HOST:PORT` (repeatable) | An explicit P2P peer |
-| `--disable-p2p`, `--p2p-listen HOST:PORT` | Path-2 P2P off, or the listen address |
-| `--thin-sync`, `--thin-shard N` (repeatable) | Thin sync for the beacon, and for shard N |
+| `--disable-p2p`, `--p2p-listen HOST:PORT` | Path-2 P2P off (it is on by default), or the listen address |
+| `--thin-sync`, `--thin-shard N` (repeatable) | Thin sync for the beacon (off by default), and for shard N |
 | `--allow-single-keystone` | Accept a quorum of one |
 | `--confirmation-depth N` | Depth before an invoice confirms (default 6) |
 | `--indexer URL` (repeatable) | Eratosthenes endpoints, used by the escrow funding watch |
 | `--address HEX`, `--signing-key-file`, `--data-dir`, `--port` | Wallet address and key, data directory, API port (default 7380) |
 
-Settings persist in the data directory, and flags override only what they set.
+Settings are saved to `<data_dir>/config.toml` only when they change through the API (`POST /config`, adding or
+forgetting a peer). When that file exists it is loaded at startup and flags override only what they set, with
+exceptions: `--keystone-summary-port`, `--indexer` and `--signing-key-file` are ignored in favour of the file;
+`--network testnet1` cannot override it, because it equals the default; `--keystone-extra` replaces the saved list;
+and `--thin-sync`, `--allow-single-keystone` and `--disable-p2p` can only switch their setting on (or P2P off), never
+back. Edit or remove the file to change those.
 
 **HTTP API** on `127.0.0.1:7380` (loopback only). Groups: `/health` (`status`, `uptime_secs`, `version`); `GET /network` (the network name, its shard count at genesis and the epoch length, from the genesis file or the preset; the count can grow later through expansion votes);
 `/sync/{status,trust,proof-latency}`; `/chain/{all,beacon,shard/{id}}`; `/peers`; `POST /proofs/verify` (positional: `{shard_id, height, output_idx, recipient?, amount_atoms?}`; a txid alone is refused, since proofs are positional; the reply carries `assurance` = `verified_chain` or `keystone_quorum`, the named checks and the reason);

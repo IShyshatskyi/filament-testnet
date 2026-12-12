@@ -176,7 +176,8 @@ Live cells usually differ from the defaults above in two ways:
   cells, sometimes 18081. Use whatever port the operator published. Filament rewrites every Keystone
   URL onto `--keystone-summary-port` (default 8080), so writing the port only in the URL is not
   enough: pass it as `--keystone-summary-port` too, or pass `--keystone-summary-port 0` to keep the
-  port from each URL.
+  port from each URL. Write each URL as `http://HOST:PORT`, with no trailing `/` or path: a URL that does
+  not end in a port number is skipped for summary polling.
 * **Genesis.** Generated and time-patched cells do not match the compiled preset. Pass the cell's
   genesis file (the one its nodes load, from the operator) with `--genesis-file`. Keep `--network`
   as well: it selects the P2P network magic.
@@ -210,6 +211,9 @@ Notes:
   `Invalid chain summary proof` or `Wrong network`. On a live cell, add `--genesis-file` too. `--version` and `--help` are not handled
   separately: they start the client.
 * Two Keystones give a quorum. With one, add `--allow-single-keystone` and accept the weaker trust.
+* If the data directory (`--data-dir`, default `./filament-data`) holds a `config.toml` saved through the API,
+  it wins over some flags, `--keystone-summary-port` among them. See [docs/reference.md](docs/reference.md),
+  section 7.
 * `--thin-sync` is off by default until it has run against a live fleet. Without it Filament polls the
   older, much larger chain summary.
 * Add `--thin-shard N` to follow shard `N`; an open invoice also starts following its shard.
