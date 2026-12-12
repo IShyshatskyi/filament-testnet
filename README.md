@@ -129,11 +129,12 @@ Start difficulty, target ceilings and the epoch lengths of each preset are in
 is running: test networks are short-lived and start fresh.
 
 `--network` must match the chain your Keystone serves. A mismatch appears as
-`Invalid chain summary proof`. For a local or custom chain, pass its genesis file with
-`--genesis-file`.
+`Invalid chain summary proof`. For a local or custom chain, or a live cell, pass its genesis file with
+`--genesis-file` as well (see [Joining a live cell](#joining-a-live-cell)).
 
 There is **no always-on public Keystone** right now. Point Filament at one you run, or one whose
-operator gave you its URL, and check it first: `curl -s http://KEYSTONE_HOST:8080/health`.
+operator gave you its URL, and check it first: `curl -s http://KEYSTONE_HOST:PORT/health`, where
+`PORT` is the Keystone HTTP port the operator published (8080 is only the binary's default).
 
 ## Download
 
@@ -155,6 +156,9 @@ Each release says which commit it was built from.
 cargo build --release -p filament --features full-node --bin filament
 ```
 
+Against Keystones that serve the light-client API on the binary's default port (8080) and run the
+stock preset:
+
 ```bash
 ./target/release/filament \
   --network testnet2 \
@@ -163,6 +167,35 @@ cargo build --release -p filament --features full-node --bin filament
   --thin-sync \
   --disable-p2p
 ```
+
+### Joining a live cell
+
+Live cells usually differ from the defaults above in two ways:
+
+* **Port.** A live cell serves the light-client API on its Keystone HTTP port: 18180 on recent public
+  cells, sometimes 18081. Use whatever port the operator published. Filament rewrites every Keystone
+  URL onto `--keystone-summary-port` (default 8080), so writing the port only in the URL is not
+  enough: pass it as `--keystone-summary-port` too, or pass `--keystone-summary-port 0` to keep the
+  port from each URL.
+* **Genesis.** Generated and time-patched cells do not match the compiled preset. Pass the cell's
+  genesis file (the one its nodes load, from the operator) with `--genesis-file`. Keep `--network`
+  as well: it selects the P2P network magic.
+
+```bash
+curl -s http://KEYSTONE_A:PORT/health
+
+./target/release/filament \
+  --network NETWORK_NAME \
+  --genesis-file /path/to/cell_genesis.toml \
+  --keystone 'http://KEYSTONE_A:PORT' \
+  --keystone-extra 'http://KEYSTONE_B:PORT' \
+  --keystone-summary-port PORT \
+  --thin-sync \
+  --disable-p2p
+```
+
+A wrong or missing genesis file shows as `Invalid chain summary proof`, or as a sync that stays at
+genesis.
 
 After about 30 seconds:
 
@@ -174,7 +207,7 @@ curl -s http://127.0.0.1:7380/sync/status      # phase: synced, tip_height > 0
 Notes:
 
 * Always pass `--network`. The default is `testnet1`, and a mismatch with your Keystone shows up as
-  `Invalid chain summary proof` or `Wrong network`. `--version` and `--help` are not handled
+  `Invalid chain summary proof` or `Wrong network`. On a live cell, add `--genesis-file` too. `--version` and `--help` are not handled
   separately: they start the client.
 * Two Keystones give a quorum. With one, add `--allow-single-keystone` and accept the weaker trust.
 * `--thin-sync` is off by default until it has run against a live fleet. Without it Filament polls the
@@ -197,12 +230,15 @@ The full flag list is in [docs/reference.md](docs/reference.md), section 7.
 ## As a library
 
 ```bash
-cargo run -p filament --example quickstart -- crates/filament/src/mmr_client/light_client_config.toml http://KEYSTONE_HOST:8080
+cargo run -p filament --example quickstart -- crates/filament/src/mmr_client/light_client_config.toml http://KEYSTONE_HOST:PORT
 ```
 
 [`crates/filament/examples/quickstart.rs`](crates/filament/examples/quickstart.rs) shows the shape:
 load a bootstrap config, initialise a network's genesis (the example uses `devnet`), reconcile a
-Keystone's chain summary, and read the verified tip. The reference describes the rest of the API.
+Keystone's chain summary, and read the verified tip. The example fetches `/chain/summary` from the
+URL as given, so `PORT` is the Keystone's light-client port (8080 by default; on a live cell, the
+Keystone HTTP port the operator published). A live cell also needs its genesis file:
+`init_from_genesis_file` instead of `init_from_network`. The reference describes the rest of the API.
 
 ## Crates
 

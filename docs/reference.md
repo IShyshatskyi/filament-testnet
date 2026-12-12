@@ -223,9 +223,9 @@ cargo build --release -p filament --features full-node --bin filament
 | Flag | Meaning |
 |---|---|
 | `--network` | `mainnet`, `testnet1`, `testnet2`, `testnet3`, `devnet`, `testnet-stress` |
-| `--genesis-file PATH` (`--genesis`) | The genesis file the nodes load. Required for anything but a preset. |
+| `--genesis-file PATH` (`--genesis`) | The genesis file the nodes load. Required for anything but a stock preset, including live cells (generated or time-patched genesis); keep `--network` alongside it for the P2P magic. |
 | `--keystone URL`, `--keystone-extra URL` (repeatable) | Keystone REST endpoints. Wallet operations fan out to all of them. |
-| `--keystone-summary-port N` | Port of the light-client API on each Keystone host (default 8080) |
+| `--keystone-summary-port N` | Port of the light-client API on each Keystone host (default 8080). Each Keystone URL's port is replaced with `N` for summary polling, so a port in the URL alone is not enough. `0` keeps each URL's port. Live cells serve it on the Keystone HTTP port the operator published (18180 on recent cells, sometimes 18081). |
 | `--keystone-p2p-port N` | node P2P port on each Keystone host (default 18334; 0 skips the dial) |
 | `--manual-peer HOST:PORT` (repeatable) | An explicit P2P peer |
 | `--disable-p2p`, `--p2p-listen HOST:PORT` | Path-2 P2P off, or the listen address |
