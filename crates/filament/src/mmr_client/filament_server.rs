@@ -64,13 +64,13 @@ pub struct FilamentNodeConfig {
     /// DNS seed hostnames for Layer 3 peer discovery.
     #[serde(default = "default_dns_seeds")]
     pub dns_seeds: Vec<String>,
-    /// Live sync loop (MNT-2/3/4 wired to real peers): port each configured
-    /// Keystone's light-client `GET /chain/summary` API listens on —
-    /// same host as each `keystone_rest_endpoints`/`keystone_endpoint` entry,
-    /// different port (Keystone's `mmr_light_client.port`, default 8080 on
-    /// the Keystone side; matches `default_light_client_summary_port` here).
-    /// See `light_client_summary_url` and
-    /// the multi-node trust design.
+    /// Live sync loop (MNT-2/3/4 wired to real peers): port of each configured
+    /// Keystone's light-client API (`/chain/summary`, `/chain/tip`, …). `0`
+    /// (default) uses each Keystone URL's own port: Keystone serves these routes
+    /// on its main HTTP API (`mmr_light_client.port`), the same port as the
+    /// wallet routes. A non-zero value replaces every URL's port, for a
+    /// Keystone that runs the separate opt-in `mmr_light_client.summary_port`
+    /// server. See `light_client_summary_url` and the multi-node trust design.
     #[serde(default = "default_light_client_summary_port")]
     pub light_client_summary_port: u16,
     /// Keystone wallet REST port used when converting discovery `(host, port)`
@@ -142,6 +142,10 @@ pub struct FilamentNodeConfig {
     /// outputs are spent with consensus checks by Keystone either way.
     #[serde(default)]
     pub indexer_endpoints: Vec<String>,
+    /// Testnet portal API base URL (`https://host[:port]`) whose run card (`GET /portal/scenario`) the
+    /// Network view shows through `GET /network/run`. No default: Filament asks no portal unless set.
+    #[serde(default)]
+    pub portal_url: Option<String>,
 }
 
 /// No DNS seeds exist yet (see `crate::seeds`).
@@ -149,7 +153,7 @@ fn default_dns_seeds() -> Vec<String> {
     Vec::new()
 }
 
-fn default_light_client_summary_port() -> u16 { 8080 }
+fn default_light_client_summary_port() -> u16 { 0 }
 
 #[cfg(test)]
 mod quorum_tip_tests {
@@ -196,12 +200,61 @@ mod beacon_genesis_init_tests {
             assert_eq!(v["network"], n);
             assert_eq!(v["source"], "preset");
             assert!(v["epoch_length"].as_u64().unwrap_or(0) > 0, "{n}: {v}");
+            let hash = v["genesis_hash"].as_str().unwrap_or_default();
+            assert!(hash.len() == 64 && hash.bytes().all(|c| c.is_ascii_hexdigit()), "{n}: {v}");
+            if let Some(pinned) = beacon_genesis_config(n, None).unwrap().expected_hash {
+                assert_eq!(hash, hex::encode(pinned), "{n}: the published (pinned) form");
+            }
         }
         // Unknown network or unreadable genesis file: an error field, no invented count.
         let bad = network_info_json("nope", None);
         assert!(bad.get("error").is_some() && bad.get("genesis_shard_count").is_none(), "{bad}");
         let missing = network_info_json("testnet2", Some("/no/such/file.toml"));
         assert!(missing.get("error").is_some() && missing.get("genesis_shard_count").is_none(), "{missing}");
+    }
+
+    #[test]
+    fn portal_url_must_be_https_or_this_machine() {
+        assert_eq!(portal_scenario_url("https://portal.hcrn.net").unwrap(), "https://portal.hcrn.net/portal/scenario");
+        assert_eq!(portal_scenario_url(" https://203.0.113.5:8443/ ").unwrap(), "https://203.0.113.5:8443/portal/scenario");
+        assert_eq!(portal_scenario_url("http://127.0.0.1:8090").unwrap(), "http://127.0.0.1:8090/portal/scenario");
+        assert_eq!(portal_scenario_url("http://[::1]:8090").unwrap(), "http://[::1]:8090/portal/scenario");
+        for bad in [
+            "http://203.0.113.5:8090",
+            "http://localhost.example.com",
+            "ftp://portal.hcrn.net",
+            "portal.hcrn.net",
+            "https://portal.hcrn.net/portal/scenario",
+            "https://u:p@portal.hcrn.net",
+            "https://portal.hcrn.net?x=1",
+            "https://",
+        ] {
+            assert!(portal_scenario_url(bad).is_err(), "{bad}");
+        }
+        if let Some(default) = DEFAULT_PORTAL_URL {
+            let url = portal_scenario_url(default).expect("DEFAULT_PORTAL_URL must be a valid portal base");
+            assert!(url.starts_with("https://") && url.contains(".hcrn.net/"), "{url}");
+        }
+    }
+
+    #[tokio::test]
+    async fn run_card_is_passed_through_and_failures_are_reported() {
+        use axum::routing::get;
+        let card = json!({ "title": "run", "status": "running", "genesis": { "hash": "ab".repeat(32) } });
+        let served = card.clone();
+        let app = axum::Router::new()
+            .route("/portal/scenario", get(move || { let c = served.clone(); async move { Json(c) } }))
+            .route("/bad/portal/scenario", get(|| async { "not json" }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let url = portal_scenario_url(&format!("http://127.0.0.1:{}", addr.port())).unwrap();
+        assert_eq!(fetch_run_card(&url).await.unwrap(), card);
+        let missing = format!("http://127.0.0.1:{}/nothing", addr.port());
+        assert!(fetch_run_card(&missing).await.unwrap_err().contains("404"));
+        let not_json = format!("http://127.0.0.1:{}/bad/portal/scenario", addr.port());
+        assert!(fetch_run_card(&not_json).await.unwrap_err().contains("JSON"));
     }
 
     #[tokio::test]
@@ -225,7 +278,46 @@ mod summary_url_port_zero_tests {
     fn port_zero_keeps_endpoint_port_and_nonzero_swaps() {
         assert_eq!(light_client_summary_url("http://127.0.0.1:18082", 0).as_deref(), Some("http://127.0.0.1:18082"));
         assert_eq!(light_client_summary_url("http://127.0.0.1:18082", 8080).as_deref(), Some("http://127.0.0.1:8080"));
-        assert_eq!(light_client_summary_url("http://host", 0), None);
+    }
+
+    #[test]
+    fn trailing_slash_and_portless_urls_are_kept() {
+        assert_eq!(light_client_summary_url("http://34.88.75.70:18180/", 0).as_deref(), Some("http://34.88.75.70:18180"));
+        assert_eq!(light_client_summary_url("https://k1.hcrn.net", 0).as_deref(), Some("https://k1.hcrn.net"));
+        assert_eq!(light_client_summary_url("https://k1.hcrn.net/", 443).as_deref(), Some("https://k1.hcrn.net:443"));
+        assert_eq!(light_client_summary_url("http://[::1]:18180", 0).as_deref(), Some("http://[::1]:18180"));
+        assert_eq!(light_client_summary_url("http://[::1]", 8080).as_deref(), Some("http://[::1]:8080"));
+    }
+
+    #[test]
+    fn paths_and_bad_ports_are_skipped() {
+        assert_eq!(light_client_summary_url("http://host:18180/api", 0), None);
+        assert_eq!(light_client_summary_url("http://host:port", 0), None);
+        assert_eq!(light_client_summary_url("http://", 0), None);
+    }
+
+    #[test]
+    fn default_keeps_each_keystone_url_port() {
+        let cfg = super::FilamentNodeConfig {
+            keystone_endpoint: Some("http://34.88.75.70:18180".into()),
+            keystone_rest_endpoints: vec!["http://34.88.250.206:18180/".into()],
+            ..super::FilamentNodeConfig::default()
+        };
+        assert_eq!(cfg.light_client_summary_port, 0);
+        assert_eq!(
+            cfg.light_client_summary_urls(),
+            vec!["http://34.88.250.206:18180".to_string(), "http://34.88.75.70:18180".to_string()]
+        );
+    }
+
+    #[test]
+    fn one_keystone_written_twice_counts_once() {
+        let cfg = super::FilamentNodeConfig {
+            keystone_endpoint: Some("http://34.88.75.70:18180".into()),
+            keystone_rest_endpoints: vec!["http://34.88.75.70:18180/".into()],
+            ..super::FilamentNodeConfig::default()
+        };
+        assert_eq!(cfg.light_client_summary_urls(), vec!["http://34.88.75.70:18180".to_string()]);
     }
 }
 
@@ -376,6 +468,7 @@ impl Default for FilamentNodeConfig {
             thin_shards: Vec::new(),
             signing_key_file: None,
             indexer_endpoints: Vec::new(),
+            portal_url: None,
         }
     }
 }
@@ -522,18 +615,13 @@ impl FilamentNodeConfig {
         configured
     }
 
-    /// Live sync loop: every configured Keystone's light-client
-    /// chain-summary API URL, derived from `all_keystone_endpoints()` by
-    /// swapping the port to `light_client_summary_port` (same host — see the
-    /// field doc). Assumes each endpoint is a plain `scheme://host:port`
-    /// URL, matching how these entries are used everywhere else in this
-    /// file; an endpoint with no parseable `:port` suffix is skipped rather
-    /// than guessed at.
+    /// Live sync loop: every configured Keystone's light-client API URL,
+    /// derived from `all_keystone_endpoints()`: the endpoint itself by
+    /// default, or its host on `light_client_summary_port` when that is set
+    /// (see the field doc). An endpoint with a path is skipped rather than
+    /// guessed at.
     pub fn light_client_summary_urls(&self) -> Vec<String> {
-        self.all_keystone_endpoints()
-            .into_iter()
-            .filter_map(|ep| light_client_summary_url(&ep, self.light_client_summary_port))
-            .collect()
+        unique_summary_urls(self.all_keystone_endpoints(), self.light_client_summary_port)
     }
 
     /// PD-INT-1: light-client summary URLs derived from discovery-aware endpoints.
@@ -541,10 +629,7 @@ impl FilamentNodeConfig {
         &self,
         cache: Option<&crate::peer_cache::PeerCache>,
     ) -> Vec<String> {
-        self.effective_keystone_endpoints(cache)
-            .into_iter()
-            .filter_map(|ep| light_client_summary_url(&ep, self.light_client_summary_port))
-            .collect()
+        unique_summary_urls(self.effective_keystone_endpoints(cache), self.light_client_summary_port)
     }
 
     /// PD-UI-4: record a user-added peer in `manual_peers` (idempotent).
@@ -580,20 +665,47 @@ pub fn parse_host_port(addr: &str) -> Result<(String, u16), String> {
     Ok((host.to_string(), port))
 }
 
-/// See `FilamentNodeConfig::light_client_summary_urls`.
-fn light_client_summary_url(endpoint: &str, light_client_summary_port: u16) -> Option<String> {
-    let (scheme_and_host, old_port) = endpoint.rsplit_once(':')?;
-    // Confirm the split actually landed on a `:port` suffix and not, say,
-    // the `http:` scheme separator in a port-less URL (`rsplit_once` finds
-    // the *last* `:` regardless of which one that is) — a non-numeric tail
-    // means there was no real port to swap out.
-    old_port.parse::<u16>().ok()?;
-    // Port 0 = "same port as the REST endpoint": fleets where each Keystone
-    // serves /chain/summary on its own REST port (SC-4 local: 18081/18082).
-    if light_client_summary_port == 0 {
-        return Some(endpoint.to_string());
+/// Summary URLs of `endpoints`, each once: `http://h:1` and `http://h:1/` are one Keystone and must not
+/// count twice toward the quorum.
+fn unique_summary_urls(endpoints: Vec<String>, light_client_summary_port: u16) -> Vec<String> {
+    let mut urls: Vec<String> = Vec::new();
+    for url in endpoints.iter().filter_map(|ep| light_client_summary_url(ep, light_client_summary_port)) {
+        if !urls.contains(&url) {
+            urls.push(url);
+        }
     }
-    Some(format!("{}:{}", scheme_and_host, light_client_summary_port))
+    urls
+}
+
+/// See `FilamentNodeConfig::light_client_summary_urls`.
+///
+/// Port 0 keeps the endpoint as written (its own port, or the scheme's default port when it
+/// has none, e.g. `https://k1.hcrn.net` behind a TLS proxy). A non-zero port replaces the
+/// endpoint's port. A trailing `/` is ignored; an endpoint with a path is skipped.
+fn light_client_summary_url(endpoint: &str, light_client_summary_port: u16) -> Option<String> {
+    let endpoint = endpoint.trim().trim_end_matches('/');
+    let (scheme, authority) = match endpoint.split_once("://") {
+        Some((scheme, rest)) => (format!("{scheme}://"), rest),
+        None => (String::new(), endpoint),
+    };
+    if authority.is_empty() || authority.contains('/') {
+        return None;
+    }
+    // The last `:` is a port separator only outside an IPv6 literal (`[::1]` has no port).
+    let host = match authority.rsplit_once(':') {
+        Some((host, port)) if !port.contains(']') => {
+            port.parse::<u16>().ok()?;
+            host
+        }
+        _ => authority,
+    };
+    if host.is_empty() {
+        return None;
+    }
+    if light_client_summary_port == 0 {
+        return Some(format!("{scheme}{authority}"));
+    }
+    Some(format!("{scheme}{host}:{light_client_summary_port}"))
 }
 
 /// PD-INT-1: run peer discovery at startup — merge resolved peers into the
@@ -3358,12 +3470,16 @@ async fn sync_status(State(s): State<FilamentAppState>) -> impl IntoResponse {
 /// The facts of `network` that come from its genesis (a file, else the compiled-in preset): how many
 /// shards exist from block 0 and the governance epoch length. The count can only grow later (shard
 /// expansion votes), so it is "at genesis", never "now".
+/// `genesis_hash` is the weighted beacon genesis hash, the form `genesis_miner` prints and the run
+/// manifest and the portal card publish, so the Network view can compare them.
 fn network_info_json(network: &str, genesis_file: Option<&str>) -> Value {
+    use network_common::common::genesis::GenesisGenerator;
     match beacon_genesis_config(network, genesis_file) {
         Ok(g) => json!({
             "network": network,
             "genesis_shard_count": g.shard_expansion.initial_shard_count,
             "epoch_length": g.shard_expansion.epoch_length,
+            "genesis_hash": GenesisGenerator::beacon_genesis_hash(&g).ok().map(hex::encode),
             "source": if genesis_file.is_some() { "genesis_file" } else { "preset" },
         }),
         Err(e) => json!({ "network": network, "error": e }),
@@ -3375,6 +3491,103 @@ fn network_info_json(network: &str, genesis_file: Option<&str>) -> Value {
 async fn network_info(State(s): State<FilamentAppState>) -> impl IntoResponse {
     let cfg = s.config.read().await;
     Json(network_info_json(&cfg.network, cfg.genesis_file.as_deref()))
+}
+
+/// The portal API `GET /network/run` reads when `portal_url` is not set at all; an empty `portal_url`
+/// turns the run card off. `portal-api.hcrn.net` is the API (a Cloudflare Worker in front of Render);
+/// `portal.hcrn.net` is the hub web app, whose `/portal/scenario` answers HTML.
+pub const DEFAULT_PORTAL_URL: Option<&str> = Some("https://portal-api.hcrn.net");
+
+const RUN_CARD_MAX_BYTES: usize = 256 * 1024;
+const RUN_CARD_CACHE_SECS: u64 = 30;
+
+/// `<portal_url>/portal/scenario`. https only; plain http only to this machine (a local portal).
+fn portal_scenario_url(base: &str) -> Result<String, String> {
+    let base = base.trim();
+    let (rest, https) = match (base.strip_prefix("https://"), base.strip_prefix("http://")) {
+        (Some(r), _) => (r, true),
+        (_, Some(r)) => (r, false),
+        _ => return Err(format!("portal_url {base:?} must start with https://")),
+    };
+    let authority = rest.strip_suffix('/').unwrap_or(rest);
+    if authority.is_empty()
+        || authority.contains(['/', '?', '#', '@'])
+        || authority.chars().any(char::is_whitespace)
+    {
+        return Err(format!("portal_url {base:?} must be a base URL (scheme and host, no path)"));
+    }
+    if !https {
+        let host = match authority.strip_prefix('[') {
+            Some(v6) => v6.split(']').next().unwrap_or(""),
+            None => authority.rsplit_once(':').map_or(authority, |(h, _)| h),
+        };
+        if !matches!(host, "127.0.0.1" | "localhost" | "::1") {
+            return Err(format!("portal_url {base:?}: plain http is only allowed to this machine"));
+        }
+    }
+    Ok(format!("{}/portal/scenario", base.trim_end_matches('/')))
+}
+
+/// The portal's card, as it answered (an object), or why not.
+async fn fetch_run_card(url: &str) -> Result<Value, String> {
+    let http = reqwest::Client::builder()
+        // A hosted portal that sleeps when idle can take most of a minute to answer the first request.
+        .timeout(Duration::from_secs(60))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| e.to_string())?;
+    let resp = http.get(url).send().await.map_err(|e| format!("portal unreachable: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("portal answered HTTP {}", resp.status().as_u16()));
+    }
+    if resp.content_length().is_some_and(|n| n as usize > RUN_CARD_MAX_BYTES) {
+        return Err("portal answer too large".into());
+    }
+    let body = resp.bytes().await.map_err(|e| format!("portal answer unreadable: {e}"))?;
+    if body.len() > RUN_CARD_MAX_BYTES {
+        return Err("portal answer too large".into());
+    }
+    match serde_json::from_slice::<Value>(&body) {
+        Ok(v) if v.is_object() => Ok(v),
+        _ => Err("portal answer is not a JSON object".into()),
+    }
+}
+
+/// `GET /network/run` — the run card of the configured portal (`portal_url`), for the Network view.
+/// `{ "configured": false }` without one; errors are reported, never replaced by sample values.
+async fn network_run(State(s): State<FilamentAppState>) -> impl IntoResponse {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<Mutex<Option<(String, Instant, Value)>>> = OnceLock::new();
+
+    let base = match s.config.read().await.portal_url.clone() {
+        Some(b) => Some(b).filter(|b| !b.trim().is_empty()),
+        None => DEFAULT_PORTAL_URL.map(str::to_string),
+    };
+    let Some(base) = base else {
+        return Json(json!({ "configured": false }));
+    };
+    let url = match portal_scenario_url(&base) {
+        Ok(u) => u,
+        Err(e) => return Json(json!({ "configured": true, "error": e })),
+    };
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    let hit = cache.lock().ok().and_then(|c| {
+        c.as_ref()
+            .filter(|(u, at, _)| *u == url && at.elapsed() < Duration::from_secs(RUN_CARD_CACHE_SECS))
+            .map(|(_, _, v)| v.clone())
+    });
+    if let Some(v) = hit {
+        return Json(v);
+    }
+    let fetched_at = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let answer = match fetch_run_card(&url).await {
+        Ok(card) => json!({ "configured": true, "source": url, "fetched_at": fetched_at, "card": card }),
+        Err(e) => json!({ "configured": true, "source": url, "fetched_at": fetched_at, "error": e }),
+    };
+    if let Ok(mut c) = cache.lock() {
+        *c = Some((url, Instant::now(), answer.clone()));
+    }
+    Json(answer)
 }
 
 /// `GET /sync/trust` — MNT-5: surfaces the multi-node trust state
@@ -4636,8 +4849,8 @@ fn sync_status_parts(status: &ChainSyncStatus, tip: u32) -> (String, u32, f64) {
 
 /// Live multi-node sync (MNT-2/3/4, wired to a real transport): fetch chain
 /// summaries from every configured Keystone's light-client API
-/// (`FilamentNodeConfig::light_client_summary_urls`, same host as the
-/// wallet-ops endpoints, different port — see that method's doc) and
+/// (`FilamentNodeConfig::light_client_summary_urls`: the wallet-ops
+/// endpoints, by default on their own port — see that method's doc) and
 /// reconcile the responses via `MultiChainClient::reconcile_beacon_summaries`/
 /// `reconcile_shard_summaries` — every response is verified independently,
 /// only the max independently-verified weight is adopted, and disagreement
@@ -5243,6 +5456,7 @@ pub async fn start_server(
         .route("/chain/beacon",     get(chain_beacon))
         .route("/chain/shard/{id}", get(chain_shard))
         .route("/network",          get(network_info))
+        .route("/network/run",      get(network_run))
         .route("/sync/status",      get(sync_status))
         .route("/sync/trust",       get(sync_trust))
         .route("/sync/proof-latency", get(sync_proof_latency))

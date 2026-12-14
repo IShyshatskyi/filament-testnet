@@ -19,6 +19,7 @@
 //             [--keystone-summary-port <port>] [--genesis-file <path>]
 //             [--data-dir <path>] [--p2p-listen <host:port>] [--disable-p2p]
 //             [--indexer <http://host:port>]... [--genesis <genesis_<network>.toml>]
+//             [--portal-url <https://host>]
 //
 // --genesis: the network genesis file the nodes load; block 0 of the beacon chain is
 // generated from it (same GenesisGenerator as Keystone). Without it Filament has no
@@ -27,11 +28,16 @@
 // --indexer (repeatable): Eratosthenes endpoints; the escrow funding watch reads
 // /explorer/utxos?address=<P> there (IPP D14).
 //
-// --keystone-summary-port overrides light_client_summary_port (default 8080)
-// — the port sync_peer_chain_summaries() swaps onto each configured Keystone
-// host to reach its GET /chain/summary API. Real deployments typically run
-// that on a separate port from the main wallet-ops REST API; a single-port
-// Keystone build (e.g. a local soak) needs this set to match.
+// --portal-url: the testnet portal API whose run card (GET /portal/scenario) the Network view shows
+// through GET /network/run. Default https://portal-api.hcrn.net (DEFAULT_PORTAL_URL in filament_server.rs);
+// --portal-url "" turns the run card off, so Filament contacts no portal.
+//
+// --keystone-summary-port sets light_client_summary_port. Default 0: each
+// Keystone URL is polled on its own port, because Keystone serves the
+// light-client routes on its main HTTP API. A non-zero value replaces every
+// URL's port, for a Keystone that runs the separate opt-in summary server.
+//
+// Flags given on the command line win over a config.toml saved in --data-dir.
 //
 // MNT-1: --keystone-extra may be passed multiple times to configure
 // additional Keystone endpoints alongside --keystone; wallet ops fan out to
@@ -61,9 +67,16 @@ fn parse_manual_peer(spec: &str) -> Option<(String, u16)> {
     Some((host.to_string(), port))
 }
 
-fn parse_args() -> (FilamentNodeConfig, String) {
+/// Flags whose value can equal the default, so "was it given" cannot be read from the value.
+#[derive(Default)]
+struct ExplicitFlags {
+    summary_port: bool,
+}
+
+fn parse_args() -> (FilamentNodeConfig, String, ExplicitFlags) {
     let args: Vec<String> = env::args().collect();
     let mut cfg = FilamentNodeConfig::default();
+    let mut explicit = ExplicitFlags::default();
     let mut address = env::var("FILAMENT_ADDRESS").unwrap_or_else(|_| "0".repeat(64));
     let mut disable_p2p = false;
     let mut i = 1;
@@ -90,6 +103,10 @@ fn parse_args() -> (FilamentNodeConfig, String) {
             "--indexer" => {
                 i += 1;
                 if i < args.len() { cfg.indexer_endpoints.push(args[i].clone()); }
+            }
+            "--portal-url" => {
+                i += 1;
+                if i < args.len() { cfg.portal_url = Some(args[i].clone()); }
             }
             "--keystone-extra" => {
                 i += 1;
@@ -118,6 +135,7 @@ fn parse_args() -> (FilamentNodeConfig, String) {
                 if i < args.len() {
                     if let Ok(p) = args[i].parse::<u16>() {
                         cfg.light_client_summary_port = p;
+                        explicit.summary_port = true;
                     }
                 }
             }
@@ -181,7 +199,7 @@ fn parse_args() -> (FilamentNodeConfig, String) {
     if disable_p2p {
         cfg.enable_p2p = false;
     }
-    (cfg, address)
+    (cfg, address, explicit)
 }
 
 #[tokio::main]
@@ -190,7 +208,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .filter_module("filament", log::LevelFilter::Info)
         .init();
 
-    let (cli_config, mut address) = parse_args();
+    let (cli_config, mut address, explicit) = parse_args();
 
     // Merge: CLI flags take precedence over persisted config
     let mut config = if let Some(mut persisted) = load_config_from_disk(&cli_config.data_dir).await {
@@ -210,6 +228,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         for (host, port) in cli_config.manual_peers {
             persisted.upsert_manual_peer(host, port);
         }
+        if explicit.summary_port {
+            persisted.light_client_summary_port = cli_config.light_client_summary_port;
+        }
+        if cli_config.signing_key_file.is_some() {
+            persisted.signing_key_file = cli_config.signing_key_file;
+        }
+        if !cli_config.indexer_endpoints.is_empty() {
+            persisted.indexer_endpoints = cli_config.indexer_endpoints;
+        }
         if cli_config.keystone_p2p_port != FilamentNodeConfig::default().keystone_p2p_port {
             persisted.keystone_p2p_port = cli_config.keystone_p2p_port;
         }
@@ -227,6 +254,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         if cli_config.genesis_file.is_some() {
             persisted.genesis_file = cli_config.genesis_file;
+        }
+        if cli_config.portal_url.is_some() {
+            persisted.portal_url = cli_config.portal_url;
         }
         if cli_config.thin_sync {
             persisted.thin_sync = true;
