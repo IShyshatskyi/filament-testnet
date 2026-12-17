@@ -4,8 +4,9 @@
 //! A shard block has no proof of work of its own: it reuses the PoW of the auxiliary beacon
 //! candidate it was merge-mined with. The check ties four things together: the aux hash meets the
 //! shard's difficulty, its last bits route it to this shard, the shard's leaf sits in the aux
-//! header's `merged_mining_root` by a merkle proof, and the chain count packed in that root is in
-//! the range the caller expects for the epoch.
+//! header's `merged_mining_root` by a merkle proof, and the producer's asserted network count (A) is
+//! in the range the caller expects for the epoch. The active leaves of the producer's own tree (mmn,
+//! packed in the root) are bounded only by `1 <= mmn <= A`, so a pool that paused leaves stays valid.
 
 use crate::expand_voting::checked_s_bits_for_chain_count;
 use crate::hash_sorting::extract_sorting_bits;
@@ -55,8 +56,8 @@ fn validate_shard_rbits_floor(rbits: u32, asserted_s: u32) -> Result<(), MergedM
 
 /// Check one shard header.
 ///
-/// * `expected_active_shard_count`: inclusive `(min, max)` range the packed chain count must fall
-///   in (`None` skips the check).
+/// * `expected_active_shard_count`: inclusive `(min, max)` range the asserted network count (A) must
+///   fall in (`None` skips the check). The tree's own leaf count is checked against A, not the range.
 /// * `ref_s`: reference width of the header's epoch, used for the difficulty floor at height > 0
 ///   (falls back to the asserted width).
 /// * `genesis_asserted_s_bits`: kept for call-site symmetry with the beacon check; a shard block's
@@ -72,7 +73,8 @@ pub fn verify_shard_id_and_mmn_with_ref_s(
     _genesis_asserted_s_bits: u32,
 ) -> Result<(), MergedMiningError> {
     let pow_hash = header.beacon_header.hash();
-    let count = header.beacon_header.root_chain_count();
+    // The width follows the asserted network count (A), not the leaf count of the producer's tree.
+    let count = header.beacon_header.asserted_chain_count;
     let asserted_s = checked_s_bits_for_chain_count(count)
         .map(u32::from)
         .ok_or(MergedMiningError::ChainCountAboveMaximum(count))?;
@@ -133,12 +135,19 @@ pub fn verify_shard_id_and_mmn_with_ref_s(
         return Err(MergedMiningError::ProofInvalid("root mismatch".to_string()));
     }
     if let Some((min, max)) = expected_active_shard_count {
-        let active = current.chain_count() as u32;
-        if active < min as u32 || active > max as u32 {
+        let asserted = count as u32;
+        if asserted < min as u32 || asserted > max as u32 {
             return Err(MergedMiningError::ProofInvalid(format!(
-                "{active} active chains outside the admissible range {min}..={max}"
+                "asserted network count {asserted} outside the admissible range {min}..={max}"
             )));
         }
+    }
+    // Rule R2: the producer's active leaves (mmn) are at least 1 and at most the count it asserts.
+    let active = current.chain_count() as u32;
+    if active < 1 || active > count as u32 {
+        return Err(MergedMiningError::ProofInvalid(format!(
+            "the tree has {active} active leaves but asserts a network count of {count} (rule: 1 <= leaves <= asserted)"
+        )));
     }
     Ok(())
 }

@@ -5,7 +5,7 @@ instructions, read the repository `README.md` first.
 
 > **Source of truth.** This file lives next to the code (`crates/filament/src/mmr_client/`) and is
 > checked against it. The public repository publishes it as `docs/reference.md`. It was rewritten on
-> Nov 5, 2026: the earlier text predated the thin sync, the 148-byte beacon header, the derived
+> Nov 5, 2026: the earlier text predated the thin sync, the beacon header (148 bytes then, 150 since NC-224), the derived
 > genesis and the crate split, and described types that no longer exist. Statements below were taken
 > from the code and from the shared consensus vectors; where something was not checked, it says so.
 
@@ -75,7 +75,7 @@ vector, and where a node lives is arithmetic on the leaf count (`mmr_math`: `pea
 
 | Type | Size | Content |
 |---|---|---|
-| `WireBeaconHeader` | 148 B | version, `prev_mmr_root`, delta, bits, nonce, height, `tx_merkle_root`, `merged_mining_root`, `coinbase_hash`. Enough to check the PoW on its own. |
+| `WireBeaconHeader` | 150 B | version, `prev_mmr_root`, delta, bits, nonce, height, `tx_merkle_root`, `merged_mining_root`, `coinbase_hash`, `asserted_chain_count` (A, NC-224: the network's shard count the producer asserts; covered by the work above height 0). Enough to check the PoW on its own. |
 | `FullShardBlockData` | ~0.3–2.2 KB | A shard block record: height, MMR roots, `tx_merkle_root`, `difficulty`, the **auxiliary beacon header** the block was merge-mined with, and its **merged-mining sibling path**. A shard block has no PoW of its own; its work is the aux header's. |
 
 The number of active chains is **not a separate header field**. It is the 12 low bits of
@@ -133,8 +133,9 @@ beacon headers Filament verified itself (`/chain/header-proof/{from}`), never fr
 word. Only shards listed in the genesis (`initial_shard_count`) are followed this way. A shard
 opened later by an expand vote cannot be verified yet and is confirmed at lower assurance (below).
 
-Measured on small test chains (JSON bytes): tip poll 109 B; session 7.5 KB (beacon) or 10–12 KB
-(shard); one new beacon block 346 B. The older full `/chain/summary` was 134–159 KB.
+Measured on small test chains (JSON bytes, before NC-224 made a header 2 B longer): tip poll 109 B; session 7.5 KB
+(beacon; now about 64 B more, 16 headers × 2 B × 2 hex characters) or 10–12 KB (shard); one new beacon block 346 B (now
+about 350 B). The older full `/chain/summary` was 134–159 KB.
 
 ### Invoice confirmation
 
@@ -324,7 +325,7 @@ Like the rest of the wallet routes, these are experimental on testnet.
 
 ## 9. Path-2 P2P
 
-`filament-p2p` speaks the node P2P wire protocol **v17** and negotiates `min(ours, theirs)`. A Keystone pushes
+`filament-p2p` speaks the node P2P wire protocol **v21** (the node's floor; an older node is refused at the handshake) and negotiates `min(ours, theirs)`. A Keystone pushes
 `TxInclusionNotif`, `TxSpentNotif` and `TxRevertNotif` for the addresses Filament watches
 (`WatchAddress`). Identity is checked at the handshake: first the 4-byte network magic (for example
 `SHTS` for testnet-stress, `SHT2` for testnet2), then the genesis hash. When both sides send a
@@ -381,7 +382,7 @@ Probe a node: `scripts/p2p_handshake_probe.sh HOST:18334 testnet2`.
 * `cargo test --workspace --features full-node` runs the unit tests and the shared vectors.
 * `crates/filament-types/tests/consensus_vectors.rs` runs `tests/vectors/consensus_v1.json`: SHA256d,
   `hash_pair`, the weighted-hash functions, MMR peak maths, hash sorting, sighash and txid, the
-  148-byte header, PoW targets, the chain-count range, genesis (six presets, four genesis files and the
+  150-byte header, PoW targets, the chain-count range, genesis (six presets, four genesis files and the
   genesis hash), shard body leaves and proofs, shard headers, the merged-mining check, and the
   bincode and JSON wire formats of every thin-sync response. **Never edit the file by hand.** A failing
   case means the public code drifted from the node.

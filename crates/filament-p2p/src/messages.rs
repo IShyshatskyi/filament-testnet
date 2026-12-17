@@ -13,11 +13,18 @@ const MAX_SHARDS: usize = 1024;
 
 /// Wire version this client advertises. Both sides then speak
 /// `min(ours, theirs)`.
-pub const WIRE_VERSION: u32 = 17;
+///
+/// 21 is the node's current version and its handshake floor: a node refuses a peer that advertises less.
+/// Versions 18 to 21 add messages and body forms this client never sends or models (the shard-headers
+/// reply, compact short-address block bodies and transactions, the asserted chain count in beacon
+/// headers); the handshake bytes did not change, and the other messages arrive as `Unknown` and are
+/// skipped. Raise this number only together with the node's floor, never ahead of it.
+pub const WIRE_VERSION: u32 = 21;
 
-/// Oldest peer wire version this client talks to. Nodes refuse anything older
-/// than this themselves, so a lower number here would only delay the failure.
-pub const MIN_ACCEPTED_VERSION: u32 = 15;
+/// Oldest peer wire version this client talks to: the node's own floor (the same build rules apply to
+/// both sides, and the shard-headers reply and compact forms below it are not understood by this client).
+/// A peer older than this is refused at the handshake instead of being misread.
+pub const MIN_ACCEPTED_VERSION: u32 = 21;
 
 /// Size of the genesis-hash trailer (wire version 11 and later).
 pub const GENESIS_HASH_LEN: usize = 32;
@@ -105,7 +112,7 @@ pub struct VersionMessage {
     pub beacon_tip: Option<crate::tip_identity::ChainTipIdentity>,
     /// v16+: per-shard tip identities.
     pub shard_tips: Vec<(u16, crate::tip_identity::ChainTipIdentity)>,
-    /// v17+: optional packed WireBeaconHeader (148 B); light clients leave None.
+    /// v17+: optional packed WireBeaconHeader (150 B); light clients leave None.
     pub beacon_tip_header: Option<Vec<u8>>,
     /// v17+: per-shard packed LightShardHeader (136 B each).
     pub shard_tip_headers: Vec<(u16, Vec<u8>)>,
@@ -720,5 +727,72 @@ mod tests {
     fn unknown_command_does_not_error() {
         let m = ShishaMessage::decode("someothertype", &[1, 2, 3]).unwrap();
         assert_eq!(m.command(), "someothertype");
+    }
+}
+
+/// Cross-check with the node's own codec: the fixture is the bytes the node's `VersionMessage::encode`
+/// produces at wire version 21 for this exact message, every trailer filled (the node's test suite checks
+/// the same bytes). The client must read it field for field and write the same bytes back, so a drift in
+/// either codec, or in a trailer size, shows up here.
+#[cfg(test)]
+mod node_cross_check {
+    use super::*;
+    use crate::tip_identity::ChainTipIdentity;
+
+    pub fn full_message() -> VersionMessage {
+        let mut v = VersionMessage::new(
+            21,
+            0x0000_0000_0000_0005,
+            0x1122_3344_5566_7788,
+            NetAddr::from_socket_addr("10.1.2.3:18334".parse().unwrap(), 1),
+            NetAddr::from_socket_addr("10.4.5.6:18335".parse().unwrap(), 5),
+        );
+        v.timestamp = 1_765_000_000;
+        v.user_agent = "/X:1/".into();
+        v.beacon_height = 42;
+        v.shard_heights = vec![(0, 100), (3, 300)];
+        v.beacon_cache_height = 40;
+        v.shard_cache_heights = vec![(0, 90), (3, 290)];
+        v.beacon_serve_from = 2;
+        v.shard_serve_from = vec![(3, 7)];
+        v.subscription_mask[0] = 0x09;
+        v.subscription_mask[127] = 0x80;
+        v.genesis_hash = [0xA5; GENESIS_HASH_LEN];
+        v.beacon_tip = Some(ChainTipIdentity { height: 42, prev_mmr_root: [1; 32], tip_mmr_root: [2; 32] });
+        v.shard_tips = vec![(3, ChainTipIdentity { height: 300, prev_mmr_root: [3; 32], tip_mmr_root: [4; 32] })];
+        v.beacon_tip_header = Some((0..150u32).map(|i| (i % 251) as u8).collect());
+        v.shard_tip_headers = vec![(3, (0..136u32).map(|i| (i % 241) as u8).collect())];
+        v
+    }
+
+    const NODE_V21_HEX: &str = concat!(
+        "15000000050000000000000040c3336900000000010000000000000000000000000000000000ffff0a010203479e0500",
+        "00000000000000000000000000000000ffff0a040506479f8877665544332211052f583a312f2a000000020000006400",
+        "00000000000003002c0100000000000028000000020000005a0000000300220100000200000001000300070000000900",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000080a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5",
+        "a5a5a5a5a5a5a5a5a5a5a5a5a5a5012a0000000101010101010101010101010101010101010101010101010101010101",
+        "0101010202020202020202020202020202020202020202020202020202020202020202010003002c0100000303030303",
+        "030303030303030303030303030303030303030303030303030303040404040404040404040404040404040404040404",
+        "040404040404040404040401000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20212223",
+        "2425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f50515253",
+        "5455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f80818283",
+        "8485868788898a8b8c8d8e8f90919293949501000300000102030405060708090a0b0c0d0e0f10111213141516171819",
+        "1a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40414243444546474849",
+        "4a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f70717273747576777879",
+        "7a7b7c7d7e7f8081828384858687"
+    );
+
+    #[test]
+    fn the_full_v21_message_is_the_node_s_message_byte_for_byte() {
+        let bytes = hex_decode(NODE_V21_HEX);
+        assert_eq!(bytes.len(), 734);
+        assert_eq!(VersionMessage::decode(&bytes).unwrap(), full_message(), "client reads the node's bytes");
+        assert_eq!(full_message().encode(), bytes, "client writes the node's bytes");
+    }
+
+    fn hex_decode(s: &str) -> Vec<u8> {
+        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
     }
 }

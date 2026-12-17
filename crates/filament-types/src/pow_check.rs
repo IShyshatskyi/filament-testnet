@@ -6,8 +6,8 @@ use crate::expand_voting::checked_s_bits_for_chain_count;
 use crate::pow_target::{hash_meets_target, rbits_to_target};
 
 /// Check one packed header. Height 0 is trusted from the genesis the client already holds and is
-/// never checked. The hash-sorting width comes from the header's own packed chain count; a count of
-/// zero means the genesis width.
+/// never checked. The hash-sorting width comes from the header's asserted network count (A); a count
+/// of zero means the genesis width.
 pub fn validate_one_wire_beacon_chunk(
     chunk: &[u8],
     initial_target: &[u8; 32],
@@ -20,7 +20,7 @@ pub fn validate_one_wire_beacon_chunk(
     if header.bits == 0 {
         return Err("zero bits — not a valid difficulty target");
     }
-    let count = header.root_chain_count();
+    let count = header.asserted_chain_count;
     let asserted_s = if count == 0 {
         genesis_asserted_s_bits
     } else {

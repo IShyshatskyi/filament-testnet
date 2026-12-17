@@ -19,7 +19,7 @@ holds inputs and expected outputs, in hex or JSON, for:
 | `pow_target` | `rbits_to_target` (123 cases incl. saturation) and `hash_meets_target` |
 | `hash_sorting` | `extract_sorting_bits`, `find_eligible_shard` |
 | `sighash`, `txid` | `prevouts_hash`, `sighash_v2`, `txid_from_parts` |
-| `wire_beacon_header`, `wire_pow` | The 148-byte header (serialization, commitment, PoW hash) and the per-header and batch PoW check |
+| `wire_beacon_header`, `wire_pow` | The 150-byte header (serialization, commitment, PoW hash) and the per-header and batch PoW check |
 | `expand_voting` | Count to width, the expansion step, the shard admissible count range |
 | `genesis` | Six presets, four checked-in genesis files, the genesis block hash, shard genesis bits |
 | `shard_body` | Transaction leaves (incl. the rule-amount marker), `tx_merkle_root`, output inclusion proofs |

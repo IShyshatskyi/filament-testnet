@@ -522,6 +522,12 @@ pub fn thin_sync_params(
         bitcoin_anchor_hash: g.bitcoin_anchor_hash,
         initial_target: g.max_target,
         genesis_asserted_s_bits: g.asserted_s_bits,
+        schedule: Some(network_common::expand_voting::ExpansionSchedule {
+            initial_shard_count: g.shard_expansion.initial_shard_count,
+            step_numerator: g.shard_expansion.step_numerator,
+            step_denominator: g.shard_expansion.step_denominator,
+            epoch_length: g.shard_expansion.epoch_length,
+        }),
     })
 }
 

@@ -147,6 +147,8 @@ impl GenesisGenerator {
             tx_merkle_root,
             merged_mining_root: [0u8; 32],
             coinbase_hash,
+            // The genesis tree is empty (count 0); height 0 ignores A in the commitment, so the pinned hash is unchanged.
+            asserted_chain_count: 0,
         };
         let hash = WeightedHash::from_leaf_rbits(&header.pow_hash(), cfg.bits);
 

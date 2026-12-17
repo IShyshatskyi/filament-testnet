@@ -1,4 +1,4 @@
-//! Compact beacon header for light-client thin sync (148-byte wire record).
+//! Compact beacon header for light-client thin sync (150-byte wire record).
 //! Clean-room port of the public wire layout — no BeaconBlock dependency.
 
 use crate::hash::sha256d;
@@ -6,7 +6,7 @@ use crate::weighted_hash::WeightedHash;
 use sha2::{Digest, Sha256};
 
 /// Total wire size of a `WireBeaconHeader` in bytes.
-pub const WIRE_BEACON_HEADER_SIZE: usize = 148;
+pub const WIRE_BEACON_HEADER_SIZE: usize = 150;
 
 /// Compact beacon header broadcast to light-client peers.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -23,19 +23,25 @@ pub struct WireBeaconHeader {
     /// field (removed Nov 2026).
     pub merged_mining_root: [u8; 32],
     pub coinbase_hash: [u8; 32],
+    /// The producer's asserted network active-shard count (A, bytes `[148..150]`, u16 LE). It is covered
+    /// by the commitment above height 0 and is a different quantity from [`Self::root_chain_count`] (the
+    /// active leaves of the producer's own tree): the hash-sorting width and the admissible range follow A.
+    pub asserted_chain_count: u16,
 }
 
-/// Leaf 1 of the commitment: `BLAKE3(height ‖ merged_mining_root ‖ body_root)`.
+/// Leaf 1 of the commitment: `BLAKE3(height ‖ merged_mining_root ‖ body_root ‖ asserted_chain_count)`.
 ///
 /// `body_root` is the header's `tx_merkle_root` slot, which from height 1 holds the beacon body
 /// root (every non-coinbase transaction and the epoch record), so the proof of work covers the
-/// block body. Height 0 keeps the two-input form: the genesis block's hash is pinned.
-fn calculate_aux_hash(height: u32, merged_mining_root: [u8; 32], body_root: [u8; 32]) -> [u8; 32] {
+/// block body. The asserted network count (A, u16 LE) comes last and is covered the same way.
+/// Height 0 keeps the two-input form: the genesis block's hash is pinned.
+fn calculate_aux_hash(height: u32, merged_mining_root: [u8; 32], body_root: [u8; 32], asserted_chain_count: u16) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     h.update(&height.to_le_bytes());
     h.update(&merged_mining_root);
     if height != 0 {
         h.update(&body_root);
+        h.update(&asserted_chain_count.to_le_bytes());
     }
     h.finalize().into()
 }
@@ -46,8 +52,9 @@ pub(crate) fn calculate_commitment_hash_from_coinbase(
     coinbase_hash: [u8; 32],
     merged_mining_root: [u8; 32],
     body_root: [u8; 32],
+    asserted_chain_count: u16,
 ) -> [u8; 32] {
-    let aux_hash = calculate_aux_hash(height, merged_mining_root, body_root);
+    let aux_hash = calculate_aux_hash(height, merged_mining_root, body_root, asserted_chain_count);
     let mut preimage = [0u8; 64];
     preimage[0..32].copy_from_slice(&coinbase_hash);
     preimage[32..64].copy_from_slice(&aux_hash);
@@ -66,6 +73,7 @@ impl WireBeaconHeader {
         out[52..84].copy_from_slice(&self.tx_merkle_root);
         out[84..116].copy_from_slice(&self.merged_mining_root);
         out[116..148].copy_from_slice(&self.coinbase_hash);
+        out[148..150].copy_from_slice(&self.asserted_chain_count.to_le_bytes());
         out
     }
 
@@ -87,6 +95,7 @@ impl WireBeaconHeader {
             tx_merkle_root: bytes[52..84].try_into().unwrap(),
             merged_mining_root: bytes[84..116].try_into().unwrap(),
             coinbase_hash: bytes[116..148].try_into().unwrap(),
+            asserted_chain_count: u16::from_le_bytes(bytes[148..150].try_into().unwrap()),
         })
     }
 
@@ -96,6 +105,7 @@ impl WireBeaconHeader {
             self.coinbase_hash,
             self.merged_mining_root,
             self.tx_merkle_root,
+            self.asserted_chain_count,
         )
     }
 
@@ -144,6 +154,7 @@ mod tests {
             tx_merkle_root: [0x22; 32],
             merged_mining_root: [0x33; 32],
             coinbase_hash: [0x44; 32],
+            asserted_chain_count: 7,
         }
     }
 
@@ -152,19 +163,38 @@ mod tests {
         let h = pinned_vector_header();
         assert_eq!(
             hex::encode(h.serialize()),
-            "010000001111111111111111111111111111111111111111111111111111111111111111fbffffff80000003040302012a000000222222222222222222222222222222222222222222222222222222222222222233333333333333333333333333333333333333333333333333333333333333334444444444444444444444444444444444444444444444444444444444444444"
+            "010000001111111111111111111111111111111111111111111111111111111111111111fbffffff80000003040302012a0000002222222222222222222222222222222222222222222222222222222222222222333333333333333333333333333333333333333333333333333333333333333344444444444444444444444444444444444444444444444444444444444444440700"
         );
-        assert_eq!(hex::encode(h.commitment_hash()), "b7a50a1be57a0c45c7c3bdaf461a9b3bdba2b84d684d462027246b4ab353c970");
-        assert_eq!(hex::encode(h.pow_hash()), "2974f5b777aef638ba3ce54a73d94fafdba7c9f8c9ccaa3be84a5b21e65c960e");
+        assert_eq!(hex::encode(h.commitment_hash()), "98a4a134f8e4176193917efb59a756c6cd3cc3881fb941f94dfeebb84feb630a");
+        assert_eq!(hex::encode(h.pow_hash()), "fe782e4f94c6a408a381593c87b02341d1773fa9216965eb161bc9d5b3c8e0a5");
     }
 
     #[test]
-    fn wire_size_is_148_and_round_trips() {
+    fn wire_size_is_150_and_round_trips() {
         let h = pinned_vector_header();
         let bytes = h.serialize();
-        assert_eq!(bytes.len(), 148);
+        assert_eq!(bytes.len(), 150);
         assert_eq!(WireBeaconHeader::deserialize(&bytes).unwrap(), h);
-        assert!(WireBeaconHeader::deserialize(&bytes[..147]).is_err());
+        // The sizes of the two earlier layouts and anything off by one are refused.
+        for n in [147usize, 148, 149] {
+            assert!(WireBeaconHeader::deserialize(&bytes[..n]).is_err(), "{n} bytes");
+        }
+        assert!(WireBeaconHeader::deserialize(&[bytes.as_slice(), &[0u8]].concat()).is_err());
+    }
+
+    /// The asserted network count (A) sits at `[148..150]`, is covered by the commitment above height 0,
+    /// and is not covered at height 0 (the genesis form is pinned).
+    #[test]
+    fn the_asserted_count_is_covered_by_the_commitment_above_genesis_only() {
+        let mut h = pinned_vector_header();
+        let before = h.commitment_hash();
+        h.asserted_chain_count = 8;
+        assert_ne!(h.commitment_hash(), before, "A must change the commitment above height 0");
+        assert_eq!(&h.serialize()[148..150], &8u16.to_le_bytes());
+        h.height = 0;
+        let g = h.commitment_hash();
+        h.asserted_chain_count = 9;
+        assert_eq!(h.commitment_hash(), g, "the genesis form ignores A");
     }
 
     #[test]

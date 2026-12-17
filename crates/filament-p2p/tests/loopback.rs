@@ -183,13 +183,17 @@ async fn completes_the_handshake_with_a_current_node() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn refuses_a_peer_older_than_the_minimum_version() {
-    let (addr, node) = scripted_node("devnet", node_version(14, [0u8; GENESIS_HASH_LEN])).await;
-    let (mgr, shutdown) = client("devnet", None);
-    mgr.connect(addr).await;
-    tokio::time::sleep(Duration::from_millis(250)).await;
-    assert_eq!(mgr.peers().len(), 0, "a v14 node is refused");
-    let _ = node.await;
-    let _ = shutdown.send(());
+    // 14 predates the fork-height meaning; 17 was this client's own version; 20 is one below the floor
+    // (it lacks the asserted chain count in beacon headers).
+    for old in [14u32, 17, 20] {
+        let (addr, node) = scripted_node("devnet", node_version(old, [0u8; GENESIS_HASH_LEN])).await;
+        let (mgr, shutdown) = client("devnet", None);
+        mgr.connect(addr).await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(mgr.peers().len(), 0, "a v{old} node is refused");
+        let _ = node.await;
+        let _ = shutdown.send(());
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -225,13 +229,13 @@ async fn accepts_the_same_chain_and_an_unknown_one() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn completes_handshake_with_a_v17_keystone_style_peer() {
-    // Current Keystones advertise registry current (17) with tip trailers after
-    // the genesis hash (v16+). We speak 15; negotiation is min(ours, theirs).
+async fn completes_handshake_with_a_v21_keystone_style_peer() {
+    // Current Keystones advertise registry current (21) with tip trailers after
+    // the genesis hash (v16+). We speak 21; negotiation is min(ours, theirs).
     let tip_trailer = [0x11u8; 40]; // opaque later-version bytes
     let (addr, node) = scripted_node("devnet", move |_| {
         let mut v = VersionMessage::new(
-            17,
+            21,
             NODE_NETWORK,
             0xABCD_EF01,
             filament_p2p::NetAddr::from_socket_addr("127.0.0.1:1".parse().unwrap(), 0),
@@ -241,9 +245,9 @@ async fn completes_handshake_with_a_v17_keystone_style_peer() {
         let mut payload = v.encode();
         payload.extend_from_slice(&tip_trailer);
         // Re-decode through our parser to confirm trailers are ignored, then
-        // reply with a clean v17 message (scripted peer still sends via encode).
-        let parsed = VersionMessage::decode(&payload).expect("v17+ tip trailer ignored");
-        assert_eq!(parsed.version, 17);
+        // reply with a clean v21 message (scripted peer still sends via encode).
+        let parsed = VersionMessage::decode(&payload).expect("v21 tip trailer ignored");
+        assert_eq!(parsed.version, 21);
         assert_eq!(parsed.genesis_hash, [0u8; GENESIS_HASH_LEN]);
         parsed
     })
@@ -251,7 +255,7 @@ async fn completes_handshake_with_a_v17_keystone_style_peer() {
     let (mgr, shutdown) = client("devnet", None);
     mgr.connect(addr).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(mgr.peers().len(), 1, "v17 Keystone-style peer must complete handshake");
+    assert_eq!(mgr.peers().len(), 1, "v21 Keystone-style peer must complete handshake");
     let _ = node.await;
     let _ = shutdown.send(());
 }

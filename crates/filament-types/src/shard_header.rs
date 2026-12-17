@@ -10,12 +10,16 @@ use crate::hash::sha256d;
 use crate::merged_mining_hash::MergedMiningHash;
 use crate::weighted_hash::WeightedHash;
 
-/// Commitment of a candidate without a coinbase hash: `BLAKE3(height ‖ tx_merkle_root ‖ merged_mining_root)`.
-fn commitment_hash_from_parts(height: u32, tx_merkle_root: [u8; 32], merged_mining_root: [u8; 32]) -> [u8; 32] {
+/// Commitment of a candidate without a coinbase hash:
+/// `BLAKE3(height ‖ tx_merkle_root ‖ merged_mining_root [‖ asserted_chain_count above height 0])`.
+fn commitment_hash_from_parts(height: u32, tx_merkle_root: [u8; 32], merged_mining_root: [u8; 32], asserted_chain_count: u16) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     h.update(&height.to_le_bytes());
     h.update(&tx_merkle_root);
     h.update(&merged_mining_root);
+    if height != 0 {
+        h.update(&asserted_chain_count.to_le_bytes());
+    }
     h.finalize().into()
 }
 
@@ -33,6 +37,11 @@ pub struct BeaconHeader {
     /// All zero for the legacy commitment; the real beacon coinbase hash otherwise.
     #[serde(default)]
     pub coinbase_hash: [u8; 32],
+    /// The producer's asserted network active-shard count (A): a claim covered by the proof of work (inside
+    /// the commitment above height 0). Not the same quantity as [`Self::root_chain_count`], the active
+    /// leaves of the producer's own tree; the hash-sorting width and the admissible range follow A.
+    #[serde(default)]
+    pub asserted_chain_count: u16,
 }
 
 impl BeaconHeader {
@@ -44,13 +53,14 @@ impl BeaconHeader {
     /// The 80-byte header the miner hashed.
     pub fn serialize_for_mining(&self) -> Vec<u8> {
         let commitment: [u8; 32] = if self.coinbase_hash == [0u8; 32] {
-            commitment_hash_from_parts(self.beacon_height, self.beacon_merkle_root, self.merged_mining_root)
+            commitment_hash_from_parts(self.beacon_height, self.beacon_merkle_root, self.merged_mining_root, self.asserted_chain_count)
         } else {
             calculate_commitment_hash_from_coinbase(
                 self.beacon_height,
                 self.coinbase_hash,
                 self.merged_mining_root,
                 self.beacon_merkle_root,
+                self.asserted_chain_count,
             )
         };
         let mut header = Vec::with_capacity(80);

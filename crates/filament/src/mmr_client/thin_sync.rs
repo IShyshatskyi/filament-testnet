@@ -48,6 +48,8 @@ pub struct ThinSyncParams {
     pub bitcoin_anchor_hash: [u8; 32],
     pub initial_target: [u8; 32],
     pub genesis_asserted_s_bits: u32,
+    /// Growth schedule that bounds every header's asserted network shard count.
+    pub schedule: Option<network_common::expand_voting::ExpansionSchedule>,
 }
 
 /// The state Filament holds, plus when it last had quorum.
@@ -198,7 +200,13 @@ impl ThinKind for BeaconKind<'_> {
             let p = self.0;
             let resp: ThinSessionResponse =
                 get_json(http, &format!("{base}/chain/session?headers={RECENT_HEADERS}")).await?;
-            ThinBeaconState::from_session(p.bitcoin_anchor_hash, p.initial_target, p.genesis_asserted_s_bits, &resp)
+            ThinBeaconState::from_session_scheduled(
+                p.bitcoin_anchor_hash,
+                p.initial_target,
+                p.genesis_asserted_s_bits,
+                p.schedule,
+                &resp,
+            )
                 .map_err(|e| e.to_string())
         }
         .boxed()

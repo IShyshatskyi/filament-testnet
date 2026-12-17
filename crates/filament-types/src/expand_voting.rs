@@ -102,6 +102,44 @@ pub fn count_after_steps(base: u16, steps: u32, step_numerator: u16, step_denomi
     n
 }
 
+/// The growth schedule of the network shard count, from the genesis parameters alone: the count
+/// grows by at most one step per **finished** governance epoch, so a header at a given height can
+/// assert only so much. A thin client has no verified epoch record for the beacon, so it bounds a
+/// header's asserted count by this ceiling instead of by the node's exact rule `active + step`.
+/// The bound is loose and fades with chain age (it reaches [`MAX_COMMITTED_CHAIN_COUNT`] after a
+/// few dozen epochs at the default growth), but it is exact about a young chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExpansionSchedule {
+    pub initial_shard_count: u16,
+    pub step_numerator: u16,
+    pub step_denominator: u16,
+    pub epoch_length: u32,
+}
+
+impl ExpansionSchedule {
+    /// Epochs of margin on top of the one step the node's rule allows.
+    pub const MARGIN_EPOCHS: u32 = 1;
+
+    /// Highest `committed_chain_count` any valid beacon header at `height` can assert.
+    pub fn max_asserted_count_at(&self, height: u32) -> u16 {
+        let steps = (height / self.epoch_length.max(1)) as u64 + 1 + Self::MARGIN_EPOCHS as u64;
+        let mut n = self.initial_shard_count.max(1);
+        let mut done = 0u64;
+        // Early exit at the protocol maximum (or a stalled step): more steps change nothing.
+        while done < steps && n < MAX_COMMITTED_CHAIN_COUNT {
+            let next = n
+                .saturating_add(compute_step_with(n, self.step_numerator, self.step_denominator))
+                .min(MAX_COMMITTED_CHAIN_COUNT);
+            if next == n {
+                break;
+            }
+            n = next;
+            done += 1;
+        }
+        n
+    }
+}
+
 /// Inclusive range of `committed_chain_count` a shard block of governance epoch `epoch` may carry,
 /// with [`SHARD_LAG_EPOCHS`] of lag tolerated. `count_of(e)` is the active chain count recorded for
 /// epoch `e` (`None` when the snapshot is missing).
@@ -142,5 +180,18 @@ mod tests {
         assert_eq!(epoch_length(), 8);
         // another thread still sees the default
         assert_eq!(std::thread::spawn(epoch_length).join().unwrap(), DEFAULT_EPOCH_LENGTH);
+    }
+
+    #[test]
+    fn schedule_ceiling_is_tight_for_a_young_chain_and_cheap_for_a_huge_height() {
+        let sched = ExpansionSchedule { initial_shard_count: 15, step_numerator: 1, step_denominator: 4, epoch_length: 4096 };
+        // Epoch 0: one step plus one margin step: 15 -> 18 -> 22.
+        assert_eq!(sched.max_asserted_count_at(0), count_after_steps(15, 2, 1, 4));
+        assert_eq!(sched.max_asserted_count_at(0), 22);
+        assert!(sched.max_asserted_count_at(4096 * 10) >= sched.max_asserted_count_at(4096));
+        let tiny = ExpansionSchedule { epoch_length: 1, ..sched };
+        assert_eq!(tiny.max_asserted_count_at(u32::MAX), MAX_COMMITTED_CHAIN_COUNT);
+        let capped = ExpansionSchedule { initial_shard_count: MAX_COMMITTED_CHAIN_COUNT, ..sched };
+        assert_eq!(capped.max_asserted_count_at(u32::MAX), MAX_COMMITTED_CHAIN_COUNT);
     }
 }

@@ -6,7 +6,7 @@
 use filament_types::beacon_wire_header::WireBeaconHeader;
 use filament_types::expand_voting::{
     admissible_s_bits_range, checked_s_bits_for_chain_count, compute_step_with, count_after_steps,
-    s_bits_for_chain_count, shard_admissible_count_range, shard_reference_s_bits,
+    s_bits_for_chain_count, shard_admissible_count_range, shard_reference_s_bits, ExpansionSchedule,
 };
 use filament_types::genesis::{BeaconGenesisConfig, ShardGenesisConfig};
 use filament_types::genesis_network::{GenesisGenerator, NetworkGenesisConfig};
@@ -106,6 +106,7 @@ fn aux_from_json(c: &Value) -> BeaconHeader {
         beacon_height: c["beacon_height"].as_u64().unwrap() as u32,
         beacon_merkle_root: from_h32(&c["beacon_merkle_root"]),
         coinbase_hash: from_h32(&c["coinbase_hash"]),
+        asserted_chain_count: c["asserted_chain_count"].as_u64().unwrap() as u16,
     }
 }
 
@@ -284,6 +285,17 @@ fn every_shared_vector_matches() {
         let want: Vec<u64> = c["after"].as_array().unwrap().iter().map(|x| x.as_u64().unwrap()).collect();
         assert_eq!(got, want);
     }
+    for c in ev["schedule"].as_array().unwrap() {
+        let sch = ExpansionSchedule {
+            initial_shard_count: c["initial"].as_u64().unwrap() as u16,
+            step_numerator: c["num"].as_u64().unwrap() as u16,
+            step_denominator: c["den"].as_u64().unwrap() as u16,
+            epoch_length: c["epoch_length"].as_u64().unwrap() as u32,
+        };
+        for (h, want) in c["heights"].as_array().unwrap().iter().zip(c["ceilings"].as_array().unwrap()) {
+            assert_eq!(sch.max_asserted_count_at(h.as_u64().unwrap() as u32) as u64, want.as_u64().unwrap());
+        }
+    }
     for c in ev["ranges"].as_array().unwrap() {
         let table: Vec<u16> = c["table"].as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as u16).collect();
         let range = shard_admissible_count_range(c["epoch"].as_u64().unwrap() as u32, |e| table.get(e as usize).copied(), c["num"].as_u64().unwrap() as u16, c["den"].as_u64().unwrap() as u16);
@@ -422,6 +434,7 @@ fn every_shared_vector_matches() {
             tx_merkle_root: from_h32(&c["tx_merkle_root"]),
             merged_mining_root: from_h32(&c["merged_mining_root"]),
             coinbase_hash: from_h32(&c["coinbase_hash"]),
+            asserted_chain_count: c["asserted_chain_count"].as_u64().unwrap() as u16,
         };
         assert_eq!(hd.root_chain_count() as u64, c["chain_count"].as_u64().unwrap());
         assert_eq!(h(&hd.serialize()), c["serialized"].as_str().unwrap());
