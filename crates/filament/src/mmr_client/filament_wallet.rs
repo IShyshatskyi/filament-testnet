@@ -9,9 +9,13 @@ use serde::{Deserialize, Serialize};
 #[cfg(feature = "full-node")]
 use bitcoin::secp256k1::SecretKey;
 #[cfg(feature = "full-node")]
+use network_common::transaction::invoice_commitment::{
+    build_invoice_commitment_extension, InvoiceCommitmentInput,
+};
+#[cfg(feature = "full-node")]
 use network_common::transaction::types::{Transaction, TxInput, TxOutput};
 #[cfg(feature = "full-node")]
-use crate::wallet::transaction_builder::SchnorrSigner;
+use crate::wallet::transaction_builder::{with_short_recipient, SchnorrSigner};
 
 pub const ATOMS_PER_COIN: f64 = 100_000_000.0;
 
@@ -154,6 +158,13 @@ pub enum IndexerBalance {
     TooManyOutputs,
 }
 
+/// One leg of a Wave C multi-shard invoice pay (`plan_multi_shard_pay`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MultiShardLegPlan {
+    pub shard_id: u16,
+    pub amount_atoms: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SendRequest {
     pub to: String,
@@ -164,6 +175,11 @@ pub struct SendRequest {
     /// Send beacon-chain coins instead of shard coins (`shard_id` is then ignored).
     #[serde(default)]
     pub beacon: bool,
+    /// When set, attach a short-address hint (`0x0020`) for payment output 0 → this
+    /// slot before signing (SAM-11). `to` must already be the slot's registered
+    /// full address; the wallet does not look the slot up on-chain here.
+    #[serde(default)]
+    pub short_slot_id: Option<u16>,
 }
 
 impl SendRequest {
@@ -196,6 +212,9 @@ pub struct SendResponse {
     /// Inputs this send spent — used to match indexer history without a txid (F-IDX-1).
     #[serde(default)]
     pub spent_outpoints: Vec<SpentOutpoint>,
+    /// SAM-12c: one plain line when a requested short-address hint was dropped or limited (its slot is changing).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint_notice: Option<String>,
 }
 
 /// A send that is signed and not yet submitted.
@@ -220,6 +239,7 @@ impl SignedSend {
             shard_id: req.shard_id,
             beacon: req.beacon,
             spent_outpoints: self.spent_outpoints.clone(),
+            hint_notice: None,
         }
     }
 }
@@ -513,6 +533,12 @@ impl FilamentWallet {
     /// The configured Keystone REST endpoints, in priority order.
     pub fn keystone_endpoints(&self) -> &[String] { &self.keystone_endpoints }
 
+    /// Shared HTTP client (Keystone / SAM slot fetches).
+    #[cfg(feature = "full-node")]
+    pub fn http_client(&self) -> &reqwest::Client {
+        &self.http
+    }
+
     /// The indexer endpoints set by [`Self::set_indexer_endpoints`].
     pub fn indexer_endpoints(&self) -> &[String] { &self.indexer_endpoints }
 
@@ -801,6 +827,118 @@ impl FilamentWallet {
         Ok(selected)
     }
 
+    /// Confirmed non-beacon atoms available on `shard_id` (same rounding as the signer).
+    pub fn spendable_atoms_on_shard(&self, shard_id: u16) -> u64 {
+        self.utxos
+            .iter()
+            .filter(|u| !u.beacon && u.shard_id == shard_id && u.confirmations >= 1)
+            .map(|u| (u.value * ATOMS_PER_COIN).round() as u64)
+            .sum()
+    }
+
+    /// Wave C / mission 6: split `total_atoms` across ≥2 shards (fewest legs that cover).
+    ///
+    /// Each leg pays its own `fee_atoms` from that shard's UTXOs. `allowed_shards` empty means
+    /// every shard that currently has confirmed UTXOs. Refuses when fewer than two shards can
+    /// fund a positive payment after fees.
+    pub fn plan_multi_shard_pay(
+        &self,
+        total_atoms: u64,
+        fee_atoms: u64,
+        allowed_shards: &[u16],
+    ) -> Result<Vec<MultiShardLegPlan>, String> {
+        if total_atoms == 0 {
+            return Err("total_atoms must be > 0".into());
+        }
+        let mut shard_ids: Vec<u16> = if allowed_shards.is_empty() {
+            let mut v: Vec<u16> = self
+                .utxos
+                .iter()
+                .filter(|u| !u.beacon && u.confirmations >= 1)
+                .map(|u| u.shard_id)
+                .collect();
+            v.sort_unstable();
+            v.dedup();
+            v
+        } else {
+            let mut v = allowed_shards.to_vec();
+            v.sort_unstable();
+            v.dedup();
+            v
+        };
+
+        // (shard_id, max payment atoms after reserving fee)
+        let mut caps: Vec<(u16, u64)> = Vec::new();
+        for sid in shard_ids.drain(..) {
+            let avail = self.spendable_atoms_on_shard(sid);
+            let pay_cap = avail.saturating_sub(fee_atoms);
+            if pay_cap > 0 {
+                caps.push((sid, pay_cap));
+            }
+        }
+        if caps.len() < 2 {
+            return Err(format!(
+                "multi-shard pay needs at least 2 shards with spendable balance after fees; found {}",
+                caps.len()
+            ));
+        }
+        caps.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        let total_cap: u64 = caps.iter().map(|(_, c)| *c).sum();
+        if total_cap < total_atoms {
+            return Err(format!(
+                "Insufficient multi-shard balance: need {} atoms across shards, have {} after fees",
+                total_atoms, total_cap
+            ));
+        }
+
+        // Fewest legs ≥ 2: smallest prefix of richest shards that covers total_atoms.
+        let mut prefix = 2usize;
+        while prefix <= caps.len() {
+            let sum: u64 = caps[..prefix].iter().map(|(_, c)| *c).sum();
+            if sum >= total_atoms {
+                break;
+            }
+            prefix += 1;
+        }
+        let chosen = &caps[..prefix];
+
+        // Allocate across the chosen prefix. When an early shard could cover the whole
+        // total alone, leave at least 1 atom for a later leg (mission path needs ≥2).
+        let mut remaining = total_atoms;
+        let mut legs: Vec<MultiShardLegPlan> = Vec::new();
+        for (i, &(sid, cap)) in chosen.iter().enumerate() {
+            if remaining == 0 {
+                break;
+            }
+            let take = if i + 1 == chosen.len() {
+                remaining
+            } else {
+                let later_cap: u64 = chosen[i + 1..].iter().map(|(_, c)| *c).sum();
+                let must_leave = remaining.saturating_sub(1).min(later_cap);
+                remaining.saturating_sub(must_leave).min(cap)
+            };
+            if take == 0 {
+                continue;
+            }
+            legs.push(MultiShardLegPlan {
+                shard_id: sid,
+                amount_atoms: take,
+            });
+            remaining = remaining.saturating_sub(take);
+        }
+        if remaining > 0 {
+            return Err(format!(
+                "failed to allocate multi-shard pay: {} atoms left unassigned",
+                remaining
+            ));
+        }
+        if legs.len() < 2 {
+            return Err("multi-shard pay produced fewer than 2 legs".into());
+        }
+        Ok(legs)
+    }
+
     /// Submit a signed transaction to every configured Keystone endpoint
     /// (MNT-7). This is a propagation-reliability improvement, not a trust
     /// check — one successful accept is sufficient to consider the tx
@@ -814,7 +952,18 @@ impl FilamentWallet {
     /// expiry); the txid returned is the one the node reports.
     #[cfg(feature = "full-node")]
     pub async fn submit_transaction(&self, req: &SendRequest, current_height: u32) -> Result<SendResponse, String> {
-        let signed = self.sign_send(req, current_height)?;
+        self.submit_transaction_capped(req, current_height, None).await
+    }
+
+    /// [`Self::submit_transaction`] with an upper bound on the expiry (SAM-12c, see `prepare_hinted_send`).
+    #[cfg(feature = "full-node")]
+    pub async fn submit_transaction_capped(
+        &self,
+        req: &SendRequest,
+        current_height: u32,
+        expiry_cap: Option<u32>,
+    ) -> Result<SendResponse, String> {
+        let signed = self.sign_send_capped(req, current_height, None, expiry_cap)?;
         let answer = crate::mmr_client::keystone_submit::submit_raw_tx(
             &self.http,
             &self.keystone_endpoints,
@@ -826,8 +975,28 @@ impl FilamentWallet {
     }
 
     /// Select coins, build and sign a send with the wallet's held key. Nothing is submitted.
+    ///
+    /// When `invoice_commitment` is set, `APPLICATION_EXT_INVOICE_COMMITMENT` (`0x1002`) is
+    /// attached before signing so the digest is in the txid / sighash.
     #[cfg(feature = "full-node")]
-    pub fn sign_send(&self, req: &SendRequest, current_height: u32) -> Result<SignedSend, String> {
+    pub fn sign_send(
+        &self,
+        req: &SendRequest,
+        current_height: u32,
+        invoice_commitment: Option<&InvoiceCommitmentInput>,
+    ) -> Result<SignedSend, String> {
+        self.sign_send_capped(req, current_height, invoice_commitment, None)
+    }
+
+    /// [`Self::sign_send`] with an upper bound on `expiration_height` (SAM-12c: a hinted payment must expire
+    /// before its slot can change hands; the caller computes the bound, see `plan_hint_expiry`).
+    pub fn sign_send_capped(
+        &self,
+        req: &SendRequest,
+        current_height: u32,
+        invoice_commitment: Option<&InvoiceCommitmentInput>,
+        expiry_cap: Option<u32>,
+    ) -> Result<SignedSend, String> {
         let key = self
             .signing_key
             .ok_or("no signing key attached — unlock the hot key (desktop) or start Filament with --signing-key-file")?;
@@ -837,7 +1006,8 @@ impl FilamentWallet {
             self.select_utxos_for_amount(req.amount_atoms, req.fee_atoms, Some(req.shard_id))?
         };
         let input_atoms: Vec<u64> = selected.iter().map(|u| (u.value * ATOMS_PER_COIN).round() as u64).collect();
-        let (mut tx, witnesses) = self.build_signed_transaction_with_key(req, &selected, &key, current_height)?;
+        let (mut tx, witnesses) =
+            self.build_signed_transaction_with_key_capped(req, &selected, &key, current_height, invoice_commitment, expiry_cap)?;
         tx.witnesses = witnesses;
         let txid = hex::encode(tx.txid(req.chain_id()).0);
         let spent_outpoints: Vec<SpentOutpoint> = tx
@@ -879,10 +1049,12 @@ impl FilamentWallet {
         }
         let secret_key = SecretKey::from_slice(&key_bytes)
             .map_err(|e| format!("invalid secret key: {}", e))?;
-        self.build_signed_transaction_with_key(req, utxos, &secret_key, current_height)
+        self.build_signed_transaction_with_key(req, utxos, &secret_key, current_height, None)
     }
 
     /// [`Self::build_signed_transaction`] with the key itself (the wallet's held key).
+    ///
+    /// When `invoice_commitment` is set, attach `0x1002` before Schnorr signing.
     #[cfg(feature = "full-node")]
     pub fn build_signed_transaction_with_key(
         &self,
@@ -890,6 +1062,21 @@ impl FilamentWallet {
         utxos: &[&UtxoEntry],
         secret_key: &SecretKey,
         current_height: u32,
+        invoice_commitment: Option<&InvoiceCommitmentInput>,
+    ) -> Result<(Transaction, Vec<network_common::transaction::types::WitnessEntry>), String> {
+        self.build_signed_transaction_with_key_capped(req, utxos, secret_key, current_height, invoice_commitment, None)
+    }
+
+    /// [`Self::build_signed_transaction_with_key`] with an upper bound on `expiration_height` (SAM-12c).
+    #[cfg(feature = "full-node")]
+    pub fn build_signed_transaction_with_key_capped(
+        &self,
+        req: &SendRequest,
+        utxos: &[&UtxoEntry],
+        secret_key: &SecretKey,
+        current_height: u32,
+        invoice_commitment: Option<&InvoiceCommitmentInput>,
+        expiry_cap: Option<u32>,
     ) -> Result<(Transaction, Vec<network_common::transaction::types::WitnessEntry>), String> {
         let secret_key = *secret_key;
         // Decode recipient (32-byte positional address)
@@ -936,15 +1123,32 @@ impl FilamentWallet {
             outputs.push(TxOutput { value: change, recipient: self_addr });
         }
 
-        let tx = Transaction {
+        let extensions = match invoice_commitment {
+            Some(input) => {
+                let ext = build_invoice_commitment_extension(input)
+                    .ok_or_else(|| "invalid invoice commitment (empty or too many shards)".to_string())?;
+                vec![ext]
+            }
+            None => Vec::new(),
+        };
+
+        let mut tx = Transaction {
             version: 1, // TX-11: every spend is version 2 (sighash v2)
             inputs,
             outputs,
             locktime: current_height,
-            expiration_height: current_height.saturating_add(144),
+            expiration_height: {
+                let window = current_height.saturating_add(144);
+                expiry_cap.map_or(window, |cap| window.min(cap))
+            },
             witnesses: Vec::new(),
-            extensions: Vec::new(),
+            extensions,
         };
+
+        // SAM-11: optional short-address hint on the payment output (before Schnorr).
+        if let Some(slot_id) = req.short_slot_id {
+            with_short_recipient(&mut tx, 0, slot_id)?;
+        }
 
         // Sign with Schnorr: one key per input (all inputs belong to same wallet)
         let keys: Vec<SecretKey> = (0..tx.inputs.len()).map(|_| secret_key).collect();
@@ -970,6 +1174,226 @@ impl FilamentWallet {
         _current_height: u32,
     ) -> Result<((), Vec<()>), String> {
         Err("Schnorr signing requires full-node feature".to_string())
+    }
+}
+
+#[cfg(all(test, feature = "full-node"))]
+mod invoice_commitment_sign_tests {
+    use super::*;
+    use network_common::transaction::invoice_commitment::{
+        invoice_commitment_hash, parse_invoice_commitment, verify_invoice_commitment,
+        InvoiceCommitmentInput,
+    };
+    use network_common::transaction::shard_chain_id;
+
+    fn utxo(shard_id: u16, height: u32, output_idx: u16, coins: f64) -> UtxoEntry {
+        UtxoEntry {
+            height,
+            output_idx,
+            value: coins,
+            confirmations: 10,
+            coinbase: false,
+            shard_id,
+            beacon: false,
+        }
+    }
+
+    /// Invoice pay path attaches 0x1002 matching the preimage and changes txid vs empty-ext.
+    #[test]
+    fn invoice_pay_carries_matching_commitment_and_changes_txid() {
+        let key = bitcoin::secp256k1::SecretKey::from_slice(&[0x55; 32]).unwrap();
+        let me = bitcoin::secp256k1::Keypair::from_secret_key(&bitcoin::secp256k1::Secp256k1::new(), &key)
+            .x_only_public_key()
+            .0
+            .serialize();
+        let mut wallet = FilamentWallet::new(hex::encode(me), None);
+        wallet.attach_hot_key(key).unwrap();
+        wallet.set_utxos(vec![utxo(0, 10, 0, 2.0)]);
+
+        let merchant = [0x77u8; 32];
+        let req = SendRequest {
+            to: hex::encode(merchant),
+            amount_atoms: 100_000_000,
+            fee_atoms: 10_000,
+            shard_id: 0,
+            beacon: false,
+            short_slot_id: None,
+        };
+        let commitment = InvoiceCommitmentInput {
+            invoice_id: [0xABu8; 16],
+            merchant,
+            total_atoms: req.amount_atoms,
+            allowed_shards: vec![req.shard_id],
+        };
+
+        let plain = wallet.sign_send(&req, 50, None).unwrap();
+        let with = wallet.sign_send(&req, 50, Some(&commitment)).unwrap();
+
+        assert!(parse_invoice_commitment(&plain.tx).is_none());
+        let dig = parse_invoice_commitment(&with.tx).expect("0x1002 on invoice pay");
+        assert!(verify_invoice_commitment(&commitment, &dig));
+        assert_eq!(dig, invoice_commitment_hash(&commitment).unwrap());
+        assert_ne!(plain.txid, with.txid);
+        assert_ne!(
+            plain.tx.txid(shard_chain_id(0)),
+            with.tx.txid(shard_chain_id(0))
+        );
+    }
+
+    /// Wave C: plan refuses when only one shard has spendable balance.
+    #[test]
+    fn plan_multi_shard_pay_refuses_single_shard() {
+        let mut wallet = FilamentWallet::new(hex::encode([0x11u8; 32]), None);
+        wallet.set_utxos(vec![utxo(0, 10, 0, 5.0)]);
+        let err = wallet
+            .plan_multi_shard_pay(100_000_000, 10_000, &[])
+            .expect_err("single shard must refuse");
+        assert!(
+            err.contains("at least 2 shards"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// Wave C: fewest legs ≥2; each signed leg carries the same 0x1002 over invoice total.
+    #[test]
+    fn multi_leg_legs_share_commitment_and_differ_in_txid() {
+        let key = bitcoin::secp256k1::SecretKey::from_slice(&[0x55; 32]).unwrap();
+        let me = bitcoin::secp256k1::Keypair::from_secret_key(&bitcoin::secp256k1::Secp256k1::new(), &key)
+            .x_only_public_key()
+            .0
+            .serialize();
+        let mut wallet = FilamentWallet::new(hex::encode(me), None);
+        wallet.attach_hot_key(key).unwrap();
+        // Two shards, each can fund part of a 1.5 coin total after fees.
+        wallet.set_utxos(vec![
+            utxo(0, 10, 0, 1.0),
+            utxo(1, 11, 0, 1.0),
+        ]);
+
+        let total_atoms = 150_000_000u64;
+        let fee_atoms = 10_000u64;
+        let legs = wallet
+            .plan_multi_shard_pay(total_atoms, fee_atoms, &[0, 1])
+            .expect("two-shard plan");
+        assert!(legs.len() >= 2, "expected ≥2 legs, got {legs:?}");
+        let sum: u64 = legs.iter().map(|l| l.amount_atoms).sum();
+        assert_eq!(sum, total_atoms);
+
+        let merchant = [0x77u8; 32];
+        let commitment = InvoiceCommitmentInput {
+            invoice_id: [0xCDu8; 16],
+            merchant,
+            total_atoms,
+            allowed_shards: vec![0, 1],
+        };
+        let expect = invoice_commitment_hash(&commitment).unwrap();
+
+        let mut digests = Vec::new();
+        let mut txids = Vec::new();
+        for leg in &legs {
+            let req = SendRequest {
+                to: hex::encode(merchant),
+                amount_atoms: leg.amount_atoms,
+                fee_atoms,
+                shard_id: leg.shard_id,
+                beacon: false,
+                short_slot_id: None,
+            };
+            let signed = wallet
+                .sign_send(&req, 50, Some(&commitment))
+                .unwrap_or_else(|e| panic!("sign leg {}: {e}", leg.shard_id));
+            // `payee_output_idx: 0` in the send-multi handler (PaymentProof hint) relies on this.
+            assert_eq!(signed.tx.outputs[0].recipient, merchant, "the payee must stay output 0");
+            assert_eq!(signed.tx.outputs[0].value, leg.amount_atoms);
+            let dig = parse_invoice_commitment(&signed.tx).expect("0x1002 on multi leg");
+            assert!(verify_invoice_commitment(&commitment, &dig));
+            assert_eq!(dig, expect);
+            digests.push(dig);
+            txids.push(signed.txid);
+        }
+        assert!(digests.windows(2).all(|w| w[0] == w[1]));
+        assert_ne!(txids[0], txids[1], "legs must not share a txid");
+        // Distinct chains ⇒ distinct chain_ids in sighash/txid domain.
+        assert_ne!(
+            legs[0].shard_id, legs[1].shard_id,
+            "legs should land on different shards"
+        );
+        let _ = shard_chain_id(legs[0].shard_id);
+    }
+
+    /// One rich shard plus a second with any capacity still yields ≥2 legs.
+    #[test]
+    fn plan_multi_shard_pay_splits_when_one_shard_covers_total() {
+        let mut wallet = FilamentWallet::new(hex::encode([0x11u8; 32]), None);
+        wallet.set_utxos(vec![
+            utxo(0, 10, 0, 5.0),
+            utxo(2, 12, 0, 1.0),
+        ]);
+        let total = 100_000_000u64;
+        let legs = wallet
+            .plan_multi_shard_pay(total, 10_000, &[])
+            .expect("must still split across ≥2 shards");
+        assert_eq!(legs.len(), 2);
+        assert_eq!(legs.iter().map(|l| l.amount_atoms).sum::<u64>(), total);
+        assert!(legs.iter().all(|l| l.amount_atoms > 0));
+    }
+
+    /// SAM-11: `short_slot_id` attaches `0x0020` before Schnorr and changes the txid.
+    #[test]
+    fn send_with_short_slot_id_attaches_hint_and_changes_txid() {
+        use network_common::transaction::{
+            find_short_addr_hints, CONSENSUS_EXT_SHORT_ADDR_HINTS,
+        };
+
+        let key = bitcoin::secp256k1::SecretKey::from_slice(&[0x55; 32]).unwrap();
+        let me = bitcoin::secp256k1::Keypair::from_secret_key(&bitcoin::secp256k1::Secp256k1::new(), &key)
+            .x_only_public_key()
+            .0
+            .serialize();
+        // Recipient must be a valid x-only key (SamSlotTable / TX-10).
+        let payee_sk = bitcoin::secp256k1::SecretKey::from_slice(&[0x66; 32]).unwrap();
+        let payee = bitcoin::secp256k1::Keypair::from_secret_key(
+            &bitcoin::secp256k1::Secp256k1::new(),
+            &payee_sk,
+        )
+        .x_only_public_key()
+        .0
+        .serialize();
+
+        let mut wallet = FilamentWallet::new(hex::encode(me), None);
+        wallet.attach_hot_key(key).unwrap();
+        wallet.set_utxos(vec![utxo(0, 10, 0, 2.0)]);
+
+        let plain_req = SendRequest {
+            to: hex::encode(payee),
+            amount_atoms: 100_000_000,
+            fee_atoms: 10_000,
+            shard_id: 0,
+            beacon: false,
+            short_slot_id: None,
+        };
+        let hinted_req = SendRequest {
+            short_slot_id: Some(7),
+            ..plain_req.clone()
+        };
+
+        let plain = wallet.sign_send(&plain_req, 50, None).unwrap();
+        let hinted = wallet.sign_send(&hinted_req, 50, None).unwrap();
+
+        assert!(find_short_addr_hints(&plain.tx.extensions, plain.tx.outputs.len())
+            .unwrap()
+            .is_none());
+        assert!(hinted
+            .tx
+            .extensions
+            .iter()
+            .any(|e| e.header.extension_type == CONSENSUS_EXT_SHORT_ADDR_HINTS));
+        let hints = find_short_addr_hints(&hinted.tx.extensions, hinted.tx.outputs.len())
+            .unwrap()
+            .expect("hint record");
+        assert_eq!(hints.entries()[0].slot_id, 7);
+        assert_eq!(hinted.tx.outputs[0].recipient, payee);
+        assert_ne!(plain.txid, hinted.txid);
     }
 }
 
@@ -1199,5 +1623,26 @@ mod endpoint_gate_tests {
         assert_eq!(w.promote_reached_keystone_endpoints(|_| false), 0);
         assert_eq!(w.promote_reached_keystone_endpoints(|e| e == "http://guess:7379"), 1);
         assert_eq!(w.keystone_endpoints(), ["http://k1:1".to_string(), "http://guess:7379".to_string()]);
+    }
+
+    /// SAM-12c: the cap lowers the expiry of a hinted payment and never raises it.
+    #[test]
+    fn a_hint_expiry_cap_lowers_the_expiration_height_only() {
+        let key = bitcoin::secp256k1::SecretKey::from_slice(&[0x55; 32]).unwrap();
+        let me = bitcoin::secp256k1::Keypair::from_secret_key(&bitcoin::secp256k1::Secp256k1::new(), &key)
+            .x_only_public_key().0.serialize();
+        let payee = bitcoin::secp256k1::Keypair::from_secret_key(
+            &bitcoin::secp256k1::Secp256k1::new(),
+            &bitcoin::secp256k1::SecretKey::from_slice(&[0x66; 32]).unwrap(),
+        ).x_only_public_key().0.serialize();
+        let mut wallet = FilamentWallet::new(hex::encode(me), None);
+        wallet.attach_hot_key(key).unwrap();
+        wallet.set_utxos(vec![UtxoEntry { height: 10, output_idx: 0, value: 2.0, confirmations: 10, coinbase: false, shard_id: 0, beacon: false }]);
+        let req = SendRequest { to: hex::encode(payee), amount_atoms: 100_000_000, fee_atoms: 10_000, shard_id: 0, beacon: false, short_slot_id: Some(7) };
+        let uncapped = wallet.sign_send(&req, 50, None).unwrap();
+        assert_eq!(uncapped.tx.expiration_height, 194);
+        assert_eq!(wallet.sign_send_capped(&req, 50, None, Some(120)).unwrap().tx.expiration_height, 120);
+        assert_eq!(wallet.sign_send_capped(&req, 50, None, Some(5_000)).unwrap().tx.expiration_height, 194);
+        assert_eq!(wallet.sign_send_capped(&req, 50, None, None).unwrap().txid, uncapped.txid);
     }
 }

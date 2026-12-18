@@ -11,10 +11,38 @@
 // used directly by `mmr_client::filament_wallet`, which builds its own
 // transactions against the current flat-vector `Transaction`/`WitnessEntry`
 // types without going through the deleted builder.
+//
+// SAM-11: `with_short_recipient` is the thin replacement for the deleted
+// `TransactionBuilder::with_short_recipient` — it wraps
+// `network_common::attach_short_addr_hints` against a one-slot snapshot taken
+// from the output's already-filled recipient.
 
 use network_common::transaction::types::{Transaction, WitnessEntry};
+use network_common::transaction::{attach_short_addr_hints, SamSlotTable, ShortAddrHint};
 use bitcoin::secp256k1::{Secp256k1, Message, SecretKey, Keypair};
 use bitcoin::secp256k1::rand::rngs::OsRng;
+
+/// Attach a short-address hint for output `out_idx` → `slot_id` before signing (SAM-11).
+///
+/// Builds a one-slot snapshot from the output's current full recipient so the
+/// attach check matches what the sender already put on the wire. The caller must
+/// have set that recipient to the slot's registered address; otherwise this
+/// returns an error (same as a mismatched `attach_short_addr_hints`).
+pub fn with_short_recipient(
+    tx: &mut Transaction,
+    out_idx: u16,
+    slot_id: u16,
+) -> Result<(), String> {
+    let recipient = tx
+        .outputs
+        .get(out_idx as usize)
+        .ok_or_else(|| format!("short-address hint: output {out_idx} is missing"))?
+        .recipient;
+    let snap = SamSlotTable::from_entries([(slot_id, recipient)])
+        .map_err(|e| format!("short-address snapshot: {e}"))?;
+    attach_short_addr_hints(tx, vec![ShortAddrHint { out_idx, slot_id }], &snap)
+        .map_err(|e| format!("short-address hint: {e}"))
+}
 
 // ── FA-13: Schnorr signing path (FV-W witnesses[] architecture) ──────────────
 
@@ -145,5 +173,50 @@ mod tests {
         let h0 = SchnorrSigner::sighash(&tx, 0, 0, &[(1, [7u8; 32])]);
         let h1 = SchnorrSigner::sighash(&tx, 0, 1, &[(1, [7u8; 32])]);
         assert_ne!(h0, h1, "chain_id must provide cross-shard replay protection");
+    }
+
+    #[test]
+    fn with_short_recipient_attaches_hint_for_matching_output() {
+        use network_common::transaction::{
+            find_short_addr_hints, CONSENSUS_EXT_SHORT_ADDR_HINTS,
+        };
+        let secp = TestSecp256k1::new();
+        let sk = SecretKey::new(&mut TestOsRng);
+        let pk = Keypair::from_secret_key(&secp, &sk)
+            .x_only_public_key()
+            .0
+            .serialize();
+        let mut tx = make_tx(1, 1);
+        tx.outputs[0].recipient = pk;
+        with_short_recipient(&mut tx, 0, 7).unwrap();
+        assert!(tx
+            .extensions
+            .iter()
+            .any(|e| e.header.extension_type == CONSENSUS_EXT_SHORT_ADDR_HINTS));
+        let hints = find_short_addr_hints(&tx.extensions, tx.outputs.len())
+            .unwrap()
+            .expect("hint record");
+        assert_eq!(hints.entries(), &[ShortAddrHint { out_idx: 0, slot_id: 7 }]);
+    }
+
+    #[test]
+    fn with_short_recipient_refuses_missing_output_and_protocol_slot() {
+        let secp = TestSecp256k1::new();
+        let sk = SecretKey::new(&mut TestOsRng);
+        let pk = Keypair::from_secret_key(&secp, &sk)
+            .x_only_public_key()
+            .0
+            .serialize();
+        let mut tx = make_tx(1, 1);
+        tx.outputs[0].recipient = pk;
+        assert!(with_short_recipient(&mut tx, 3, 7)
+            .unwrap_err()
+            .contains("output 3 is missing"));
+        // Slot 0 is protocol-reserved (burn) — not assignable in a snapshot.
+        let err = with_short_recipient(&mut tx, 0, 0).unwrap_err();
+        assert!(
+            err.contains("short-address snapshot") || err.contains("outside"),
+            "{err}"
+        );
     }
 }

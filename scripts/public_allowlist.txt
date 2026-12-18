@@ -32,6 +32,11 @@ crates/filament-types/src/weighted_mmr_peaks.rs
 crates/filament-types/src/crypto_escrow.rs
 crates/filament-types/src/ipp.rs
 crates/filament-types/src/genesis_network.rs
+crates/filament-types/src/short_addr.rs
+crates/filament-types/src/sam_registry_root.rs
+crates/filament-types/src/sam_op.rs
+crates/filament-types/src/sam_provider_meta.rs
+crates/filament-types/src/invoice_commitment.rs
 scripts/filament_sync_exclude.txt
 
 # ── p2p-port ──────────────────────────────────────────────────────────────────

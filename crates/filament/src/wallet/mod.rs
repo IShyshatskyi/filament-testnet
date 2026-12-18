@@ -15,6 +15,6 @@ pub mod hw_assemble;
 #[cfg(feature = "full-node")]
 pub mod accounts;
 
-pub use transaction_builder::SchnorrSigner;
+pub use transaction_builder::{with_short_recipient, SchnorrSigner};
 pub use escrow::{EscrowOutpoint, EscrowPayment, EscrowRecord, EscrowStore};
 pub use hot_key::{HotKeyError, HotKeyInfo, HotKeyStore};

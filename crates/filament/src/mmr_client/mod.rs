@@ -298,7 +298,17 @@ pub mod thin_shard;
 #[cfg(feature = "full-node")]
 pub mod thin_epoch;
 #[cfg(feature = "full-node")]
+pub mod thin_sam;
+#[cfg(feature = "full-node")]
 pub mod thin_sync;
+/// OQ-16 P-2: build/sign beacon `SamOp::SetMeta` (Filament publish path).
+#[cfg(feature = "full-node")]
+pub mod sam_publish;
+
+/// SAM client policy blob schema + Ed25519 verify (POL-1).
+pub mod sam_policy;
+/// SAM policy fetch, on-device cache, epoch gate (POL-2).
+pub mod sam_policy_cache;
 /// Tip-divergence escalation ladder (fork proof → weight/link by traffic cost).
 #[cfg(feature = "full-node")]
 pub mod divergence_escalation;
@@ -332,6 +342,14 @@ pub mod ipp_client;
 
 #[cfg(feature = "full-node")]
 pub mod ipp_api;
+
+/// Merchant inbox (verified commitments) — Filament-local JSON v0.
+#[cfg(feature = "full-node")]
+pub mod merchant_inbox;
+
+/// Merchant Accept agreements — Filament-local JSON v0.
+#[cfg(feature = "full-node")]
+pub mod merchant_agreements;
 
 #[cfg(feature = "full-node")]
 pub mod filament_p2p;

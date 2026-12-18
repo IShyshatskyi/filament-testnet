@@ -303,6 +303,7 @@ mod tests {
                 block: beacon_at(16, [2u8; 32]),
                 record_proof: BeaconEpochRecordProof {
                     payload: record(2, 4, 3, 1, 1).to_bytes().to_vec(),
+                    sam_registry_root: None,
                     path: vec![],
                 },
             }],
@@ -336,7 +337,8 @@ mod tests {
                     block: beacon_at(e * 8, [0u8; 32]),
                     record_proof: BeaconEpochRecordProof {
                         payload: record(e, 3, 3, 1, 1).to_bytes().to_vec(),
-                        path: vec![],
+                        sam_registry_root: None,
+                    path: vec![],
                     },
                 })
                 .collect(),
@@ -366,6 +368,7 @@ mod tests {
                 block: beacon_at(9, [0u8; 32]),
                 record_proof: BeaconEpochRecordProof {
                     payload: record(1, 3, 3, 1, 1).to_bytes().to_vec(),
+                    sam_registry_root: None,
                     path: vec![],
                 },
             }],
@@ -390,7 +393,8 @@ mod tests {
                     block: beacon_at(8, [1u8; 32]),
                     record_proof: BeaconEpochRecordProof {
                         payload: record(1, 3, 3, 1, 2).to_bytes().to_vec(),
-                        path: vec![],
+                        sam_registry_root: None,
+                    path: vec![],
                     },
                 },
                 EpochBoundaryInSummary {
@@ -398,7 +402,8 @@ mod tests {
                     block: beacon_at(16, [2u8; 32]),
                     record_proof: BeaconEpochRecordProof {
                         payload: record(2, 5, 4, 2, 2).to_bytes().to_vec(),
-                        path: vec![],
+                        sam_registry_root: None,
+                    path: vec![],
                     },
                 },
             ],
@@ -427,6 +432,7 @@ mod tests {
                 block: beacon_at(0, [0u8; 32]),
                 record_proof: BeaconEpochRecordProof {
                     payload: record(0, 3, 3, 1, 1).to_bytes().to_vec(),
+                    sam_registry_root: None,
                     path: vec![],
                 },
             }],
@@ -439,9 +445,9 @@ mod tests {
 
     fn self_proving(rec: BeaconEpochRecord) -> (BeaconEpochRecordProof, [u8; 32]) {
         let payload = rec.to_bytes().to_vec();
-        let leaf = beacon_ext_leaf(Some(&payload));
+        let leaf = beacon_ext_leaf(Some(&payload), None);
         let body_root = tx_merkle_node(0, &leaf);
-        (BeaconEpochRecordProof { payload, path: vec![] }, body_root)
+        (BeaconEpochRecordProof { payload, sam_registry_root: None, path: vec![] }, body_root)
     }
 
     #[test]
@@ -591,7 +597,8 @@ mod tests {
                     block: beacon_at(8, [0u8; 32]),
                     record_proof: BeaconEpochRecordProof {
                         payload: record(1, 3, 3, 1, 1).to_bytes().to_vec(),
-                        path: vec![],
+                        sam_registry_root: None,
+                    path: vec![],
                     },
                 },
             ],

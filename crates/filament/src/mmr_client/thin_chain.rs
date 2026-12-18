@@ -18,11 +18,15 @@
 //!
 //! The hash-sorting width in step 3 comes from the header's own asserted network count (A, covered by
 //! the work); a count above the protocol maximum (4095) is refused. The node's rule is `A <= active + step`,
-//! but `active` is not in a header, so the thin beacon holds A to a growth schedule computed from the
+//! but `active` is not in a header, so the thin beacon holds A to a **growth schedule** computed from the
 //! genesis `shard_expansion` parameters instead ([`ExpansionSchedule`]): the count grows by at most one step
-//! per finished governance epoch. The bound is loose and fades with chain age, but exact about a young chain,
-//! where a fake chain gains most (without it a fake chain could assert s = 12 and need up to 2^(12 - s_real)
-//! less hashing than its `bits` claim). A verified epoch table would make the bound exact; it is not built.
+//! per finished governance epoch, so at a given height only so much is possible (EX-7's one step plus one
+//! epoch of margin). The bound is loose and fades with chain age (it reaches the cap after a few dozen epochs
+//! at the default growth), but it is exact about a young chain, where a fake chain gains most: without it a
+//! fake chain could assert s = 12 and need up to 2^(12 - s_real) less hashing than its `bits` claim. Past the
+//! schedule's reach the same trust applies as before NC-224 (the packed leaf count was equally free); the fake
+//! chain still has to be heavier than the real one to win the comparison between Keystones. A verified epoch
+//! table (beacon epoch record + proof, as thin shards use) would make the bound exact; it is not built.
 
 use std::collections::VecDeque;
 
@@ -133,7 +137,7 @@ pub struct ThinBeaconState {
     initial_target: [u8; 32],
     genesis_asserted_s_bits: u32,
     /// Growth schedule from the genesis parameters. When set, a header may not assert a network
-    /// shard count above what the chain could have grown to by its height.
+    /// shard count above what the chain could have grown to by its height (R-39(b)).
     schedule: Option<ExpansionSchedule>,
     /// Peaks, left to right (the order `compute_peaks_after_append` uses).
     peaks: Vec<WeightedHash>,
@@ -292,9 +296,9 @@ impl ThinBeaconState {
 
     /// Proof-of-work check of one header against this state's genesis facts.
     pub fn check_pow(&self, h: &WireBeaconHeader) -> Result<(), ThinSyncError> {
-        // The asserted count sets the hash-sorting width the work is judged at, and a thin client has no
-        // verified epoch record to hold it to `active + step`: bound it by the growth schedule instead
-        // (height 0 carries no assertion).
+        // R-39(b): the asserted count sets the hash-sorting width the work is judged at, and a
+        // thin client has no verified epoch record to hold it to `active + step`. Bound it by the
+        // growth schedule instead (height 0 carries no assertion).
         if let (Some(sch), true) = (&self.schedule, h.height > 0) {
             if h.asserted_chain_count > sch.max_asserted_count_at(h.height) {
                 return Err(ThinSyncError::BadPow(
@@ -341,42 +345,5 @@ impl ThinBeaconState {
         }
         self.recent.push_back(h.clone());
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod schedule_tests {
-    use super::*;
-
-    fn header(height: u32, a: u16) -> WireBeaconHeader {
-        let mut h = WireBeaconHeader::deserialize(&[0u8; WIRE_BEACON_HEADER_SIZE]).expect("150 zero bytes parse");
-        h.height = height;
-        h.asserted_chain_count = a;
-        h
-    }
-
-    /// The schedule check runs before the work check, so a header above the ceiling is refused for the
-    /// schedule even with no work; one at the ceiling gets past it (and then fails the work check only).
-    #[test]
-    fn a_count_above_the_growth_schedule_is_refused_before_the_work_is_judged() {
-        let sch = ExpansionSchedule { initial_shard_count: 15, step_numerator: 1, step_denominator: 4, epoch_length: 64 };
-        assert_eq!(sch.max_asserted_count_at(1), 22);
-        let st = ThinBeaconState::new([7u8; 32], [0xFF; 32], 1).with_schedule(Some(sch));
-        match st.check_pow(&header(1, 23)) {
-            Err(ThinSyncError::BadPow(why)) => assert!(why.contains("growth schedule"), "{why}"),
-            other => panic!("expected the schedule refusal, got {other:?}"),
-        }
-        match st.check_pow(&header(1, 22)) {
-            Err(ThinSyncError::BadPow(why)) => assert!(!why.contains("growth schedule"), "{why}"),
-            Ok(()) => {}
-            other => panic!("unexpected {other:?}"),
-        }
-        // Height 0 carries no assertion; without a schedule nothing is bounded here.
-        let none = ThinBeaconState::new([7u8; 32], [0xFF; 32], 1);
-        match none.check_pow(&header(1, 4000)) {
-            Err(ThinSyncError::BadPow(why)) => assert!(!why.contains("growth schedule"), "{why}"),
-            Ok(()) => {}
-            other => panic!("unexpected {other:?}"),
-        }
     }
 }

@@ -8,7 +8,6 @@
 //!    chain-weight proof** by a traffic-cost estimate.
 //!
 //! Outcome language is **pow-checked** / **weight-checked**, never “verified”.
-//! See `docs/plan/Filament_Tip_Divergence_Escalation_Design_2026-11-26.md`.
 
 use std::collections::HashMap;
 

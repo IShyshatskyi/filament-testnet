@@ -14,12 +14,16 @@
 //   idx_hint=<u16>       predicted output index (sender fills in)
 //   txid=<hex64>         txid (sender fills in after broadcast)
 //   relay=<pct-encoded>  preferred relay node e.g. "127.0.0.1:8334"
+//   f2f=<hex66>          recipient's F2F X25519 public key (33 bytes compressed);
+//                        needed so the payer can encrypt a PaymentProof to them
 //   invoice_id=<b64url22> stable 16-byte invoice id (base64url, no padding)
+//   shards=0,1,3         multi-leg allowed shards (Wave C); omit for single-shard
 //
 // Design reference: the light-client protocol design
 
 use crate::mmr_client::invoice::{
-    base64url_decode16, base64url_encode16, decode_hex32, encode_hex32, Invoice, InvoiceState,
+    base64url_decode16, base64url_encode16, decode_hex32, decode_hex33, encode_hex32, encode_hex33,
+    Invoice, InvoiceState,
 };
 
 /// Parsed representation of a `shisha:` URI.
@@ -41,8 +45,13 @@ pub struct ShishaUri {
     pub txid: Option<[u8; 32]>,
     /// Preferred relay node address string.
     pub relay_node: Option<String>,
+    /// Recipient's F2F public key (compressed X25519, 33 bytes). Used by the payer to
+    /// encrypt a `PaymentProof` for `POST /f2f/send`.
+    pub f2f_pubkey: Option<[u8; 33]>,
     /// Stable invoice id (base64url, 22 chars without padding).
     pub invoice_id: Option<[u8; 16]>,
+    /// Multi-leg allowed shards (`shards=`). Empty ⇒ single `shard_id`.
+    pub allowed_shards: Vec<u16>,
 }
 
 impl ShishaUri {
@@ -73,7 +82,9 @@ impl ShishaUri {
         let mut idx_hint:      Option<u16> = None;
         let mut txid:          Option<[u8; 32]> = None;
         let mut relay_node:    Option<String> = None;
+        let mut f2f_pubkey:    Option<[u8; 33]> = None;
         let mut invoice_id:    Option<[u8; 16]> = None;
+        let mut allowed_shards: Vec<u16> = Vec::new();
 
         for pair in query.split('&').filter(|p| !p.is_empty()) {
             let eq = pair.find('=').ok_or(ShishaUriError::MalformedParam)?;
@@ -85,6 +96,17 @@ impl ShishaUri {
                 }
                 "shard"        => {
                     shard_id = val.parse().map_err(|_| ShishaUriError::InvalidParam("shard"))?;
+                }
+                "shards"       => {
+                    allowed_shards.clear();
+                    for part in val.split(',').filter(|p| !p.is_empty()) {
+                        let s: u16 = part
+                            .parse()
+                            .map_err(|_| ShishaUriError::InvalidParam("shards"))?;
+                        allowed_shards.push(s);
+                    }
+                    allowed_shards.sort_unstable();
+                    allowed_shards.dedup();
                 }
                 "memo"         => {
                     if val.len() > 128 {
@@ -107,6 +129,9 @@ impl ShishaUri {
                 "relay"        => {
                     relay_node = Some(val);
                 }
+                "f2f"          => {
+                    f2f_pubkey = Some(decode_hex33(&val).map_err(|_| ShishaUriError::InvalidParam("f2f"))?);
+                }
                 "invoice_id"   => {
                     invoice_id = Some(
                         base64url_decode16(&val)
@@ -127,7 +152,9 @@ impl ShishaUri {
             idx_hint,
             txid,
             relay_node,
+            f2f_pubkey,
             invoice_id,
+            allowed_shards,
         })
     }
 
@@ -159,10 +186,29 @@ impl ShishaUri {
             s.push_str(&encode_hex32(t));
         }
         if let Some(r) = &self.relay_node { param!("relay", r); }
+        if let Some(pk) = &self.f2f_pubkey {
+            s.push(sep);
+            sep = '&';
+            s.push_str("f2f=");
+            s.push_str(&encode_hex33(pk));
+        }
         if let Some(id) = &self.invoice_id {
             s.push(sep);
+            sep = '&';
             s.push_str("invoice_id=");
             s.push_str(&base64url_encode16(id));
+        }
+        if self.allowed_shards.len() >= 2 {
+            s.push(sep);
+            s.push_str("shards=");
+            s.push_str(
+                &self
+                    .allowed_shards
+                    .iter()
+                    .map(|x| x.to_string())
+                    .collect::<Vec<_>>()
+                    .join(","),
+            );
         }
 
         s
@@ -170,11 +216,21 @@ impl ShishaUri {
 
     /// Convert this URI into an `Invoice` struct for local storage.
     pub fn to_invoice(&self, created_at_ms: u64) -> Invoice {
+        let mut allowed = self.allowed_shards.clone();
+        allowed.sort_unstable();
+        allowed.dedup();
+        let primary = if allowed.is_empty() {
+            self.shard_id
+        } else if allowed.contains(&self.shard_id) {
+            self.shard_id
+        } else {
+            allowed[0]
+        };
         Invoice {
             invoice_id:      self.invoice_id.unwrap_or_else(crate::mmr_client::invoice::new_invoice_id),
             recipient:       self.recipient,
             amount_atoms:    self.amount_atoms,
-            shard_id:        self.shard_id,
+            shard_id:        primary,
             memo:            self.memo.clone(),
             expiry_height:   self.expiry_height,
             created_at_ms,
@@ -183,9 +239,12 @@ impl ShishaUri {
             idx_hint:        self.idx_hint,
             txid:            self.txid,
             relay_node:      self.relay_node.clone(),
+            f2f_pubkey_hex:  self.f2f_pubkey.as_ref().map(encode_hex33),
             mmr_proof_bytes: None,
             assurance: None,
             created_tip: None,
+            allowed_shards: if allowed.len() >= 2 { allowed } else { Vec::new() },
+            payment_refs: Vec::new(),
         }
     }
 
@@ -201,7 +260,9 @@ impl ShishaUri {
             idx_hint:     inv.idx_hint,
             txid:         inv.txid,
             relay_node:   inv.relay_node.clone(),
+            f2f_pubkey:   inv.f2f_pubkey_hex.as_deref().and_then(|h| decode_hex33(h).ok()),
             invoice_id:   Some(inv.invoice_id),
+            allowed_shards: inv.allowed_shards.clone(),
         }
     }
 }
@@ -452,7 +513,9 @@ mod tests {
             idx_hint:     None,
             txid:         None,
             relay_node:   None,
+            f2f_pubkey:    None,
             invoice_id:   None,
+                    allowed_shards: Vec::new(),
         };
         let encoded = uri.encode();
         assert_eq!(encoded, format!("shisha:{}", addr_hex()));
@@ -475,9 +538,12 @@ mod tests {
             idx_hint:      Some(7),
             txid:          Some([0xBBu8; 32]),
             relay_node:    Some("127.0.0.1:8334".to_string()),
+            f2f_pubkey:    Some([0x02u8; 33]),
             invoice_id:    Some([0x42u8; 16]),
+                    allowed_shards: Vec::new(),
         };
         let encoded = uri.encode();
+        assert!(encoded.contains("&f2f="), "{encoded}");
         let parsed = ShishaUri::parse(&encoded).unwrap();
         assert_eq!(parsed.recipient,     addr());
         assert_eq!(parsed.amount_atoms,  1_000_000_000);
@@ -488,7 +554,19 @@ mod tests {
         assert_eq!(parsed.idx_hint,      Some(7));
         assert_eq!(parsed.txid,          Some([0xBBu8; 32]));
         assert_eq!(parsed.relay_node,    Some("127.0.0.1:8334".to_string()));
+        assert_eq!(parsed.f2f_pubkey,    Some([0x02u8; 33]));
         assert_eq!(parsed.invoice_id,    Some([0x42u8; 16]));
+        let inv = parsed.to_invoice(1);
+        assert_eq!(inv.f2f_pubkey_hex.as_deref(), Some(encode_hex33(&[0x02u8; 33]).as_str()));
+        assert_eq!(ShishaUri::from_invoice(&inv).f2f_pubkey, Some([0x02u8; 33]));
+    }
+
+    #[test]
+    fn uri_rejects_a_short_f2f_key() {
+        assert!(matches!(
+            ShishaUri::parse(&format!("shisha:{}?f2f=abcd", encode_hex32(&addr()))),
+            Err(ShishaUriError::InvalidParam("f2f"))
+        ));
     }
 
     // LC-13
@@ -538,7 +616,9 @@ mod tests {
             idx_hint:      None,
             txid:          None,
             relay_node:    None,
+            f2f_pubkey:    None,
             invoice_id:    Some([0x01u8; 16]),
+                    allowed_shards: Vec::new(),
         };
         let inv = uri.to_invoice(1_700_000_000_000);
         assert_eq!(inv.recipient,    addr());
@@ -548,6 +628,24 @@ mod tests {
         let back = ShishaUri::from_invoice(&inv);
         assert_eq!(back.recipient,    addr());
         assert_eq!(back.amount_atoms, 500);
+    }
+
+    #[test]
+    fn uri_shards_param_roundtrip_and_to_invoice() {
+        let uri = format!(
+            "shisha:{}?amount=900&shard=0&shards=2,0,1&id={}",
+            addr_hex(),
+            hex::encode([0x11u8; 16])
+        );
+        let parsed = ShishaUri::parse(&uri).unwrap();
+        assert_eq!(parsed.allowed_shards, vec![0, 1, 2]);
+        assert_eq!(parsed.shard_id, 0);
+        let encoded = parsed.encode();
+        assert!(encoded.contains("shards=0,1,2"), "{encoded}");
+        let inv = parsed.to_invoice(1);
+        assert!(inv.is_multi_leg());
+        assert_eq!(inv.allowed_shards, vec![0, 1, 2]);
+        assert_eq!(ShishaUri::from_invoice(&inv).allowed_shards, vec![0, 1, 2]);
     }
 
     #[test]
@@ -616,7 +714,9 @@ mod tests {
             idx_hint:      None,
             txid:          None,
             relay_node:    None,
+            f2f_pubkey:    None,
             invoice_id:    Some([0xABu8; 16]),
+                    allowed_shards: Vec::new(),
         };
         // Simulate InvoiceStore::create: convert URI → Invoice
         let inv = uri.to_invoice(1_750_000_000_000);

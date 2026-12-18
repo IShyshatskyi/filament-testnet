@@ -159,20 +159,87 @@ async fn assess(s: &FilamentAppState, mut entry: SentTx, utxos: &[UtxoEntry], as
     entry.stage = Some(stage_of(&seen, false, &reasons).to_string());
     entry.confirmations = status["confirmations"].as_u64().unwrap_or(0);
     entry.conflicted_by = status["spender_txid"].as_str().map(str::to_string);
+    if entry.stage.as_deref() == Some("included") {
+        maybe_send_payment_proof(s, &mut entry, &status).await;
+    }
     save_stage(s, &entry);
     Assessment { entry, status, reasons, age_secs }
 }
 
+/// A6.3: if this send was linked to an invoice at `/wallet/send`, relay a hint-only
+/// `PaymentProof` once `/tx/status` reports `included` with `out_start`.
+async fn maybe_send_payment_proof(s: &FilamentAppState, entry: &mut SentTx, status: &Value) {
+    if entry.payment_proof_sent {
+        return;
+    }
+    let Some(pending) = entry.payment_proof.clone() else {
+        return;
+    };
+    let Some(height) = status["height"].as_u64().map(|h| h as u32) else {
+        return;
+    };
+    let Some(out_start) = status["out_start"].as_u64().map(|v| v as u32) else {
+        log::debug!(
+            "payment proof for {}: included but no out_start yet — waiting for a newer indexer",
+            entry.txid
+        );
+        return;
+    };
+    let Some(idx_hint) =
+        crate::mmr_client::f2f::idx_hint_from_out_start(out_start, pending.payee_output_idx)
+    else {
+        return;
+    };
+    let Some(invoice_id) = hex::decode(&pending.invoice_id_hex).ok().and_then(|b| <[u8; 16]>::try_from(b).ok()) else {
+        return;
+    };
+    let Some(txid) = hex::decode(&entry.txid).ok().and_then(|b| <[u8; 32]>::try_from(b).ok()) else {
+        return;
+    };
+    let Some(to) = hex::decode(&pending.to_hex).ok().and_then(|b| <[u8; 32]>::try_from(b).ok()) else {
+        return;
+    };
+    let Ok(recip_pk) = crate::mmr_client::invoice::decode_hex33(&pending.f2f_pubkey_hex) else {
+        return;
+    };
+    let proof = crate::mmr_client::f2f::payment_proof_hints(invoice_id, txid, height, idx_hint);
+    let plaintext =
+        crate::mmr_client::f2f::f2f_encode(&crate::mmr_client::f2f::F2fMessage::PaymentProof(proof));
+    let encrypted = match crate::mmr_client::f2f_crypto::f2f_encrypt(&recip_pk, &plaintext) {
+        Ok(b) => b,
+        Err(e) => {
+            log::warn!("payment proof for {}: encrypt failed: {e}", entry.txid);
+            return;
+        }
+    };
+    s.client.read().await.send_relay_message(to, encrypted);
+    entry.payment_proof_sent = true;
+    log::info!(
+        "payment proof for {} relayed (invoice {}, height {height}, idx {idx_hint})",
+        entry.txid,
+        pending.invoice_id_hex
+    );
+}
+
 fn save_stage(s: &FilamentAppState, t: &SentTx) {
     if let Ok(mut store) = s.sent.lock() {
-        let (stage, confirmations, conflicted_by) = (t.stage.clone(), t.confirmations, t.conflicted_by.clone());
+        let (stage, confirmations, conflicted_by, payment_proof_sent) = (
+            t.stage.clone(),
+            t.confirmations,
+            t.conflicted_by.clone(),
+            t.payment_proof_sent,
+        );
         if store.get(&t.owner, &t.txid).map_or(false, |old| {
-            old.stage != stage || old.confirmations != confirmations || old.conflicted_by != conflicted_by
+            old.stage != stage
+                || old.confirmations != confirmations
+                || old.conflicted_by != conflicted_by
+                || old.payment_proof_sent != payment_proof_sent
         }) {
             store.update(&t.owner, &t.txid, |old| {
                 old.stage = stage;
                 old.confirmations = confirmations;
                 old.conflicted_by = conflicted_by;
+                old.payment_proof_sent = payment_proof_sent;
             });
         }
     }

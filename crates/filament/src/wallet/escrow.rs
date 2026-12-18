@@ -26,6 +26,7 @@ use network_common::common::crypto::escrow::{
     escrow_sighash, recovery_witness, EscrowPolicy, WITNESS_TYPE_ESCROW_COOP, WITNESS_TYPE_ESCROW_RECOVERY,
 };
 use network_common::common::crypto::{prevouts_hash, sighash_v2};
+use network_common::common::ipp::{NearHMargins, Outpoint, SignedMessage};
 use network_common::transaction::types::{Transaction, TxInput, TxOutput};
 use serde::{Deserialize, Serialize};
 
@@ -117,6 +118,52 @@ pub struct EscrowRecord {
     pub provider_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    /// SAM slot id used to resolve `provider_pk` (S4). `None` when the key was pasted (D6 manual).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_slot_id: Option<u16>,
+    /// S4 leaf `meta_hash` at open (hex). `None` when paste-only or the slot had the empty sentinel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta_hash_hex: Option<String>,
+    /// P-2 `terms_hash` from verified slot meta (hex). `None` when meta was absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terms_hash_hex: Option<String>,
+    /// Scheme catalog ids from verified slot meta (0 = S0 native escrow). Empty when unknown.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provider_schemes: Vec<u8>,
+    /// Where `provider_url` came from: `verified_meta` | `paste` | `none`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint_source: Option<String>,
+    /// Near-H margins and longest delivery window the provider advertised at open. The wallet
+    /// applies them only above its own floor (`NearHMargins::at_least`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_margins: Option<NearHMargins>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_max_window_blocks: Option<u32>,
+    /// Payments the provider committed to and still holds or has released (NH-D).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held_payments: Vec<HeldPayment>,
+}
+
+/// One payment the provider committed to, kept so the wallet can follow it to a block and
+/// hand the signed commitment to the merchant.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldPayment {
+    pub payment_request_id: String,
+    pub txid_hex: String,
+    /// The merchant's address (the payment's first output).
+    pub merchant_hex: String,
+    pub amount_atoms: u64,
+    pub fee_atoms: u64,
+    /// The escrow outputs the payment spends.
+    pub outpoints: Vec<Outpoint>,
+    pub window_end_height: u32,
+    pub settle_by_height: u32,
+    pub created_at_ms: u64,
+    /// The provider-signed `Commitment`, verbatim, for the merchant's own check.
+    pub commitment: SignedMessage,
+    /// Set when the payer opened a dispute (`DisputeOpen`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispute_case_ref: Option<String>,
 }
 
 impl EscrowRecord {
@@ -434,10 +481,55 @@ impl EscrowStore {
             backed_up_at_ms: None,
             provider_url: None,
             session_id: None,
+            provider_slot_id: None,
+            meta_hash_hex: None,
+            terms_hash_hex: None,
+            provider_schemes: Vec::new(),
+            endpoint_source: None,
+            provider_margins: None,
+            provider_max_window_blocks: None,
+            held_payments: Vec::new(),
         };
         all.push(rec.clone());
         self.save_all(&all)?;
         Ok(rec)
+    }
+
+    /// Remember the SAM slot that resolved this escrow's provider key.
+    pub fn set_provider_slot(&self, id: &str, slot_id: u16) -> Result<EscrowRecord, EscrowError> {
+        self.update(id, |r| {
+            r.provider_slot_id = Some(slot_id);
+        })
+    }
+
+    /// Persist P-2 / open provenance (meta hash, terms, schemes, endpoint source).
+    ///
+    /// When `endpoint` is `Some` and the record has no URL yet, stores it (policy-only open
+    /// with verified meta, or before `set_provider_session`).
+    pub fn set_provider_provenance(
+        &self,
+        id: &str,
+        slot_id: Option<u16>,
+        meta_hash_hex: Option<String>,
+        terms_hash_hex: Option<String>,
+        schemes: Vec<u8>,
+        endpoint_source: &str,
+        endpoint: Option<&str>,
+    ) -> Result<EscrowRecord, EscrowError> {
+        self.update(id, |r| {
+            if let Some(slot) = slot_id {
+                r.provider_slot_id = Some(slot);
+            }
+            r.meta_hash_hex = meta_hash_hex;
+            r.terms_hash_hex = terms_hash_hex;
+            r.provider_schemes = schemes;
+            r.endpoint_source = Some(endpoint_source.to_string());
+            if r.provider_url.is_none() {
+                if let Some(ep) = endpoint.filter(|s| !s.is_empty()) {
+                    r.provider_url = Some(ep.to_string());
+                }
+            }
+        })
     }
 
     pub fn list(&self) -> Result<Vec<EscrowRecord>, EscrowError> {
@@ -463,6 +555,37 @@ impl EscrowStore {
             r.provider_url = Some(provider_url.to_string());
             r.session_id = Some(session_id.to_string());
         })
+    }
+
+    /// Store the near-H terms the provider advertised at open.
+    pub fn set_provider_terms(&self, id: &str, margins: NearHMargins, max_window_blocks: u32) -> Result<EscrowRecord, EscrowError> {
+        self.update(id, |r| {
+            r.provider_margins = Some(margins);
+            r.provider_max_window_blocks = Some(max_window_blocks);
+        })
+    }
+
+    /// Keep a payment the provider committed to (replaces one with the same request id).
+    pub fn add_held_payment(&self, id: &str, p: HeldPayment) -> Result<EscrowRecord, EscrowError> {
+        self.update(id, |r| {
+            r.held_payments.retain(|x| x.payment_request_id != p.payment_request_id);
+            r.held_payments.push(p);
+        })
+    }
+
+    /// Mark a held payment disputed.
+    pub fn set_held_dispute(&self, id: &str, payment_request_id: &str, case_ref: &str) -> Result<EscrowRecord, EscrowError> {
+        let mut all = self.load_all()?;
+        let rec = all.iter_mut().find(|r| r.id == id).ok_or(EscrowError::NotFound)?;
+        let p = rec
+            .held_payments
+            .iter_mut()
+            .find(|p| p.payment_request_id == payment_request_id)
+            .ok_or(EscrowError::NotFound)?;
+        p.dispute_case_ref = Some(case_ref.to_string());
+        let out = rec.clone();
+        self.save_all(&all)?;
+        Ok(out)
     }
 
     /// Record a funding output once it is in a block (a new payment slot).

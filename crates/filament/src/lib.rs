@@ -150,7 +150,9 @@ pub use mmr_client::invoice::{
     InvoiceError,
     new_invoice_id,
     decode_hex32,
+    decode_hex33,
     encode_hex32,
+    encode_hex33,
     base64url_encode16,
     base64url_decode16,
 };
@@ -169,6 +171,18 @@ pub use mmr_client::contact_store::{
     ContactError,
 };
 
+#[cfg(feature = "full-node")]
+pub use mmr_client::merchant_inbox::{
+    MerchantDeliveryRecord, MerchantInboxError, MerchantInboxRow, MerchantInboxStore,
+    MerchantLocalStatus,
+};
+
+#[cfg(feature = "full-node")]
+pub use mmr_client::merchant_agreements::{
+    MerchantAgreement, MerchantAgreementError, MerchantAgreementStore, MerchantAgreementUpsert,
+    MerchantSettlement,
+};
+
 pub use mmr_client::watch_notify::{
     WatchNotifyState,
     WatchUtxo,
@@ -184,6 +198,8 @@ pub use mmr_client::f2f::{
     F2fError,
     InvoiceRequest,
     PaymentProof,
+    payment_proof_hints,
+    idx_hint_from_out_start,
     PaymentAck,
     InvoiceCancel,
     F2fReject,

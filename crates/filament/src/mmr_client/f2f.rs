@@ -133,7 +133,34 @@ pub struct PaymentProof {
     pub idx_hint: u16,
     /// Optional serialised `WeightedMMRBatchProof` bytes.
     /// Empty = proof not yet available; receiver should watch for `TxInclusionNotif`.
+    /// The relay payload is capped at 1 KB, so Filament leaves this empty and the
+    /// merchant (or partition referee) fetches the inclusion proof from a Keystone.
     pub mmr_proof_bytes: Vec<u8>,
+}
+
+/// Build a `PaymentProof` with a fresh `msg_id` and an empty MMR proof (relay-sized hints only).
+pub fn payment_proof_hints(
+    invoice_id: [u8; 16],
+    txid: [u8; 32],
+    height_hint: u32,
+    idx_hint: u16,
+) -> PaymentProof {
+    PaymentProof {
+        msg_id: new_msg_id(),
+        invoice_id,
+        txid,
+        height_hint,
+        idx_hint,
+        mmr_proof_bytes: Vec::new(),
+    }
+}
+
+/// Global output index of payee output `payee_output_idx` when the transaction's first
+/// output in the block is at `out_start` (from `/tx/status` `included`).
+pub fn idx_hint_from_out_start(out_start: u32, payee_output_idx: u16) -> Option<u16> {
+    out_start
+        .checked_add(u32::from(payee_output_idx))
+        .and_then(|v| u16::try_from(v).ok())
 }
 
 /// Receiver → Sender: "I accepted and recorded the payment proof".
@@ -376,9 +403,12 @@ mod tests {
             idx_hint:       None,
             txid:           None,
             relay_node:     None,
+            f2f_pubkey_hex: None,
             mmr_proof_bytes: None,
             assurance: None,
             created_tip: None,
+            allowed_shards: Vec::new(),
+            payment_refs: Vec::new(),
         };
         inv.encode().unwrap()
     }
@@ -409,6 +439,17 @@ mod tests {
         let bytes = f2f_encode(&msg);
         let decoded = f2f_decode(&bytes).unwrap();
         assert_eq!(decoded, msg);
+    }
+
+    #[test]
+    fn payment_proof_hints_has_empty_mmr_and_fresh_msg_id() {
+        let a = payment_proof_hints([1u8; 16], [2u8; 32], 100, 3);
+        let b = payment_proof_hints([1u8; 16], [2u8; 32], 100, 3);
+        assert!(a.mmr_proof_bytes.is_empty());
+        assert_ne!(a.msg_id, b.msg_id, "each proof gets its own msg_id");
+        assert_eq!(idx_hint_from_out_start(10, 0), Some(10));
+        assert_eq!(idx_hint_from_out_start(10, 2), Some(12));
+        assert_eq!(idx_hint_from_out_start(u32::MAX, 1), None);
     }
 
     // LC-20

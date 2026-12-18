@@ -10,6 +10,12 @@
 //                                    <id>/hot_key.json  (Argon2id + ChaCha20-Poly1305, as the desktop hot key)
 // Keys are decrypted into memory only by `unlock` (or right after `create` / `import`) and dropped by `lock`.
 // No route and no function here returns a secret key.
+//
+// Per-account payment data (escrow policies, IPP sessions, merchant inbox and agreements) lives in
+// `<data_dir>/account_data/<id>/`; `main` keeps it directly in `<data_dir>`. That folder is outside `accounts/`
+// on purpose: `remove` deletes the key folder but never escrow policies, which are needed to recover funds; and it
+// refuses (`escrow_blocks_removal`) while an escrow of the account still has funds, because the deleted key is the
+// only one that could sign the recovery.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -23,6 +29,72 @@ use crate::wallet::hot_key::{HotKeyError, HotKeyStore};
 
 /// Id of the account the process started with.
 pub const MAIN_ACCOUNT: &str = "main";
+/// Folder under the data dir that holds each extra account's payment data (see the module comment).
+pub const ACCOUNT_DATA_DIR: &str = "account_data";
+
+/// An escrow policy created less than this long ago may be funded by a transaction that is not in a block
+/// yet, so its record still shows no funding output. Removal waits this long (R-45).
+pub const ESCROW_FUNDING_IN_FLIGHT_MS: u64 = 60 * 60 * 1000;
+
+/// R-45: `Err(reason)` when removing account `id` would strand escrow funds. `data_dir` is the process data
+/// folder (the parent of `accounts/`). An escrow blocks removal while it has a funding output the wallet
+/// still tracks (states `open`, `closing`, `recoverable`, and `unknown` when no tip is known: all show an
+/// unspent output), or while it is too new to know whether its funding transaction is still in flight. An
+/// escrow file that cannot be read blocks too (fail closed). An account with no escrow file has nothing to strand.
+pub fn escrow_blocks_removal(data_dir: &Path, id: &str) -> Result<(), String> {
+    let dir = account_data_dir(data_dir, Some(id))?;
+    if !dir.join("escrows.json").exists() {
+        return Ok(());
+    }
+    let records = crate::wallet::escrow::EscrowStore::open(&dir)
+        .and_then(|st| st.list())
+        .map_err(|e| format!("this account's escrow file cannot be read ({e}), so removing it is refused: its key may be the only one that can recover an escrow"))?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+    let funded = records.iter().filter(|r| !r.outpoints.is_empty()).count();
+    let in_flight = records
+        .iter()
+        .filter(|r| r.outpoints.is_empty() && now.saturating_sub(r.created_at_ms) < ESCROW_FUNDING_IN_FLIGHT_MS)
+        .count();
+    if funded == 0 && in_flight == 0 {
+        return Ok(());
+    }
+    let mut parts = Vec::new();
+    if funded > 0 {
+        parts.push(format!("{funded} with funds still in escrow (open, closing or recoverable)"));
+    }
+    if in_flight > 0 {
+        parts.push(format!("{in_flight} opened in the last hour whose funding may not be confirmed yet"));
+    }
+    Err(format!(
+        "this account cannot be removed yet: it has {} escrow{}. Removing it deletes the only key that can sign their recovery. Recover or settle them first, then try again.",
+        parts.join(" and "),
+        if funded + in_flight == 1 { "" } else { "s" }
+    ))
+}
+
+/// Where an account keeps its escrow, IPP and merchant files. `None`, `""` and `main` are the data dir
+/// itself; any id that is not a plain `[A-Za-z0-9_-]` name is refused rather than joined into a path.
+pub fn account_data_dir(data_dir: &Path, id: Option<&str>) -> Result<PathBuf, String> {
+    match id {
+        None | Some("") | Some(MAIN_ACCOUNT) => Ok(data_dir.to_path_buf()),
+        Some(id) if id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') => {
+            Ok(data_dir.join(ACCOUNT_DATA_DIR).join(id))
+        }
+        Some(id) => Err(format!("bad account id '{id}'")),
+    }
+}
+
+/// The data dir and every account data folder that exists, for work that covers all accounts
+/// (funding watches, inclusion and spend notifications).
+pub fn all_account_data_dirs(data_dir: &Path) -> Vec<PathBuf> {
+    let mut out = vec![data_dir.to_path_buf()];
+    if let Ok(rd) = std::fs::read_dir(data_dir.join(ACCOUNT_DATA_DIR)) {
+        let mut extra: Vec<PathBuf> = rd.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.is_dir()).collect();
+        extra.sort();
+        out.extend(extra);
+    }
+    out
+}
 const MAX_LABEL_CHARS: usize = 40;
 const MAX_ACCOUNTS: usize = 64;
 const INDEX_FILE: &str = "index.json";
@@ -324,6 +396,11 @@ impl AccountBook {
             return Err("the main account cannot be removed".into());
         }
         let pos = self.metas.iter().position(|m| m.id == id).ok_or_else(|| format!("no account '{id}'"))?;
+        // R-45: the key folder holds the only key that can sign an escrow's recovery, so an account with
+        // escrow funds still in play cannot be removed.
+        if let Some(parent) = self.dir.parent() {
+            escrow_blocks_removal(parent, id)?;
+        }
         let meta = self.metas.remove(pos);
         self.wallets.remove(id);
         if let Err(e) = self.save() {
@@ -339,6 +416,24 @@ impl AccountBook {
 #[cfg(all(test, feature = "full-node"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn account_data_dirs() {
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(account_data_dir(d.path(), None).unwrap(), d.path());
+        assert_eq!(account_data_dir(d.path(), Some("main")).unwrap(), d.path());
+        assert_eq!(account_data_dir(d.path(), Some("acct-0a1b")).unwrap(), d.path().join("account_data").join("acct-0a1b"));
+        assert!(account_data_dir(d.path(), Some("../x")).is_err());
+        assert!(account_data_dir(d.path(), Some("a/b")).is_err());
+        assert_eq!(all_account_data_dirs(d.path()), vec![d.path().to_path_buf()]);
+        std::fs::create_dir_all(d.path().join("account_data").join("acct-2")).unwrap();
+        std::fs::create_dir_all(d.path().join("account_data").join("acct-1")).unwrap();
+        assert_eq!(all_account_data_dirs(d.path()), vec![
+            d.path().to_path_buf(),
+            d.path().join("account_data").join("acct-1"),
+            d.path().join("account_data").join("acct-2"),
+        ]);
+    }
 
     fn main_wallet() -> Arc<RwLock<FilamentWallet>> {
         let mut w = FilamentWallet::new(String::new(), None);
@@ -401,6 +496,51 @@ mod tests {
         assert!(w.read().await.has_signing_key());
         assert_eq!(w.read().await.keystone_endpoints(), ["http://k1".to_string()]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R-45: removal is refused while an escrow of the account has funds (or may be about to), allowed when
+    /// the escrow has none left, and refused when the escrow file cannot be read.
+    #[tokio::test]
+    async fn removing_an_account_with_escrow_funds_is_refused() {
+        use crate::wallet::escrow::{EscrowOutpoint, EscrowStore};
+        use network_common::common::crypto::escrow::EscrowPolicy;
+        let data = tmp();
+        let accounts_dir = data.join("accounts");
+        let mut book = AccountBook::open(&accounts_dir, main_wallet(), AccountTemplate::default()).unwrap();
+        let acct = book.create("Payer", "passphrase1").await.unwrap();
+        let store = EscrowStore::open(&account_data_dir(&data, Some(&acct.id)).unwrap()).unwrap();
+        let policy = EscrowPolicy { sender_pk: [1; 32], provider_pk: [2; 32], unlock_height: 500 };
+        let rec = store.add(&policy, Some(0), "Provider").unwrap();
+
+        // Just created, no funding output yet: the funding may be in flight, so removal waits.
+        let e = book.remove(&acct.id).unwrap_err();
+        assert!(e.contains("opened in the last hour"), "{e}");
+        assert!(accounts_dir.join(&acct.id).exists(), "the key folder is untouched after a refusal");
+
+        // Funded: refused, with the reason.
+        store.add_outpoint(&rec.id, EscrowOutpoint { height: 10, output_idx: 0, value_atoms: 5 }).unwrap();
+        let e = book.remove(&acct.id).unwrap_err();
+        assert!(e.contains("funds still in escrow") && e.contains("only key"), "{e}");
+        assert!(accounts_dir.join(&acct.id).exists());
+        assert_eq!(book.list().await.len(), 2, "the account is still listed");
+
+        // Spent and old: nothing left to strand, removal goes through.
+        store.remove_outpoint(&rec.id, 10, 0).unwrap();
+        let mut all: Vec<serde_json::Value> = serde_json::from_slice(&std::fs::read(account_data_dir(&data, Some(&acct.id)).unwrap().join("escrows.json")).unwrap()).unwrap();
+        all[0]["created_at_ms"] = serde_json::json!(1u64);
+        std::fs::write(account_data_dir(&data, Some(&acct.id)).unwrap().join("escrows.json"), serde_json::to_vec(&all).unwrap()).unwrap();
+        book.remove(&acct.id).unwrap();
+        assert!(!accounts_dir.join(&acct.id).exists());
+
+        // An unreadable escrow file fails closed.
+        let acct2 = book.create("Other", "passphrase2").await.unwrap();
+        let d2 = account_data_dir(&data, Some(&acct2.id)).unwrap();
+        std::fs::create_dir_all(&d2).unwrap();
+        std::fs::write(d2.join("escrows.json"), b"not json").unwrap();
+        let e = book.remove(&acct2.id).unwrap_err();
+        assert!(e.contains("cannot be read"), "{e}");
+        assert!(accounts_dir.join(&acct2.id).exists());
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     #[tokio::test]

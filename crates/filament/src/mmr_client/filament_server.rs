@@ -18,7 +18,7 @@ use axum::{
         sse::{Event, KeepAlive, Sse},
         IntoResponse, Json,
     },
-    routing::{delete, get, post},
+    routing::{delete, get, post, put},
     Router,
 };
 use futures_util::stream;
@@ -28,7 +28,7 @@ use serde_json::{json, Value};
 use tokio::sync::{broadcast, RwLock};
 
 use crate::mmr_client::chain_handler::{ChainState, ChainType};
-use crate::mmr_client::filament_wallet::{FilamentWallet, SendRequest};
+use crate::mmr_client::filament_wallet::{FilamentWallet, MultiShardLegPlan, SendRequest};
 use crate::mmr_client::keystone_submit;
 use crate::mmr_client::local_access;
 use crate::mmr_client::multi_chain_client::{ChainSyncStatus, ClientEvent, MultiChainClient};
@@ -142,6 +142,19 @@ pub struct FilamentNodeConfig {
     /// outputs are spent with consensus checks by Keystone either way.
     #[serde(default)]
     pub indexer_endpoints: Vec<String>,
+    /// POL-2: HTTPS (or loopback http) mirrors that serve `GET {url}/epoch/{e}` policy blobs.
+    /// Empty + empty issuer keys ⇒ policy channel inactive.
+    #[serde(default)]
+    pub sam_policy_urls: Vec<String>,
+    /// POL-2: trusted Ed25519 issuer verifying keys (32-byte hex). Channel inactive when empty.
+    #[serde(default)]
+    pub sam_policy_issuer_pks: Vec<String>,
+    /// POL-6: policy pack id (`free` / empty = public `/epoch/{e}`; else `/pack/{id}/epoch/{e}`).
+    #[serde(default)]
+    pub sam_policy_pack: String,
+    /// POL-6: optional SaaS entitlement (Bearer token). Redacted on `GET /config`.
+    #[serde(default)]
+    pub sam_policy_entitlement: String,
     /// Testnet portal API base URL (`https://host[:port]`) whose run card (`GET /portal/scenario`) the
     /// Network view shows through `GET /network/run`. No default: Filament asks no portal unless set.
     #[serde(default)]
@@ -468,8 +481,29 @@ impl Default for FilamentNodeConfig {
             thin_shards: Vec::new(),
             signing_key_file: None,
             indexer_endpoints: Vec::new(),
+            sam_policy_urls: Vec::new(),
+            sam_policy_issuer_pks: Vec::new(),
+            sam_policy_pack: String::new(),
+            sam_policy_entitlement: String::new(),
             portal_url: None,
         }
+    }
+}
+
+impl FilamentNodeConfig {
+    /// POL-2 / POL-6 policy channel settings (URLs, issuer keys, pack, entitlement).
+    pub fn sam_policy_channel(&self) -> Result<crate::mmr_client::sam_policy_cache::SamPolicyChannel, String> {
+        let entitlement = if self.sam_policy_entitlement.trim().is_empty() {
+            None
+        } else {
+            Some(self.sam_policy_entitlement.clone())
+        };
+        crate::mmr_client::sam_policy_cache::SamPolicyChannel::from_config(
+            self.sam_policy_urls.clone(),
+            &self.sam_policy_issuer_pks,
+            self.sam_policy_pack.clone(),
+            entitlement,
+        )
     }
 }
 
@@ -1289,10 +1323,14 @@ pub async fn restore_invoice_watch_registrations(
 
 /// IPP-WATCH-1: register `WatchAddress` for every shard escrow's policy hash, so Keystone pushes
 /// the funding outputs (with inclusion proofs) without an indexer. Idempotent.
+/// Watch the funding outputs of every escrow in `data_dir` and, when it is the process data dir, in every
+/// account data folder under it.
 pub fn register_escrow_watches(client: &mut MultiChainClient, data_dir: &std::path::Path) {
-    if let Ok(store) = crate::wallet::escrow::EscrowStore::open(data_dir) {
-        for (p, shard_id) in escrow_api::watch_targets(&store) {
-            client.watch_address(p, shard_id);
+    for dir in crate::wallet::accounts::all_account_data_dirs(data_dir) {
+        if let Ok(store) = crate::wallet::escrow::EscrowStore::open(&dir) {
+            for (p, shard_id) in escrow_api::watch_targets(&store) {
+                client.watch_address(p, shard_id);
+            }
         }
     }
 }
@@ -1343,6 +1381,31 @@ async fn confirm_from_keystone_quorum(
     let Some(tip) = quorum_tip(&reports, required) else { return };
     let mut allowed: std::collections::HashSet<[u8; 16]> = std::collections::HashSet::new();
     for inv in store.list(None).unwrap_or_default() {
+        if inv.is_multi_leg() {
+            if !matches!(inv.state, InvoiceState::Partial | InvoiceState::Funded) {
+                continue;
+            }
+            let Some(r) = inv.payment_refs.iter().find(|r| r.shard_id == shard_id && r.is_included()) else {
+                continue;
+            };
+            let (Some(h), Some(idx)) = (r.height, r.output_idx) else { continue };
+            if tip.saturating_sub(h) < min_depth {
+                continue;
+            }
+            let atoms = if r.amount_atoms > 0 { r.amount_atoms } else { inv.amount_atoms };
+            match quorum_payment(&http, keystone_endpoints, shard_id, h, idx, &inv.recipient, atoms, required).await {
+                Binding::Bound => {
+                    let _ = store.set_leg_assurance(
+                        &inv.invoice_id,
+                        shard_id,
+                        crate::mmr_client::invoice::ASSURANCE_KEYSTONE_QUORUM,
+                    );
+                    allowed.insert(inv.invoice_id);
+                }
+                Binding::Unbound(why) => log::warn!("FUD-5: shard {shard_id}: multi invoice leg at height {h} not confirmed: {why}"),
+            }
+            continue;
+        }
         if inv.shard_id != shard_id || !matches!(inv.state, InvoiceState::Pending(_)) {
             continue;
         }
@@ -1398,6 +1461,46 @@ async fn confirm_from_thin_state(
     let http = reqwest::Client::new();
     let mut allowed: std::collections::HashSet<[u8; 16]> = std::collections::HashSet::new();
     for inv in store.list(None).unwrap_or_default() {
+        if inv.is_multi_leg() {
+            if !matches!(inv.state, InvoiceState::Partial | InvoiceState::Funded) {
+                continue;
+            }
+            let Some(r) = inv.payment_refs.iter().find(|r| r.shard_id == shard_id && r.is_included()) else {
+                continue;
+            };
+            let Some(h) = r.height else { continue };
+            if tip.saturating_sub(h) < min_depth {
+                continue;
+            }
+            let Some(idx) = r.output_idx else { continue };
+            let atoms = if r.amount_atoms > 0 { r.amount_atoms } else { inv.amount_atoms };
+            match bind_payment(
+                &http,
+                keystone_endpoints,
+                st,
+                shard_id,
+                h,
+                idx,
+                &inv.recipient,
+                atoms,
+                r.mmr_proof_bytes.as_deref().unwrap_or(&[]),
+            )
+            .await
+            {
+                Binding::Bound => {
+                    let _ = store.set_leg_assurance(
+                        &inv.invoice_id,
+                        shard_id,
+                        crate::mmr_client::invoice::ASSURANCE_VERIFIED_CHAIN,
+                    );
+                    allowed.insert(inv.invoice_id);
+                }
+                Binding::Unbound(why) => {
+                    log::warn!("FUD-5: shard {shard_id}: multi invoice leg at height {h} not confirmed: {why}");
+                }
+            }
+            continue;
+        }
         if inv.shard_id != shard_id || !matches!(inv.state, InvoiceState::Pending(_)) {
             continue;
         }
@@ -1958,7 +2061,7 @@ pub async fn wire_watch_notify_subscription(
                         Ok((InclusionApplyResult::Accepted, invoice_id)) => {
                             // IPP-WATCH-1: the proof verified, so an output paying an escrow's
                             // policy hash is a funding output of that escrow.
-                            if let Ok(es) = crate::wallet::escrow::EscrowStore::open(&data_dir) {
+                            for es in crate::wallet::accounts::all_account_data_dirs(&data_dir).iter().filter_map(|d| crate::wallet::escrow::EscrowStore::open(d).ok()) {
                                 match escrow_api::apply_verified_inclusion(&es, shard_id, height, output_idx, value_atoms, &address) {
                                     Ok(ids) => {
                                         for id in ids {
@@ -2039,7 +2142,7 @@ pub async fn wire_watch_notify_subscription(
                         log::debug!("FUD-5: UTXO spent ({shard_id}, {output_height}, {output_idx})");
                     }
                     // IPP-WATCH-1: a spent escrow output (payment or recovery in a block).
-                    if let Ok(es) = crate::wallet::escrow::EscrowStore::open(&data_dir) {
+                    for es in crate::wallet::accounts::all_account_data_dirs(&data_dir).iter().filter_map(|d| crate::wallet::escrow::EscrowStore::open(d).ok()) {
                         if let Ok(ids) = escrow_api::apply_outpoint_gone(&es, shard_id, output_height, output_idx) {
                             for id in ids {
                                 log::info!("IPP-WATCH-1: escrow {id} output ({shard_id}, {output_height}, {output_idx}) spent");
@@ -2056,7 +2159,7 @@ pub async fn wire_watch_notify_subscription(
                         log::debug!("FUD-5: UTXO reverted ({shard_id}, {height}, {output_idx})");
                     }
                     // IPP-WATCH-1: the block that created an escrow funding output was reverted.
-                    if let Ok(es) = crate::wallet::escrow::EscrowStore::open(&data_dir) {
+                    for es in crate::wallet::accounts::all_account_data_dirs(&data_dir).iter().filter_map(|d| crate::wallet::escrow::EscrowStore::open(d).ok()) {
                         if let Ok(ids) = escrow_api::apply_outpoint_gone(&es, shard_id, height, output_idx) {
                             for id in ids {
                                 log::warn!("IPP-WATCH-1: escrow {id} output ({shard_id}, {height}, {output_idx}) reverted by a reorg");
@@ -2119,6 +2222,8 @@ pub struct FilamentAppState {
     pub p2p: Arc<RwLock<Option<Arc<crate::mmr_client::filament_p2p::FilamentP2p>>>>,
     /// FIL-ACCOUNTS-1: the extra accounts of this process (`main` is `wallet`).
     pub accounts: Arc<RwLock<crate::wallet::accounts::AccountBook>>,
+    /// POL-2: adopted SAM client policies (`<data_dir>/sam_policies.json`).
+    pub sam_policy: Arc<RwLock<crate::mmr_client::sam_policy_cache::SamPolicyStore>>,
 }
 
 impl FilamentAppState {
@@ -2147,6 +2252,26 @@ impl FilamentAppState {
                 crate::wallet::accounts::AccountBook::open(std::path::Path::new("/nonexistent-accounts"), Arc::clone(&wallet), template)
                     .expect("an empty account book always opens")
             });
+        let mut sam_policy = {
+            let dir = std::path::Path::new(&config.data_dir);
+            let _ = std::fs::create_dir_all(dir);
+            match crate::mmr_client::sam_policy_cache::SamPolicyStore::open(dir) {
+                Ok(s) => s,
+                Err(e) => {
+                    logs.push("WARN", &format!("sam policy store: {e}"), "filament");
+                    crate::mmr_client::sam_policy_cache::SamPolicyStore::open(dir)
+                        .expect("sam policy store opens after create_dir_all")
+                }
+            }
+        };
+        match config.sam_policy_channel() {
+            Ok(ch) => {
+                if let Err(e) = sam_policy.reload(&ch) {
+                    logs.push("WARN", &format!("sam policy reload: {e}"), "filament");
+                }
+            }
+            Err(e) => logs.push("WARN", &format!("sam policy config: {e}"), "filament"),
+        }
         Self {
             client:     Arc::new(RwLock::new(client)),
             wallet,
@@ -2161,6 +2286,7 @@ impl FilamentAppState {
             pending_txids: Arc::new(Mutex::new(HashMap::new())),
             p2p: Arc::new(RwLock::new(None)),
             accounts: Arc::new(RwLock::new(accounts)),
+            sam_policy: Arc::new(RwLock::new(sam_policy)),
         }
     }
 
@@ -2220,6 +2346,7 @@ impl FilamentAppState {
             wallet: Arc::clone(&self.wallet),
             config: Arc::clone(&self.config),
             accounts: Some(Arc::clone(&self.accounts)),
+            sam_policy: Arc::clone(&self.sam_policy),
         }
     }
 }
@@ -2232,6 +2359,8 @@ pub struct FilamentRuntime {
     pub config: Arc<RwLock<FilamentNodeConfig>>,
     /// FIL-ACCOUNTS-1: extra accounts to refresh together with the main wallet (None = main only).
     pub accounts: Option<Arc<RwLock<crate::wallet::accounts::AccountBook>>>,
+    /// POL-2 adopted SAM client policies.
+    pub sam_policy: Arc<RwLock<crate::mmr_client::sam_policy_cache::SamPolicyStore>>,
 }
 
 impl FilamentRuntime {
@@ -2359,6 +2488,34 @@ impl FilamentRuntime {
         dns_written
     }
 
+    /// POL-2: fetch + adopt `Π(trusted_epoch)` when the policy channel is configured.
+    async fn refresh_sam_policy(&self, http: &reqwest::Client, trusted_epoch: u32) {
+        let cfg = self.config.read().await;
+        let channel = match cfg.sam_policy_channel() {
+            Ok(ch) => ch,
+            Err(e) => {
+                log::warn!("sam policy config: {e}");
+                return;
+            }
+        };
+        if !channel.is_active() || channel.urls.is_empty() {
+            return;
+        }
+        drop(cfg);
+        let mut store = self.sam_policy.write().await;
+        match crate::mmr_client::sam_policy_cache::refresh_for_trusted_epoch(
+            http,
+            &mut store,
+            &channel,
+            trusted_epoch,
+        )
+        .await
+        {
+            Ok(gate) => log::debug!("sam policy gate after refresh: {gate:?}"),
+            Err(e) => log::warn!("sam policy refresh: {e}"),
+        }
+    }
+
     /// One thin beacon sync round (`thin_sync.rs`): tip poll, headers or one
     /// session per Keystone, quorum over the verified states. The state lives
     /// in the client; the client lock is not held across the HTTP calls.
@@ -2378,11 +2535,25 @@ impl FilamentRuntime {
         let mut slot = self.client.read().await.thin_beacon_slot().unwrap_or_default();
         let report = crate::mmr_client::thin_sync::thin_round(http, urls, &params, required, &mut slot).await;
         let mut client = self.client.write().await;
+        client.set_thin_bitcoin_anchor(params.bitcoin_anchor_hash);
+        // POL-2: after a thin round, refresh the client policy for the newest trusted epoch.
+        let trusted_epoch = {
+            use crate::mmr_client::thin_chain::ThinState;
+            let el = client.epoch_length();
+            slot
+                .state()
+                .map(|st| crate::mmr_client::thin_epoch::newest_trusted_epoch(st, el))
+        };
         client.set_thin_beacon_slot(slot);
         // F2 review fix: thin sync never went through `add_peer`, so with the ghost entries gone `/sync/trust`
         // would read 0 connected forever. Every endpoint that answered this round (even one whose answer was
         // rejected: it was reached) is registered as reached.
         register_reached_endpoints(&mut client, urls, &report.unreachable).await;
+        drop(client);
+        if let Some(e) = trusted_epoch {
+            self.refresh_sam_policy(http, e).await;
+        }
+        let mut client = self.client.write().await;
         if let Some(verified) = report.disagreement {
             use crate::mmr_client::thin_chain::ThinState;
             let local_h = client
@@ -2979,12 +3150,214 @@ async fn wallet_fee_estimate(
     Json(est)
 }
 
+// ── SAM-12c: a hinted payment must expire before its slot can change hands ────────────────────────────────────
+// The limit is the same number the node's pool
+// enforces (`network_common::transaction::hint_horizon_height`); when there is not enough room before it, or
+// Filament cannot tell, the payment is signed WITHOUT the hint: the full recipient the user confirmed is already
+// in the transaction, so nothing else changes. No notification of a dropped payment is needed, there is no drop.
+
+/// What `wallet_send` does with a requested short-address hint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HintPlan {
+    /// Keep the hint (`false`: sign without it).
+    pub keep: bool,
+    /// `expiration_height` upper bound for a kept hint.
+    pub expiry_cap: Option<u32>,
+    /// One plain line for the user, when something is worth saying.
+    pub notice: Option<String>,
+}
+
+/// Decide from what is known at signing time. `geometry` is `None` when the chain's epoch geometry cannot be derived
+/// (a dynamically opened shard); `slot_known` is whether a node listed the slot as registered; `pending` is the
+/// node's flag for a visible change (assumed `true` when no node answered).
+pub(crate) fn plan_send_hint(
+    tip: u32,
+    epoch_length: u32,
+    geometry: Option<network_common::transaction::HintChainGeometry>,
+    slot_known: bool,
+    pending: bool,
+) -> HintPlan {
+    use network_common::transaction::{hint_epoch_of_height, hint_horizon_height, plan_hint_expiry, HintExpiry};
+    let unhinted = |why: &str| HintPlan {
+        keep: false,
+        expiry_cap: None,
+        notice: Some(format!("{why}; this payment was sent with the full address.")),
+    };
+    let Some(geo) = geometry else {
+        return unhinted("Filament cannot tell when this recipient's short address can change");
+    };
+    if !slot_known {
+        return unhinted("This short address is not registered (any more)");
+    }
+    let epoch = hint_epoch_of_height(tip, epoch_length, geo);
+    let horizon = hint_horizon_height(epoch, pending, epoch_length, geo);
+    match plan_hint_expiry(tip, 144, horizon) {
+        HintExpiry::Unhinted => unhinted(if pending {
+            "This recipient's short address is changing soon"
+        } else {
+            "The short address cannot be relied on this late in the epoch"
+        }),
+        HintExpiry::Expire(at) => HintPlan {
+            keep: true,
+            expiry_cap: Some(at),
+            notice: pending.then(|| {
+                format!("This recipient's short address is changing: the payment is valid until block {at} and is sent with the short address only until then.")
+            }),
+        },
+    }
+}
+
+/// SAM-12c for both front ends (the HTTP server and the desktop app): if `req` asks for a short-address hint,
+/// derive the chain geometry from the trusted genesis, ask the Keystones whether the slot's change is pending, and
+/// either keep the hint with an expiry cap or clear `req.short_slot_id` (sign without it). Returns the cap and the
+/// one-line notice for the user.
+pub async fn prepare_hinted_send(
+    network: &str,
+    genesis_file: Option<&str>,
+    req: &mut SendRequest,
+    tip: u32,
+    endpoints: &[String],
+) -> (Option<u32>, Option<String>) {
+    let Some(slot) = req.short_slot_id else { return (None, None) };
+    let (epoch_length, geometry) = match beacon_genesis_config(network, genesis_file) {
+        Ok(g) => {
+            let geo = if req.beacon {
+                Some(network_common::transaction::HintChainGeometry::Beacon)
+            } else if req.shard_id < g.shard_expansion.initial_shard_count {
+                // A genesis shard is anchored at its activation block (`activation_delay`).
+                Some(network_common::transaction::HintChainGeometry::Shard {
+                    beacon_anchor_height: g.shard_expansion.activation_delay,
+                    shard_calibration: g.shard_calibration,
+                })
+            } else {
+                None
+            };
+            (g.shard_expansion.epoch_length, geo)
+        }
+        Err(_) => (1, None),
+    };
+    let asked = slot_pending_from_nodes(&reqwest::Client::new(), endpoints, slot).await;
+    // No answer: assume a change is pending (the shorter, safe limit).
+    let (known, pending) = asked.unwrap_or((true, true));
+    let plan = plan_send_hint(tip, epoch_length, geometry, known, pending);
+    if !plan.keep {
+        req.short_slot_id = None;
+    }
+    (plan.expiry_cap, plan.notice)
+}
+
+/// Ask the Keystones (first that answers) whether `slot_id` is registered and whether its change is pending.
+/// `Some((registered, pending))`, or `None` when no node answered.
+async fn slot_pending_from_nodes(http: &reqwest::Client, endpoints: &[String], slot_id: u16) -> Option<(bool, bool)> {
+    for ep in endpoints {
+        let url = format!("{}/sam/slots", ep.trim_end_matches('/'));
+        let Ok(r) = http.get(&url).timeout(std::time::Duration::from_secs(5)).send().await else { continue };
+        if !r.status().is_success() {
+            continue;
+        }
+        let Ok(v) = r.json::<serde_json::Value>().await else { continue };
+        let Some(slots) = v.get("slots").and_then(|x| x.as_array()) else { continue };
+        return Some(match slots.iter().find(|e| e.get("slot_id").and_then(|x| x.as_u64()) == Some(slot_id as u64)) {
+            Some(e) => (true, e.get("pending").and_then(|x| x.as_bool()).unwrap_or(false)),
+            None => (false, false),
+        });
+    }
+    None
+}
+
 async fn wallet_send(
     State(s): State<FilamentAppState>,
     WalletSel(sel_wallet): WalletSel,
     Json(body): Json<SendBody>,
 ) -> axum::response::Response {
-    let SendBody { req, keystones } = body;
+    let SendBody { req, keystones, invoice_id, f2f_pubkey_hex } = body;
+
+    // Parse invoice_id once: used for 0x1002 commitment and optional F2F PaymentProof.
+    let invoice_id_bytes: Option<[u8; 16]> = match invoice_id.as_deref() {
+        Some(id) if !id.is_empty() => {
+            match base64url_decode16(id) {
+                Ok(b) => Some(b),
+                Err(_) if id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit()) => {
+                    let raw = hex::decode(id).unwrap_or_default();
+                    if raw.len() != 16 {
+                        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid invoice_id (want base64url or 32 hex)" }))).into_response();
+                    }
+                    let mut id16 = [0u8; 16];
+                    id16.copy_from_slice(&raw);
+                    Some(id16)
+                }
+                Err(_) => {
+                    return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid invoice_id (want base64url or 32 hex)" }))).into_response();
+                }
+            }
+        }
+        _ => None,
+    };
+
+    let pending_proof = match (invoice_id_bytes.as_ref(), f2f_pubkey_hex.as_deref()) {
+        (Some(id), Some(pk)) if !pk.is_empty() => {
+            if decode_hex33(pk).is_err() {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid f2f_pubkey_hex" }))).into_response();
+            }
+            Some(crate::mmr_client::sent_txs::PendingPaymentProof {
+                invoice_id_hex: hex::encode(id),
+                to_hex: req.to.to_ascii_lowercase(),
+                f2f_pubkey_hex: pk.to_ascii_lowercase(),
+                payee_output_idx: 0,
+            })
+        }
+        (None, Some(pk)) if !pk.is_empty() => {
+            return (StatusCode::BAD_REQUEST, Json(json!({
+                "error": "invoice_id and f2f_pubkey_hex must both be set to schedule a PaymentProof"
+            }))).into_response();
+        }
+        _ => None,
+    };
+
+    // Mission 6 / Wave C: when paying an invoice, bind APPLICATION_EXT_INVOICE_COMMITMENT
+    // (0x1002) before signing. Merchant = send `to`, atoms = amount, shards = [shard_id].
+    let invoice_commitment = if let Some(id) = invoice_id_bytes {
+        let to_bytes = match hex::decode(&req.to) {
+            Ok(b) if b.len() == 32 => b,
+            _ => {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid recipient hex" }))).into_response();
+            }
+        };
+        let mut merchant = [0u8; 32];
+        merchant.copy_from_slice(&to_bytes);
+
+        // If this Filament holds the invoice, refuse sends that disagree with it.
+        let data_dir = invoice_store_path(&*s.config.read().await);
+        if let Ok(store) = InvoiceStore::open(&data_dir) {
+            if let Ok(inv) = store.load(&id) {
+                if inv.recipient != merchant {
+                    return (StatusCode::BAD_REQUEST, Json(json!({
+                        "error": "invoice recipient does not match send `to`"
+                    }))).into_response();
+                }
+                if inv.amount_atoms != 0 && inv.amount_atoms != req.amount_atoms {
+                    return (StatusCode::BAD_REQUEST, Json(json!({
+                        "error": "invoice amount does not match send amount"
+                    }))).into_response();
+                }
+                if inv.shard_id != req.shard_id {
+                    return (StatusCode::BAD_REQUEST, Json(json!({
+                        "error": "invoice shard does not match send shard"
+                    }))).into_response();
+                }
+            }
+        }
+
+        Some(network_common::transaction::invoice_commitment::InvoiceCommitmentInput {
+            invoice_id: id,
+            merchant,
+            total_atoms: req.amount_atoms,
+            allowed_shards: vec![req.shard_id],
+        })
+    } else {
+        None
+    };
+
     let named = match crate::mmr_client::sent_api::parse_nodes(&keystones) {
         Ok(n) => n,
         Err(r) => return r,
@@ -2998,9 +3371,25 @@ async fn wallet_send(
         return (StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({ "error": format!("{what} not synced yet — a send needs its verified tip") }))).into_response();
     };
+    // SAM-12c: a hinted payment expires before its slot can change hands, or is signed without the hint.
+    let mut req = req;
+    let (expiry_cap, hint_notice) = if req.short_slot_id.is_some() {
+        let (network, genesis_file) = {
+            let cfg = s.config.read().await;
+            (cfg.network.clone(), cfg.genesis_file.clone())
+        };
+        let endpoints = if named.is_empty() { sel_wallet.read().await.keystone_endpoints().to_vec() } else { named.clone() };
+        prepare_hinted_send(&network, genesis_file.as_deref(), &mut req, tip, &endpoints).await
+    } else {
+        (None, None)
+    };
     let (signed, configured, owner) = {
         let wallet = sel_wallet.read().await;
-        (wallet.sign_send(&req, tip), wallet.keystone_endpoints().to_vec(), wallet.address().to_string())
+        (
+            wallet.sign_send_capped(&req, tip, invoice_commitment.as_ref(), expiry_cap),
+            wallet.keystone_endpoints().to_vec(),
+            wallet.address().to_string(),
+        )
     };
     let signed = match signed {
         Ok(signed) => signed,
@@ -3017,7 +3406,7 @@ async fn wallet_send(
         let answer = results.iter().find_map(|r| r.answer.clone().filter(|_| r.ok));
         (answer.ok_or_else(|| keystone_submit::no_accept(&results)), results)
     };
-    let entry = crate::mmr_client::sent_txs::SentTx::record(
+    let mut entry = crate::mmr_client::sent_txs::SentTx::record(
         &signed.tx,
         signed.txid.clone(),
         &owner,
@@ -3027,6 +3416,7 @@ async fn wallet_send(
         tip,
         crate::mmr_client::sent_api::now_ms(),
     );
+    entry.payment_proof = pending_proof;
     crate::mmr_client::sent_api::record_send(&s, entry, &results);
 
     match answer {
@@ -3048,6 +3438,9 @@ async fn wallet_send(
             if !named.is_empty() {
                 reply["results"] = json!(results);
             }
+            if let Some(n) = &hint_notice {
+                reply["hint_notice"] = json!(n);
+            }
             (StatusCode::OK, Json(reply)).into_response()
         }
         Err(e) => {
@@ -3067,6 +3460,414 @@ struct SendBody {
     req: SendRequest,
     #[serde(default)]
     keystones: Vec<String>,
+    /// When paying a `shisha:` invoice: base64url (or 32-hex) invoice id.
+    /// Attaches `APPLICATION_EXT_INVOICE_COMMITMENT` (`0x1002`) before signing.
+    /// Together with `f2f_pubkey_hex`, also schedules an automatic F2F `PaymentProof`
+    /// once the send is included.
+    #[serde(default)]
+    invoice_id: Option<String>,
+    /// Merchant F2F public key (66 hex chars) from the invoice URI's `f2f=` param.
+    #[serde(default)]
+    f2f_pubkey_hex: Option<String>,
+}
+
+/// `POST /wallet/send-multi`: Wave C multi-shard invoice pay (≥2 legs, one shared 0x1002).
+#[derive(Deserialize)]
+struct SendMultiBody {
+    /// Merchant / recipient (32-byte x-only pubkey hex).
+    to: String,
+    /// Invoice total in atoms (commitment binds this; sum of leg amounts equals it).
+    total_atoms: u64,
+    /// Fee charged on **each** leg from that shard's UTXOs.
+    fee_atoms: u64,
+    /// Shards the payer may draw from; empty → every shard with confirmed UTXOs.
+    #[serde(default)]
+    allowed_shards: Vec<u16>,
+    /// Required: binds `APPLICATION_EXT_INVOICE_COMMITMENT` on every leg.
+    invoice_id: String,
+    #[serde(default)]
+    keystones: Vec<String>,
+    /// Optional F2F merchant pubkey; schedules PaymentProof on the first accepted leg.
+    #[serde(default)]
+    f2f_pubkey_hex: Option<String>,
+}
+
+async fn wallet_send_multi(
+    State(s): State<FilamentAppState>,
+    WalletSel(sel_wallet): WalletSel,
+    Json(body): Json<SendMultiBody>,
+) -> axum::response::Response {
+    let SendMultiBody {
+        to,
+        total_atoms,
+        fee_atoms,
+        allowed_shards,
+        invoice_id,
+        keystones,
+        f2f_pubkey_hex,
+    } = body;
+
+    if total_atoms == 0 {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "total_atoms must be > 0" }))).into_response();
+    }
+
+    let invoice_id_bytes = match parse_invoice_id_bytes(&invoice_id) {
+        Ok(b) => b,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    };
+
+    let to_bytes = match hex::decode(&to) {
+        Ok(b) if b.len() == 32 => b,
+        _ => {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid recipient hex" }))).into_response();
+        }
+    };
+    let mut merchant = [0u8; 32];
+    merchant.copy_from_slice(&to_bytes);
+
+    // Local invoice: it decides the recipient, the total and the shard set the commitment binds. A mismatch is
+    // refused before anything is signed; an invoice that already has a submitted leg is never paid a second time.
+    let mut allowed_shards = allowed_shards;
+    {
+        let data_dir = invoice_store_path(&*s.config.read().await);
+        if let Ok(store) = InvoiceStore::open(&data_dir) {
+            if let Ok(inv) = store.load(&invoice_id_bytes) {
+                match check_stored_invoice_for_multi_send(&inv, &merchant, total_atoms, &allowed_shards) {
+                    Ok(set) => allowed_shards = set,
+                    Err((code, msg)) => {
+                        return (code, Json(json!({ "error": msg }))).into_response();
+                    }
+                }
+            }
+        }
+    }
+
+    let pending_proof = match f2f_pubkey_hex.as_deref() {
+        Some(pk) if !pk.is_empty() => {
+            if decode_hex33(pk).is_err() {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid f2f_pubkey_hex" }))).into_response();
+            }
+            Some(crate::mmr_client::sent_txs::PendingPaymentProof {
+                invoice_id_hex: hex::encode(invoice_id_bytes),
+                to_hex: to.to_ascii_lowercase(),
+                f2f_pubkey_hex: pk.to_ascii_lowercase(),
+                payee_output_idx: 0,
+            })
+        }
+        _ => None,
+    };
+
+    let named = match crate::mmr_client::sent_api::parse_nodes(&keystones) {
+        Ok(n) => n,
+        Err(r) => return r,
+    };
+
+    let legs: Vec<MultiShardLegPlan> = {
+        let wallet = sel_wallet.read().await;
+        match wallet.plan_multi_shard_pay(total_atoms, fee_atoms, &allowed_shards) {
+            Ok(l) => l,
+            Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+        }
+    };
+
+    // Commitment binds the invoice allowed set (caller list, else the planned leg shards).
+    let commit_shards: Vec<u16> = if allowed_shards.is_empty() {
+        let mut v: Vec<u16> = legs.iter().map(|l| l.shard_id).collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    } else {
+        let mut v = allowed_shards.clone();
+        v.sort_unstable();
+        v.dedup();
+        v
+    };
+    for leg in &legs {
+        if !commit_shards.contains(&leg.shard_id) {
+            return (StatusCode::BAD_REQUEST, Json(json!({
+                "error": format!("planned leg shard {} not in allowed_shards", leg.shard_id)
+            }))).into_response();
+        }
+    }
+
+    let commitment = network_common::transaction::invoice_commitment::InvoiceCommitmentInput {
+        invoice_id: invoice_id_bytes,
+        merchant,
+        total_atoms,
+        allowed_shards: commit_shards.clone(),
+    };
+    let Some(commitment_digest) =
+        network_common::transaction::invoice_commitment::invoice_commitment_hash(&commitment)
+    else {
+        return (StatusCode::BAD_REQUEST, Json(json!({
+            "error": "invalid allowed_shards for invoice commitment"
+        }))).into_response();
+    };
+    let commitment_hex = hex::encode(commitment_digest);
+
+    let http = reqwest::Client::new();
+
+    // Preflight: the verified tip and the signature of EVERY leg before the first broadcast. The two failures a payer
+    // can hit before any money moves (a shard not synced yet, no spendable inputs) now stop the whole send with
+    // nothing on the network, instead of leaving the first legs paid and the rest not.
+    let mut prepared = Vec::with_capacity(legs.len());
+    for leg in &legs {
+        let tip = match crate::mmr_client::escrow_api::local_tip(&*s.client.read().await, Some(leg.shard_id)).await {
+            Some(t) => t,
+            None => {
+                let err = format!("{} not synced yet — a send needs its verified tip", shard_label(leg.shard_id));
+                return multi_send_preflight_failure(&legs, leg.shard_id, err, &commitment_hex, total_atoms, &commit_shards);
+            }
+        };
+        let req = SendRequest {
+            to: to.clone(),
+            amount_atoms: leg.amount_atoms,
+            fee_atoms,
+            shard_id: leg.shard_id,
+            beacon: false,
+            short_slot_id: None,
+        };
+        let (signed, configured, owner) = {
+            let wallet = sel_wallet.read().await;
+            (
+                wallet.sign_send(&req, tip, Some(&commitment)),
+                wallet.keystone_endpoints().to_vec(),
+                wallet.address().to_string(),
+            )
+        };
+        match signed {
+            Ok(signed) => prepared.push((leg, tip, req, signed, configured, owner)),
+            Err(e) => {
+                return multi_send_preflight_failure(&legs, leg.shard_id, e, &commitment_hex, total_atoms, &commit_shards);
+            }
+        }
+    }
+
+    let mut leg_results: Vec<Value> = Vec::with_capacity(legs.len());
+    let mut first_failure: Option<String> = None;
+    let mut accepted_shards: Vec<u16> = Vec::new();
+
+    for (leg, tip, req, signed, configured, owner) in prepared {
+        if first_failure.is_some() {
+            leg_results.push(json!({
+                "shard_id": leg.shard_id,
+                "amount_atoms": leg.amount_atoms,
+                "status": "skipped",
+                "error": "earlier leg failed",
+            }));
+            continue;
+        }
+
+        let chain = Some(leg.shard_id);
+        let (answer, results) = if named.is_empty() {
+            keystone_submit::submit_first_accept(&http, &configured, chain, &signed.bytes).await
+        } else {
+            let results = keystone_submit::submit_each(&http, &named, chain, signed.bytes.clone()).await;
+            let answer = results.iter().find_map(|r| r.answer.clone().filter(|_| r.ok));
+            (answer.ok_or_else(|| keystone_submit::no_accept(&results)), results)
+        };
+
+        let mut entry = crate::mmr_client::sent_txs::SentTx::record(
+            &signed.tx,
+            signed.txid.clone(),
+            &owner,
+            leg.shard_id,
+            false,
+            signed.input_atoms.clone(),
+            tip,
+            crate::mmr_client::sent_api::now_ms(),
+        );
+        // Wave C: schedule a PaymentProof for every accepted leg (merchant applies per-leg hints).
+        entry.payment_proof = pending_proof.clone();
+        crate::mmr_client::sent_api::record_send(&s, entry, &results);
+
+        match answer {
+            Ok(answer) => {
+                // Local merchant store: record the leg against the invoice, only now that it was accepted. A refused
+                // leg used to be recorded too, which moved the invoice to PaymentSent for a payment that never left.
+                {
+                    let data_dir = invoice_store_path(&*s.config.read().await);
+                    if let Ok(store) = InvoiceStore::open(&data_dir) {
+                        if let Ok(raw) = hex::decode(&signed.txid) {
+                            if raw.len() == 32 {
+                                let mut tid = [0u8; 32];
+                                tid.copy_from_slice(&raw);
+                                let _ = store.record_leg_submission(
+                                    &invoice_id_bytes,
+                                    leg.shard_id,
+                                    leg.amount_atoms,
+                                    tid,
+                                );
+                            }
+                        }
+                    }
+                }
+                accepted_shards.push(leg.shard_id);
+                let resp = signed.response(&req, &answer);
+                s.watch_outbound(
+                    resp.txid.clone(),
+                    leg.shard_id,
+                    leg.amount_atoms,
+                    resp.tx_hex.clone(),
+                    resp.spent_outpoints.clone(),
+                    false,
+                );
+                let mut row = json!({
+                    "shard_id": leg.shard_id,
+                    "amount_atoms": leg.amount_atoms,
+                    "txid": resp.txid,
+                    "status": resp.status,
+                    "tx_hex": resp.tx_hex,
+                    "spent_outpoints": resp.spent_outpoints,
+                });
+                if !named.is_empty() {
+                    row["results"] = json!(results);
+                }
+                leg_results.push(row);
+            }
+            Err(e) => {
+                first_failure = Some(e.clone());
+                let mut row = json!({
+                    "shard_id": leg.shard_id,
+                    "amount_atoms": leg.amount_atoms,
+                    "txid": signed.txid,
+                    "status": "error",
+                    "error": e,
+                    "tx_hex": hex::encode(&signed.bytes),
+                    "spent_outpoints": signed.spent_outpoints,
+                });
+                if !named.is_empty() {
+                    row["results"] = json!(results);
+                }
+                leg_results.push(row);
+            }
+        }
+    }
+
+    let mut reply = json!({
+        "legs": leg_results,
+        "commitment_hex": commitment_hex,
+        "total_atoms": total_atoms,
+        "allowed_shards": commit_shards,
+    });
+    match first_failure {
+        None => {
+            let preview = &to[..8.min(to.len())];
+            s.notify(
+                "INFO",
+                "wallet",
+                "Multi-shard invoice submitted",
+                &format!("Sent {} atoms across {} legs to {}…", total_atoms, legs.len(), preview),
+                Some("wallet"),
+            );
+            (StatusCode::OK, Json(reply)).into_response()
+        }
+        Some(e) => {
+            reply["error"] = json!(e);
+            // Money may already have moved: say so plainly, and name the legs that were accepted.
+            let partial = !accepted_shards.is_empty();
+            reply["partial"] = json!(partial);
+            reply["accepted_shards"] = json!(accepted_shards);
+            if partial {
+                s.notify(
+                    "WARN",
+                    "wallet",
+                    "Multi-shard invoice only partly sent",
+                    &format!(
+                        "Legs on shards {accepted_shards:?} were accepted; the rest were not. Do not send again: \
+                         that would pay those legs twice. Cancel the invoice or ask the merchant."
+                    ),
+                    Some("wallet"),
+                );
+            }
+            (StatusCode::BAD_REQUEST, Json(reply)).into_response()
+        }
+    }
+}
+
+/// Checks a locally stored invoice against a `POST /wallet/send-multi` before anything is signed.
+///
+/// Returns the shard set to commit to: the invoice's own set. A request that names shards must name exactly that
+/// set (a different set changes the commitment digest, which the portal and the merchant then refuse); a request
+/// that names none takes the invoice's. Refused: a different recipient or total, an invoice that is not multi-shard,
+/// and an invoice that already has a submitted leg (paying again would pay that leg twice).
+fn check_stored_invoice_for_multi_send(
+    inv: &crate::mmr_client::invoice::Invoice,
+    merchant: &[u8; 32],
+    total_atoms: u64,
+    body_allowed: &[u16],
+) -> Result<Vec<u16>, (StatusCode, String)> {
+    let bad = |m: &str| Err((StatusCode::BAD_REQUEST, m.to_string()));
+    if inv.recipient != *merchant {
+        return bad("invoice recipient does not match send `to`");
+    }
+    if inv.amount_atoms != 0 && inv.amount_atoms != total_atoms {
+        return bad("invoice amount does not match total_atoms");
+    }
+    if !inv.is_multi_leg() {
+        return bad("this invoice accepts one shard only; it is not a multi-shard invoice");
+    }
+    let sent: Vec<u16> = inv.payment_refs.iter().filter(|r| r.txid.is_some()).map(|r| r.shard_id).collect();
+    if !sent.is_empty() {
+        return Err((
+            StatusCode::CONFLICT,
+            format!(
+                "this invoice already has legs submitted on shards {sent:?}; sending again would pay them twice \
+                 (cancel the invoice to start over)"
+            ),
+        ));
+    }
+    let set = inv.effective_allowed_shards();
+    if !body_allowed.is_empty() {
+        let mut given = body_allowed.to_vec();
+        given.sort_unstable();
+        given.dedup();
+        if given != set {
+            return bad(&format!(
+                "allowed_shards {given:?} differ from the invoice's {set:?}: the commitment would not match"
+            ));
+        }
+    }
+    Ok(set)
+}
+
+/// A preflight failure of `POST /wallet/send-multi`: nothing was broadcast.
+fn multi_send_preflight_failure(
+    legs: &[MultiShardLegPlan],
+    failed_shard: u16,
+    err: String,
+    commitment_hex: &str,
+    total_atoms: u64,
+    allowed: &[u16],
+) -> axum::response::Response {
+    let rows: Vec<Value> = legs
+        .iter()
+        .map(|l| {
+            if l.shard_id == failed_shard {
+                json!({ "shard_id": l.shard_id, "amount_atoms": l.amount_atoms, "status": "error", "error": err })
+            } else {
+                json!({
+                    "shard_id": l.shard_id,
+                    "amount_atoms": l.amount_atoms,
+                    "status": "not_sent",
+                    "error": "nothing was broadcast: another leg failed its preflight",
+                })
+            }
+        })
+        .collect();
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({
+            "legs": rows,
+            "commitment_hex": commitment_hex,
+            "total_atoms": total_atoms,
+            "allowed_shards": allowed,
+            "error": err,
+            "broadcast": false,
+            "partial": false,
+        })),
+    )
+        .into_response()
 }
 
 /// F-IDX-2: advisory transaction stage from a configured Eratosthenes indexer.
@@ -3262,6 +4063,9 @@ struct SignRequest {
     /// Sign a beacon-chain transaction (FIL-BEACON-1); `shard_id` is then ignored.
     #[serde(default)]
     beacon: bool,
+    /// Optional short-address hint for payment output 0 (SAM-11); see [`SendRequest::short_slot_id`].
+    #[serde(default)]
+    short_slot_id: Option<u16>,
     secret_key_hex: String,
     #[serde(default)]
     current_height: u32,
@@ -3278,6 +4082,7 @@ async fn wallet_sign(
         fee_atoms: req.fee_atoms,
         shard_id: req.shard_id,
         beacon: req.beacon,
+        short_slot_id: req.short_slot_id,
     };
 
     // Select UTXOs from the wallet's cached UTXO set
@@ -4003,16 +4808,24 @@ async fn logs(State(s): State<FilamentAppState>, Query(q): Query<LogsQuery>) -> 
 }
 
 async fn config_get(State(s): State<FilamentAppState>) -> impl IntoResponse {
-    Json(s.config.read().await.clone())
+    // POL-6: never echo the SaaS entitlement token on the wire.
+    let mut cfg = s.config.read().await.clone();
+    cfg.sam_policy_entitlement.clear();
+    Json(cfg)
 }
 
 async fn config_set(
     State(s): State<FilamentAppState>,
-    Json(new_cfg): Json<FilamentNodeConfig>,
+    Json(mut new_cfg): Json<FilamentNodeConfig>,
 ) -> impl IntoResponse {
+    // Preserve entitlement when the UI round-trips a redacted GET /config.
+    if new_cfg.sam_policy_entitlement.trim().is_empty() {
+        new_cfg.sam_policy_entitlement = s.config.read().await.sam_policy_entitlement.clone();
+    }
     let eps = new_cfg.effective_keystone_endpoints(None);
     let eps_for_accounts = eps.clone();
     let indexers = new_cfg.indexer_endpoints.clone();
+    let policy_channel = new_cfg.sam_policy_channel();
     save_config_to_disk(&new_cfg).await;
     *s.config.write().await = new_cfg;
     {
@@ -4025,6 +4838,15 @@ async fn config_set(
         keystone_endpoints: eps_for_accounts,
         indexer_endpoints: indexers,
     }).await;
+    // POL-5 Settings: adopt new issuer URLs / pack / keys without a process restart.
+    match policy_channel {
+        Ok(ch) => {
+            if let Err(e) = s.sam_policy.write().await.reload(&ch) {
+                s.log("WARN", &format!("sam policy reload after config: {e}"), "config");
+            }
+        }
+        Err(e) => s.log("WARN", &format!("sam policy config: {e}"), "config"),
+    }
     s.log("INFO", "Config updated and persisted to disk", "config");
     Json(json!({ "ok": true }))
 }
@@ -4119,7 +4941,9 @@ async fn wallet_broadcast(
 //
 // `main` is the account the process started with. Every wallet route above (`/wallet/address`, `balance`, `utxos`,
 // `history`, `send`, `sign`, `sign-message`) takes `?account=<id>` (or the header `x-filament-account`) and acts on
-// that account's wallet; without it they act on `main`. Escrow, IPP, invoices and the address book stay on `main`.
+// that account's wallet; without it they act on `main`. Escrow, IPP and the merchant inbox and agreements take the
+// same selector (`Acct`) and keep their files in that account's data folder. Invoices and the address book stay
+// on `main`.
 // Like every route on this server these are local-only (loopback, no login; web pages are limited by
 // `local_access`): passwords travel in request bodies.
 
@@ -4133,15 +4957,42 @@ impl axum::extract::FromRequestParts<FilamentAppState> for WalletSel {
         parts: &mut axum::http::request::Parts,
         state: &FilamentAppState,
     ) -> Result<Self, Self::Rejection> {
-        let from_query = parts.uri.query().and_then(|q| {
-            q.split('&').find_map(|kv| kv.strip_prefix("account=").map(|v| v.to_string()))
-        });
-        let from_header = parts.headers.get("x-filament-account").and_then(|v| v.to_str().ok()).map(|v| v.to_string());
-        let id = from_query.or(from_header);
+        let id = requested_account(parts);
         match state.accounts.read().await.wallet(id.as_deref()) {
             Ok(w) => Ok(WalletSel(w)),
             Err(e) => Err((StatusCode::NOT_FOUND, Json(json!({ "error": e }))).into_response()),
         }
+    }
+}
+
+fn requested_account(parts: &axum::http::request::Parts) -> Option<String> {
+    let from_query = parts.uri.query().and_then(|q| {
+        q.split('&').find_map(|kv| kv.strip_prefix("account=").map(|v| v.to_string()))
+    });
+    let from_header = parts.headers.get("x-filament-account").and_then(|v| v.to_str().ok()).map(|v| v.to_string());
+    from_query.or(from_header)
+}
+
+/// The account an escrow, IPP or merchant request addresses: its wallet and its payment-data folder
+/// (`accounts::account_data_dir`). Same selection as [`WalletSel`].
+pub struct Acct {
+    pub wallet: Arc<RwLock<FilamentWallet>>,
+    pub dir: std::path::PathBuf,
+}
+
+impl axum::extract::FromRequestParts<FilamentAppState> for Acct {
+    type Rejection = axum::response::Response;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        state: &FilamentAppState,
+    ) -> Result<Self, Self::Rejection> {
+        let id = requested_account(parts);
+        let not_found = |e: String| (StatusCode::NOT_FOUND, Json(json!({ "error": e }))).into_response();
+        let wallet = state.accounts.read().await.wallet(id.as_deref()).map_err(not_found)?;
+        let data_dir = std::path::PathBuf::from(&state.config.read().await.data_dir);
+        let dir = crate::wallet::accounts::account_data_dir(&data_dir, id.as_deref()).map_err(not_found)?;
+        Ok(Acct { wallet, dir })
     }
 }
 
@@ -4273,11 +5124,23 @@ pub fn wallet_account_routes() -> Router<FilamentAppState> {
         .route("/wallet/utxos",     get(wallet_utxos))
         .route("/wallet/history",   get(wallet_history))
         .route("/wallet/send",      post(wallet_send))
+        .route("/wallet/send-multi", post(wallet_send_multi))
         .route("/wallet/tx/{txid}/stage", get(wallet_tx_stage_get))
         .route("/wallet/tx/stage",  post(wallet_tx_stage_post))
         .route("/wallet/fee",       get(wallet_fee_estimate))
         .route("/wallet/sign",      post(wallet_sign))
         .route("/wallet/sign-message", post(wallet_sign_message))
+}
+
+/// SAM discovery + operator publish routes (slots list, Rent/Reassess/Release/SetMeta).
+pub fn sam_publish_routes() -> Router<FilamentAppState> {
+    Router::new()
+        .route("/sam/slots", get(sam_slots_list))
+        .route("/sam/working-slots/{id}", get(sam_working_slot))
+        .route("/sam/set-meta", post(sam_set_meta))
+        .route("/sam/rent", post(sam_rent))
+        .route("/sam/reassess", post(sam_reassess))
+        .route("/sam/release", post(sam_release))
 }
 
 /// Refresh the extra accounts' wallets (called with the main wallet's refresh).
@@ -4292,7 +5155,7 @@ async fn refresh_extra_accounts(accounts: Option<&Arc<RwLock<crate::wallet::acco
 // ── Invoice routes ───────────��────────────────────────────────────────────────
 
 use crate::mmr_client::invoice::{
-    InvoiceStore, InvoiceState, InvoiceError, decode_hex32, encode_hex32,
+    InvoiceStore, InvoiceState, InvoiceError, decode_hex32, decode_hex33, encode_hex32, encode_hex33,
     base64url_encode16, base64url_decode16,
 };
 use crate::mmr_client::shisha_uri::ShishaUri;
@@ -4308,6 +5171,9 @@ struct CreateInvoiceBody {
     amount_atoms:   u64,
     #[serde(default)]
     shard_id:       u16,
+    /// Wave C multi-leg: when ≥2 shards, watches and Path-2 track each.
+    #[serde(default)]
+    allowed_shards: Vec<u16>,
     #[serde(default)]
     memo:           String,
     #[serde(default)]
@@ -4327,18 +5193,47 @@ async fn invoice_create(
         Ok(r) => r,
         Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))).into_response(),
     };
-    match store.create(recipient, body.amount_atoms, body.shard_id, body.memo, body.expiry_height, now_ms()) {
+    match store.create_with_shards(
+        recipient,
+        body.amount_atoms,
+        body.shard_id,
+        &body.allowed_shards,
+        body.memo,
+        body.expiry_height,
+        now_ms(),
+    ) {
         Ok(id) => {
-            // FUD-5: register WatchAddress so Keystone can push inclusion notifs.
-            s.client.write().await.watch_address(recipient, body.shard_id);
+            let inv = store.load(&id).ok();
+            let watch_shards: Vec<u16> = inv
+                .as_ref()
+                .map(|i| i.effective_allowed_shards())
+                .unwrap_or_else(|| vec![body.shard_id]);
+            // FUD-5: register WatchAddress on every allowed shard.
+            {
+                let mut client = s.client.write().await;
+                for sid in &watch_shards {
+                    client.watch_address(recipient, *sid);
+                }
+            }
+            // A6.3: shared URIs carry `f2f=` so the payer can encrypt a PaymentProof.
+            let f2f_hex = encode_hex33(s.wallet.read().await.f2f_pubkey());
+            let _ = store.set_f2f_pubkey_hex(&id, f2f_hex);
             // The shard tip now: the late-payment indexer backfill ignores outputs mined before it.
             {
                 let cfg = s.config.read().await.clone();
-                if let Some(tip) = current_shard_tip(&s.client, &cfg.all_keystone_endpoints(), body.shard_id, cfg.required_keystones()).await {
+                let primary = inv.as_ref().map(|i| i.shard_id).unwrap_or(body.shard_id);
+                if let Some(tip) = current_shard_tip(&s.client, &cfg.all_keystone_endpoints(), primary, cfg.required_keystones()).await {
                     let _ = store.set_created_tip(&id, tip);
                 }
             }
-            (StatusCode::OK, Json(json!({ "invoice_id": base64url_encode16(&id) }))).into_response()
+            let mut reply = json!({ "invoice_id": base64url_encode16(&id) });
+            if let Some(i) = inv {
+                if i.is_multi_leg() {
+                    reply["allowed_shards"] = json!(i.allowed_shards);
+                    reply["uri"] = json!(ShishaUri::from_invoice(&i).encode());
+                }
+            }
+            (StatusCode::OK, Json(reply)).into_response()
         }
         Err(e) => {
             let code = if matches!(e, InvoiceError::DuplicateUnhintedInFlight { .. }) {
@@ -4373,6 +5268,16 @@ pub fn invoice_detail_json(b64_id: &str, inv: &crate::mmr_client::invoice::Invoi
         "state": format!("{:?}", inv.state),
         "amount_atoms": inv.amount_atoms,
         "shard_id": inv.shard_id,
+        "allowed_shards": inv.effective_allowed_shards(),
+        "payment_refs": inv.payment_refs.iter().map(|r| json!({
+            "shard_id": r.shard_id,
+            "amount_atoms": r.amount_atoms,
+            "height": r.height,
+            "output_idx": r.output_idx,
+            "txid": r.txid.as_ref().map(hex::encode),
+            "depth": r.depth,
+            "assurance": r.assurance,
+        })).collect::<Vec<_>>(),
         "memo": inv.memo,
         "height_hint": inv.height_hint,
         "idx_hint": inv.idx_hint,
@@ -4467,6 +5372,8 @@ async fn invoice_parse(_state: State<FilamentAppState>, Query(q): Query<ParseUri
             "memo":           p.memo,
             "expiry_height":  p.expiry_height,
             "invoice_id":     p.invoice_id.map(|id| base64url_encode16(&id)),
+            "relay_node":     p.relay_node,
+            "f2f_pubkey_hex": p.f2f_pubkey.as_ref().map(encode_hex33),
         }))).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))).into_response(),
     }
@@ -4581,8 +5488,8 @@ fn escrow_error(e: EscrowApiError) -> axum::response::Response {
     (code, Json(json!({ "error": e.to_string() }))).into_response()
 }
 
-async fn escrow_store(s: &FilamentAppState) -> Result<EscrowStore, axum::response::Response> {
-    escrow_api::open_store(&s.config.read().await.data_dir).map_err(escrow_error)
+fn escrow_store(a: &Acct) -> Result<EscrowStore, axum::response::Response> {
+    EscrowStore::open(&a.dir).map_err(|e| escrow_error(e.into()))
 }
 
 fn escrow_reply<T: Serialize>(r: Result<T, EscrowApiError>) -> axum::response::Response {
@@ -4592,32 +5499,653 @@ fn escrow_reply<T: Serialize>(r: Result<T, EscrowApiError>) -> axum::response::R
     }
 }
 
-async fn escrow_list(State(s): State<FilamentAppState>) -> axum::response::Response {
-    let store = match escrow_store(&s).await { Ok(st) => st, Err(r) => return r };
+async fn escrow_list(
+    State(s): State<FilamentAppState>,
+    a: Acct,) -> axum::response::Response {
+    let store = match escrow_store(&a) { Ok(st) => st, Err(r) => return r };
     let indexers = s.config.read().await.indexer_endpoints.clone();
     for w in escrow_api::sync_outpoints(&store, &reqwest::Client::new(), &indexers).await {
         log::warn!("escrow funding watch: {w}");
     }
-    let client = s.client.read().await;
-    escrow_reply(escrow_api::list(&store, &client).await)
+    let (http, endpoints) = {
+        let w = a.wallet.read().await;
+        (w.http_client().clone(), w.keystone_endpoints().to_vec())
+    };
+    let r = {
+        let client = s.client.read().await;
+        escrow_api::list(&store, &client, &http, &endpoints).await
+    };
+    if let Ok(views) = &r {
+        notify_held_payments(&s, views);
+    }
+    escrow_reply(r)
+}
+
+/// One notification per held payment and state change into `late`, `at_risk` or `recoverable`.
+fn notify_held_payments(s: &FilamentAppState, views: &[escrow_api::EscrowView]) {
+    static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<(String, &'static str)>>> =
+        std::sync::OnceLock::new();
+    let mut seen = SEEN.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    for v in views {
+        for p in &v.payments {
+            let (severity, title, body) = match p.state {
+                "late" => ("WARN", "Held payment not in a block yet", format!(
+                    "payment {} passed its settle-by height {} — the provider should have broadcast it",
+                    p.payment.payment_request_id, p.payment.settle_by_height)),
+                "at_risk" => ("CRITICAL", "Held payment at risk", format!(
+                    "payment {} is still not in a block {} blocks after settle-by {}; contact {} — from height {} you can recover the escrow",
+                    p.payment.payment_request_id, v.margins.inclusion_blocks, p.payment.settle_by_height,
+                    v.record.provider_label, v.record.unlock_height)),
+                "recoverable" => ("CRITICAL", "Held payment never settled", format!(
+                    "payment {} was not completed before height {}; recover the escrow outputs",
+                    p.payment.payment_request_id, v.record.unlock_height)),
+                _ => continue,
+            };
+            if seen.insert((p.payment.payment_request_id.clone(), p.state)) {
+                s.notify(severity, "wallet", title, &body, Some("providers"));
+            }
+        }
+    }
+}
+
+/// POL-3: build a policy admit context from AppState (None when the channel is misconfigured).
+async fn policy_admit_ctx(
+    s: &FilamentAppState,
+) -> Option<(
+    crate::mmr_client::sam_policy_cache::SamPolicyChannel,
+    u32,
+)> {
+    let cfg = s.config.read().await;
+    let channel = match cfg.sam_policy_channel() {
+        Ok(ch) => ch,
+        Err(e) => {
+            log::warn!("sam policy config: {e}");
+            return None;
+        }
+    };
+    drop(cfg);
+    let trusted = {
+        let client = s.client.read().await;
+        escrow_api::trusted_beacon_epoch(&client)
+    };
+    Some((channel, trusted))
+}
+
+/// `GET /sam/policy` — POL-5 status for the Providers banner / open dialog.
+async fn sam_policy_status(State(s): State<FilamentAppState>) -> impl IntoResponse {
+    let cfg = s.config.read().await;
+    let channel = match cfg.sam_policy_channel() {
+        Ok(ch) => ch,
+        Err(e) => {
+            return Json(json!({
+                "channel_active": false,
+                "urls_configured": false,
+                "issuer_key_count": 0,
+                "trusted_epoch": 0,
+                "have_epochs": [],
+                "issuer_ids": [],
+                "state": "inactive",
+                "error": e,
+            }));
+        }
+    };
+    drop(cfg);
+    let trusted = {
+        let client = s.client.read().await;
+        escrow_api::trusted_beacon_epoch(&client)
+    };
+    let store = s.sam_policy.read().await;
+    Json(crate::mmr_client::sam_policy_cache::policy_status_json(
+        &store, &channel, trusted,
+    ))
+}
+
+/// `GET /sam/slots` — occupied short-address slots under the trusted beacon epoch (discovery).
+///
+/// Proxies Keystone's list after checking the registry root against Filament's verified epoch
+/// coinbase. Entries are address-only; open still proves each slot individually.
+async fn sam_slots_list(
+    State(s): State<FilamentAppState>,
+    WalletSel(sel_wallet): WalletSel,
+) -> axum::response::Response {
+    #[cfg(feature = "full-node")]
+    {
+        use crate::mmr_client::thin_chain::ThinState;
+        use crate::mmr_client::thin_sam::list_provider_slots;
+        let (beacon, anchor, epoch_length, urls, http) = {
+            let client = s.client.read().await;
+            let wallet = sel_wallet.read().await;
+            let beacon = match client.thin_beacon_slot().and_then(|slot| slot.state().cloned()) {
+                Some(b) => b,
+                None => {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({
+                            "error": "thin beacon sync is required to list SAM slots — wait for sync"
+                        })),
+                    )
+                        .into_response();
+                }
+            };
+            let anchor = match client.thin_bitcoin_anchor() {
+                Some(a) => a,
+                None => {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({
+                            "error": "thin sync has not recorded the genesis bitcoin anchor yet"
+                        })),
+                    )
+                        .into_response();
+                }
+            };
+            let urls = wallet.keystone_endpoints().to_vec();
+            if urls.is_empty() {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({ "error": "no Keystone endpoints configured — cannot list SAM slots" })),
+                )
+                    .into_response();
+            }
+            (
+                beacon,
+                anchor,
+                client.epoch_length(),
+                urls,
+                wallet.http_client().clone(),
+            )
+        };
+        match list_provider_slots(&http, &urls, &beacon, anchor, epoch_length).await {
+            Ok(body) => (StatusCode::OK, Json(body)).into_response(),
+            Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+        }
+    }
+    #[cfg(not(feature = "full-node"))]
+    {
+        let _ = (s, sel_wallet);
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "SAM slot listing needs the full-node / thin-sync build" })),
+        )
+            .into_response()
+    }
+}
+
+/// Query `dry_run` that accepts `1`/`0`/`true`/`false` (UI uses `?dry_run=1`).
+fn deserialize_query_bool<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    use serde::de::{Error, Visitor};
+    struct V;
+    impl<'de> Visitor<'de> for V {
+        type Value = bool;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a bool or 0/1")
+        }
+        fn visit_bool<E: Error>(self, v: bool) -> Result<bool, E> {
+            Ok(v)
+        }
+        fn visit_u64<E: Error>(self, v: u64) -> Result<bool, E> {
+            match v {
+                0 => Ok(false),
+                1 => Ok(true),
+                _ => Err(E::custom("expected 0 or 1")),
+            }
+        }
+        fn visit_str<E: Error>(self, v: &str) -> Result<bool, E> {
+            match v {
+                "1" | "true" | "TRUE" | "yes" => Ok(true),
+                "0" | "false" | "FALSE" | "no" | "" => Ok(false),
+                _ => Err(E::custom(format!("invalid bool {v:?}"))),
+            }
+        }
+    }
+    d.deserialize_any(V)
+}
+
+#[derive(Deserialize)]
+struct SamSetMetaQuery {
+    /// When true, sign only — return `tx_hex` without submitting to Keystone.
+    #[serde(default, deserialize_with = "deserialize_query_bool")]
+    dry_run: bool,
+}
+
+/// `POST /sam/set-meta` — sign and submit a beacon `SamOp::SetMeta` (OQ-16 P-2 publish path).
+///
+/// The selected account's hot key must own the slot. After the next epoch boundary Keystone
+/// serves the preimage as `meta_hex` and Filament can open without a pasted URL.
+/// `?dry_run=1` returns the signed bytes without broadcasting.
+async fn sam_set_meta(
+    State(s): State<FilamentAppState>,
+    WalletSel(sel_wallet): WalletSel,
+    Query(q): Query<SamSetMetaQuery>,
+    Json(req): Json<crate::mmr_client::sam_publish::SamSetMetaRequest>,
+) -> axum::response::Response {
+    let Some(tip) = crate::mmr_client::escrow_api::local_tip(&*s.client.read().await, None).await else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "beacon chain not synced yet — SetMeta needs the verified beacon tip" })),
+        )
+            .into_response();
+    };
+    let (signed, endpoints, owner) = {
+        let wallet = sel_wallet.read().await;
+        (
+            wallet.sign_sam_set_meta(&req, tip),
+            wallet.keystone_endpoints().to_vec(),
+            wallet.address().to_string(),
+        )
+    };
+    let signed = match signed {
+        Ok(s) => s,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    };
+    if q.dry_run {
+        let mut body = serde_json::to_value(&signed).unwrap_or_else(|_| json!({}));
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("status".into(), json!("signed"));
+            obj.insert("dry_run".into(), json!(true));
+            obj.insert("beacon_tip".into(), json!(tip));
+        }
+        return (StatusCode::OK, Json(body)).into_response();
+    }
+    if endpoints.is_empty() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "no Keystone endpoints configured — cannot submit SetMeta" })),
+        )
+            .into_response();
+    }
+    let http = reqwest::Client::new();
+    match keystone_submit::submit_raw_tx(&http, &endpoints, None, signed.bytes.clone()).await {
+        Ok(answer) => {
+            s.notify(
+                "INFO",
+                "sam",
+                "SAM SetMeta submitted",
+                &format!(
+                    "slot {} meta_hash={}… (account {}…)",
+                    signed.slot_id,
+                    &signed.meta_hash_hex[..8.min(signed.meta_hash_hex.len())],
+                    &owner[..8.min(owner.len())]
+                ),
+                Some("providers"),
+            );
+            s.watch_outbound(
+                signed.txid.clone(),
+                0,
+                0,
+                signed.tx_hex.clone(),
+                signed.spent_outpoints.clone(),
+                true,
+            );
+            let mut body = serde_json::to_value(&signed).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert(
+                    "status".into(),
+                    json!(answer.get("status").and_then(|v| v.as_str()).unwrap_or("accepted")),
+                );
+                obj.insert("beacon_tip".into(), json!(tip));
+            }
+            (StatusCode::OK, Json(body)).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct SamRentQuery {
+    /// When true, sign only — return `tx_hex` without submitting to Keystone.
+    #[serde(default, deserialize_with = "deserialize_query_bool")]
+    dry_run: bool,
+}
+
+/// `POST /sam/rent` — sign and submit a beacon `SamOp::Rent` (take a free assignable slot).
+///
+/// The selected account's hot key becomes the slot owner. Deposit leaves the transaction
+/// value and is held by the registry until `Release`. `?dry_run=1` returns signed bytes only.
+async fn sam_rent(
+    State(s): State<FilamentAppState>,
+    WalletSel(sel_wallet): WalletSel,
+    Query(q): Query<SamRentQuery>,
+    Json(req): Json<crate::mmr_client::sam_publish::SamRentRequest>,
+) -> axum::response::Response {
+    let Some(tip) = crate::mmr_client::escrow_api::local_tip(&*s.client.read().await, None).await else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "beacon chain not synced yet — Rent needs the verified beacon tip" })),
+        )
+            .into_response();
+    };
+    let (signed, endpoints, owner) = {
+        let wallet = sel_wallet.read().await;
+        (
+            wallet.sign_sam_rent(&req, tip),
+            wallet.keystone_endpoints().to_vec(),
+            wallet.address().to_string(),
+        )
+    };
+    let signed = match signed {
+        Ok(s) => s,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    };
+    if q.dry_run {
+        let mut body = serde_json::to_value(&signed).unwrap_or_else(|_| json!({}));
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("status".into(), json!("signed"));
+            obj.insert("dry_run".into(), json!(true));
+            obj.insert("beacon_tip".into(), json!(tip));
+        }
+        return (StatusCode::OK, Json(body)).into_response();
+    }
+    if endpoints.is_empty() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "no Keystone endpoints configured — cannot submit Rent" })),
+        )
+            .into_response();
+    }
+    let http = reqwest::Client::new();
+    match keystone_submit::submit_raw_tx(&http, &endpoints, None, signed.bytes.clone()).await {
+        Ok(answer) => {
+            s.notify(
+                "INFO",
+                "sam",
+                "SAM Rent submitted",
+                &format!(
+                    "slot {} deposit={} atoms (account {}…)",
+                    signed.slot_id,
+                    signed.deposit_atoms,
+                    &owner[..8.min(owner.len())]
+                ),
+                Some("providers"),
+            );
+            s.watch_outbound(
+                signed.txid.clone(),
+                0,
+                0,
+                signed.tx_hex.clone(),
+                signed.spent_outpoints.clone(),
+                true,
+            );
+            let mut body = serde_json::to_value(&signed).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert(
+                    "status".into(),
+                    json!(answer.get("status").and_then(|v| v.as_str()).unwrap_or("accepted")),
+                );
+                obj.insert("beacon_tip".into(), json!(tip));
+            }
+            (StatusCode::OK, Json(body)).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+/// `GET /sam/working-slots/:id` — proxy Keystone's live working-ledger slot (deposit for Release).
+async fn sam_working_slot(
+    WalletSel(sel_wallet): WalletSel,
+    Path(slot_id): Path<u16>,
+) -> axum::response::Response {
+    let (endpoints, http) = {
+        let wallet = sel_wallet.read().await;
+        (wallet.keystone_endpoints().to_vec(), wallet.http_client().clone())
+    };
+    if endpoints.is_empty() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "no Keystone endpoints configured — cannot look up the slot deposit" })),
+        )
+            .into_response();
+    }
+    match crate::mmr_client::thin_sam::fetch_working_slot(&http, &endpoints, slot_id).await {
+        Ok(body) => (StatusCode::OK, Json(body)).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+/// `POST /sam/reassess` — owner restates a slot's value and optionally points it at a new address.
+/// `?dry_run=1` returns the signed bytes without broadcasting.
+async fn sam_reassess(
+    State(s): State<FilamentAppState>,
+    WalletSel(sel_wallet): WalletSel,
+    Query(q): Query<SamRentQuery>,
+    Json(req): Json<crate::mmr_client::sam_publish::SamReassessRequest>,
+) -> axum::response::Response {
+    sam_owner_op(s, sel_wallet, q.dry_run, "Reassess", move |w, tip| w.sign_sam_reassess(&req, tip)).await
+}
+
+/// `POST /sam/release` — owner frees a slot; refund is resolved from Keystone's working ledger
+/// (SAR-10). Optional `refund_atoms` must match that live deposit. `?dry_run=1` signs only.
+async fn sam_release(
+    State(s): State<FilamentAppState>,
+    WalletSel(sel_wallet): WalletSel,
+    Query(q): Query<SamRentQuery>,
+    Json(req): Json<crate::mmr_client::sam_publish::SamReleaseRequest>,
+) -> axum::response::Response {
+    let (endpoints, http) = {
+        let wallet = sel_wallet.read().await;
+        (wallet.keystone_endpoints().to_vec(), wallet.http_client().clone())
+    };
+    let refund = match crate::mmr_client::thin_sam::resolve_release_refund(
+        &http,
+        &endpoints,
+        req.slot_id,
+        req.refund_atoms,
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    };
+    sam_owner_op(s, sel_wallet, q.dry_run, "Release", move |w, tip| {
+        w.sign_sam_release(&req, refund, tip)
+    })
+    .await
+}
+
+async fn sam_owner_op(
+    s: FilamentAppState,
+    sel_wallet: Arc<RwLock<FilamentWallet>>,
+    dry_run: bool,
+    what: &str,
+    sign: impl FnOnce(&FilamentWallet, u32) -> Result<crate::mmr_client::sam_publish::SamOwnerOpSigned, String>,
+) -> axum::response::Response {
+    let Some(tip) = crate::mmr_client::escrow_api::local_tip(&*s.client.read().await, None).await else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": format!("beacon chain not synced yet — {what} needs the verified beacon tip") })),
+        )
+            .into_response();
+    };
+    let (signed, endpoints, owner) = {
+        let wallet = sel_wallet.read().await;
+        (sign(&wallet, tip), wallet.keystone_endpoints().to_vec(), wallet.address().to_string())
+    };
+    let signed = match signed {
+        Ok(s) => s,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    };
+    let mut body = serde_json::to_value(&signed).unwrap_or_else(|_| json!({}));
+    if dry_run {
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("status".into(), json!("signed"));
+            obj.insert("dry_run".into(), json!(true));
+            obj.insert("beacon_tip".into(), json!(tip));
+        }
+        return (StatusCode::OK, Json(body)).into_response();
+    }
+    if endpoints.is_empty() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": format!("no Keystone endpoints configured — cannot submit {what}") })),
+        )
+            .into_response();
+    }
+    let http = reqwest::Client::new();
+    match keystone_submit::submit_raw_tx(&http, &endpoints, None, signed.bytes.clone()).await {
+        Ok(answer) => {
+            s.notify(
+                "INFO",
+                "sam",
+                &format!("SAM {what} submitted"),
+                &format!("slot {} (account {}…)", signed.slot_id, &owner[..8.min(owner.len())]),
+                Some("providers"),
+            );
+            s.watch_outbound(signed.txid.clone(), 0, 0, signed.tx_hex.clone(), signed.spent_outpoints.clone(), true);
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert(
+                    "status".into(),
+                    json!(answer.get("status").and_then(|v| v.as_str()).unwrap_or("accepted")),
+                );
+                obj.insert("beacon_tip".into(), json!(tip));
+            }
+            (StatusCode::OK, Json(body)).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+/// Shared POL-7 archive proxy: first configured `sam_policy_urls` mirror that answers.
+async fn sam_policy_archive_proxy(
+    s: &FilamentAppState,
+    path_and_query: String,
+) -> axum::response::Response {
+    let cfg = s.config.read().await;
+    let channel = match cfg.sam_policy_channel() {
+        Ok(ch) => ch,
+        Err(e) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response();
+        }
+    };
+    drop(cfg);
+    if channel.urls.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "no sam_policy_urls configured" })),
+        )
+            .into_response();
+    }
+    let http = reqwest::Client::new();
+    match crate::mmr_client::sam_policy_cache::fetch_archive_json(&http, &channel, &path_and_query)
+        .await
+    {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+/// `GET /sam/policy/archive` — POL-7 list proxy (`?after=&limit=`).
+async fn sam_policy_archive_list(
+    State(s): State<FilamentAppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> axum::response::Response {
+    let after = q.get("after").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    let limit = q
+        .get("limit")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(32)
+        .min(256);
+    sam_policy_archive_proxy(&s, format!("archive?after={after}&limit={limit}")).await
+}
+
+/// `GET /sam/policy/archive/head` — POL-7 head proxy.
+async fn sam_policy_archive_head(State(s): State<FilamentAppState>) -> axum::response::Response {
+    sam_policy_archive_proxy(&s, "archive/head".into()).await
+}
+
+/// `POST /sam/policy/refresh` — fetch + adopt `Π(trusted)` (and grace) from configured URLs.
+async fn sam_policy_refresh(State(s): State<FilamentAppState>) -> axum::response::Response {
+    let cfg = s.config.read().await;
+    let channel = match cfg.sam_policy_channel() {
+        Ok(ch) => ch,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": e })),
+            )
+                .into_response();
+        }
+    };
+    drop(cfg);
+    if !channel.is_active() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "SAM policy channel is inactive — set sam_policy_issuer_pks (and usually sam_policy_urls)"
+            })),
+        )
+            .into_response();
+    }
+    if channel.urls.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "no sam_policy_urls configured" })),
+        )
+            .into_response();
+    }
+    let trusted = {
+        let client = s.client.read().await;
+        escrow_api::trusted_beacon_epoch(&client)
+    };
+    let http = reqwest::Client::new();
+    let mut store = s.sam_policy.write().await;
+    match crate::mmr_client::sam_policy_cache::refresh_for_trusted_epoch(
+        &http, &mut store, &channel, trusted,
+    )
+    .await
+    {
+        Ok(_gate) => {
+            let status = crate::mmr_client::sam_policy_cache::policy_status_json(
+                &store, &channel, trusted,
+            );
+            (StatusCode::OK, Json(status)).into_response()
+        }
+        Err(crate::mmr_client::sam_policy_cache::SamPolicyCacheError::Entitlement(e)) => (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": e,
+                "state": "entitlement",
+                "pack": channel.pack_id(),
+                "entitlement_configured": channel.entitlement_configured(),
+            })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 async fn escrow_open(
     State(s): State<FilamentAppState>,
+    a: Acct,
     Json(req): Json<escrow_api::OpenEscrowRequest>,
 ) -> axum::response::Response {
-    let store = match escrow_store(&s).await { Ok(st) => st, Err(r) => return r };
-    let wallet = s.wallet.read().await;
-    let client = s.client.read().await;
-    let r = escrow_api::open(&store, &wallet, &client, &req).await;
-    drop(client);
-    drop(wallet);
+    let store = match escrow_store(&a) { Ok(st) => st, Err(r) => return r };
+    let admit = policy_admit_ctx(&s).await;
+    let r = {
+        let wallet = a.wallet.read().await;
+        let client = s.client.read().await;
+        let policy_store = s.sam_policy.read().await;
+        let ctx = admit.as_ref().map(|(ch, e)| {
+            crate::mmr_client::sam_policy_cache::PolicyAdmitCtx {
+                store: &*policy_store,
+                channel: ch,
+                trusted_epoch: *e,
+            }
+        });
+        escrow_api::open(&store, &wallet, &client, &req, ctx.as_ref()).await
+    };
     if let Ok(v) = &r {
         s.notify("INFO", "wallet", "Escrow policy stored",
             &format!("escrow {} — back up the policy before funding", v.record.id), Some("providers"));
         // IPP-WATCH-1: have Keystone push the funding outputs of this escrow.
-        let data_dir = std::path::PathBuf::from(&s.config.read().await.data_dir);
-        register_escrow_watches(&mut *s.client.write().await, &data_dir);
+        register_escrow_watches(&mut *s.client.write().await, &a.dir);
     }
     escrow_reply(r)
 }
@@ -4627,19 +6155,28 @@ async fn escrow_open(
 /// `POST /ipp/open` — open a balance with a provider; stores the escrow with its endpoint and session.
 async fn ipp_open(
     State(s): State<FilamentAppState>,
+    a: Acct,
     Json(req): Json<ipp_api::IppOpenRequest>,
 ) -> axum::response::Response {
-    let store = match escrow_store(&s).await { Ok(st) => st, Err(r) => return r };
+    let store = match escrow_store(&a) { Ok(st) => st, Err(r) => return r };
+    let admit = policy_admit_ctx(&s).await;
     let r = {
-        let wallet = s.wallet.read().await;
+        let wallet = a.wallet.read().await;
         let client = s.client.read().await;
-        ipp_api::open(&store, &wallet, &client, &req).await
+        let policy_store = s.sam_policy.read().await;
+        let ctx = admit.as_ref().map(|(ch, e)| {
+            crate::mmr_client::sam_policy_cache::PolicyAdmitCtx {
+                store: &*policy_store,
+                channel: ch,
+                trusted_epoch: *e,
+            }
+        });
+        ipp_api::open(&store, &wallet, &client, &req, ctx.as_ref()).await
     };
     if let Ok(v) = &r {
         s.notify("INFO", "wallet", "Balance opened with provider",
             &format!("escrow {} — fund {} (policy hash), then tell the provider", v.record.id, v.record.policy_hash_hex), Some("providers"));
-        let data_dir = std::path::PathBuf::from(&s.config.read().await.data_dir);
-        register_escrow_watches(&mut *s.client.write().await, &data_dir);
+        register_escrow_watches(&mut *s.client.write().await, &a.dir);
     }
     escrow_reply(r)
 }
@@ -4647,22 +6184,24 @@ async fn ipp_open(
 /// `POST /ipp/escrow/{id}/funding` — tell the provider the funding is in a block.
 async fn ipp_funding(
     State(s): State<FilamentAppState>,
+    a: Acct,
     Path(id): Path<String>,
     Json(req): Json<ipp_api::IppFundingRequest>,
 ) -> axum::response::Response {
-    let store = match escrow_store(&s).await { Ok(st) => st, Err(r) => return r };
-    let wallet = s.wallet.read().await;
+    let store = match escrow_store(&a) { Ok(st) => st, Err(r) => return r };
+    let wallet = a.wallet.read().await;
     escrow_reply(ipp_api::funding(&wallet, &store, &id, &req).await)
 }
 
 /// `POST /ipp/escrow/{id}/pay` — sign the payer's half, hand it to the provider, return the commitment.
 async fn ipp_pay(
     State(s): State<FilamentAppState>,
+    a: Acct,
     Path(id): Path<String>,
     Json(req): Json<ipp_api::IppPayRequest>,
 ) -> axum::response::Response {
-    let store = match escrow_store(&s).await { Ok(st) => st, Err(r) => return r };
-    let wallet = s.wallet.read().await;
+    let store = match escrow_store(&a) { Ok(st) => st, Err(r) => return r };
+    let wallet = a.wallet.read().await;
     let client = s.client.read().await;
     let r = ipp_api::pay(&store, &wallet, &client, &id, &req).await;
     if let Ok(v) = &r {
@@ -4672,57 +6211,204 @@ async fn ipp_pay(
     escrow_reply(r)
 }
 
-/// `POST /ipp/delivery-confirm` — merchant: confirm delivery; the provider completes and broadcasts.
+/// `POST /ipp/delivery-confirm` — merchant: confirm delivery of a payment in the merchant inbox;
+/// the provider completes and broadcasts, and the row records its txid.
 async fn ipp_delivery_confirm(
     State(s): State<FilamentAppState>,
+    a: Acct,
     Json(req): Json<ipp_api::IppDeliveryRequest>,
 ) -> axum::response::Response {
-    let wallet = s.wallet.read().await;
-    escrow_reply(ipp_api::delivery_confirm(&wallet, &req).await)
+    let dir = a.dir.clone();
+    let wallet = a.wallet.read().await;
+    let client = s.client.read().await;
+    escrow_reply(ipp_api::delivery_confirm_recorded(&wallet, &client, &req, &dir).await)
+}
+
+/// `GET /ipp/merchant/inbox` — list verified merchant commitments (local store).
+async fn ipp_merchant_inbox(
+    State(s): State<FilamentAppState>,
+    a: Acct,) -> axum::response::Response {
+    match crate::mmr_client::merchant_inbox::MerchantInboxStore::open(&a.dir) {
+        Ok(store) => match store.list() {
+            Ok(rows) => (StatusCode::OK, Json(json!(rows))).into_response(),
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e.to_string() })),
+            )
+                .into_response(),
+        },
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+/// `GET /ipp/merchant/agreements` — list Accept & settlement rows.
+async fn ipp_merchant_agreements_list(
+    State(s): State<FilamentAppState>,
+    a: Acct,) -> axum::response::Response {
+    match crate::mmr_client::merchant_agreements::MerchantAgreementStore::open(&a.dir) {
+        Ok(store) => match store.list() {
+            Ok(rows) => (StatusCode::OK, Json(json!(rows))).into_response(),
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e.to_string() })),
+            )
+                .into_response(),
+        },
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+/// `PUT /ipp/merchant/agreements` — upsert one agreement.
+async fn ipp_merchant_agreements_put(
+    State(s): State<FilamentAppState>,
+    a: Acct,
+    Json(body): Json<crate::mmr_client::merchant_agreements::MerchantAgreementUpsert>,
+) -> axum::response::Response {
+    match crate::mmr_client::merchant_agreements::MerchantAgreementStore::open(&a.dir) {
+        Ok(store) => match store.upsert(body) {
+            Ok(row) => (StatusCode::OK, Json(json!(row))).into_response(),
+            Err(crate::mmr_client::merchant_agreements::MerchantAgreementError::BadRequest(msg)) => {
+                (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response()
+            }
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e.to_string() })),
+            )
+                .into_response(),
+        },
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+/// `DELETE /ipp/merchant/agreements/{id}`
+async fn ipp_merchant_agreements_delete(
+    State(s): State<FilamentAppState>,
+    a: Acct,
+    Path(id): Path<String>,
+) -> axum::response::Response {
+    match crate::mmr_client::merchant_agreements::MerchantAgreementStore::open(&a.dir) {
+        Ok(store) => match store.delete(&id) {
+            Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))).into_response(),
+            Err(crate::mmr_client::merchant_agreements::MerchantAgreementError::NotFound) => {
+                (StatusCode::NOT_FOUND, Json(json!({ "error": "agreement not found" }))).into_response()
+            }
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e.to_string() })),
+            )
+                .into_response(),
+        },
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+/// `POST /ipp/escrow/{id}/dispute` — payer: open a dispute before the window ends.
+async fn ipp_dispute(
+    State(s): State<FilamentAppState>,
+    a: Acct,
+    Path(id): Path<String>,
+    Json(req): Json<ipp_api::IppDisputeRequest>,
+) -> axum::response::Response {
+    let store = match escrow_store(&a) { Ok(st) => st, Err(r) => return r };
+    let r = {
+        let wallet = a.wallet.read().await;
+        let client = s.client.read().await;
+        ipp_api::dispute(&wallet, &store, &client, &id, &req).await
+    };
+    if let Ok(v) = &r {
+        s.notify("INFO", "wallet", "Dispute opened",
+            &format!("payment {} — case {}; the provider holds it", v.payment_request_id, v.case_ref), Some("providers"));
+    }
+    escrow_reply(r)
+}
+
+/// `GET /ipp/escrow/{id}/offer/{request_id}` — payer: the offer to hand the merchant again.
+async fn ipp_offer(
+    State(s): State<FilamentAppState>,
+    a: Acct,
+    Path((id, request_id)): Path<(String, String)>,
+) -> axum::response::Response {
+    let store = match escrow_store(&a) { Ok(st) => st, Err(r) => return r };
+    escrow_reply(ipp_api::offer(&store, &id, &request_id))
+}
+
+/// `POST /ipp/merchant-check` — merchant: check a payer's offer through this wallet's nodes.
+/// The provider key must be accepted under Accept & settlement (or the request asks for a
+/// one-off unlisted check); a passed check lands in the local merchant inbox.
+async fn ipp_merchant_check(
+    State(s): State<FilamentAppState>,
+    a: Acct,
+    Json(req): Json<ipp_api::MerchantCheckRequest>,
+) -> axum::response::Response {
+    let dir = a.dir.clone();
+    let wallet = a.wallet.read().await;
+    let client = s.client.read().await;
+    escrow_reply(ipp_api::merchant_check_recorded(&wallet, &client, &req, &dir).await)
 }
 
 async fn escrow_outpoint_add(
     State(s): State<FilamentAppState>,
+    a: Acct,
     Path(id): Path<String>,
     Json(o): Json<EscrowOutpoint>,
 ) -> axum::response::Response {
-    let store = match escrow_store(&s).await { Ok(st) => st, Err(r) => return r };
+    let store = match escrow_store(&a) { Ok(st) => st, Err(r) => return r };
     escrow_reply(escrow_api::add_outpoint(&store, &id, o))
 }
 
 async fn escrow_outpoint_remove(
     State(s): State<FilamentAppState>,
+    a: Acct,
     Path((id, height, idx)): Path<(String, u32, u16)>,
 ) -> axum::response::Response {
-    let store = match escrow_store(&s).await { Ok(st) => st, Err(r) => return r };
+    let store = match escrow_store(&a) { Ok(st) => st, Err(r) => return r };
     escrow_reply(escrow_api::remove_outpoint(&store, &id, height, idx))
 }
 
-async fn escrow_backup_export(State(s): State<FilamentAppState>) -> axum::response::Response {
-    let store = match escrow_store(&s).await { Ok(st) => st, Err(r) => return r };
+async fn escrow_backup_export(
+    State(s): State<FilamentAppState>,
+    a: Acct,) -> axum::response::Response {
+    let store = match escrow_store(&a) { Ok(st) => st, Err(r) => return r };
     escrow_reply(escrow_api::export_backup(&store))
 }
 
 async fn escrow_backup_import(
     State(s): State<FilamentAppState>,
+    a: Acct,
     Json(backup): Json<Value>,
 ) -> axum::response::Response {
-    let store = match escrow_store(&s).await { Ok(st) => st, Err(r) => return r };
+    let store = match escrow_store(&a) { Ok(st) => st, Err(r) => return r };
     let r = escrow_api::import_backup(&store, &backup).map(|added| json!({ "added": added }));
     if r.is_ok() {
-        let data_dir = std::path::PathBuf::from(&s.config.read().await.data_dir);
-        register_escrow_watches(&mut *s.client.write().await, &data_dir);
+        register_escrow_watches(&mut *s.client.write().await, &a.dir);
     }
     escrow_reply(r)
 }
 
 async fn escrow_pay(
     State(s): State<FilamentAppState>,
+    a: Acct,
     Path(id): Path<String>,
     Json(req): Json<escrow_api::PayRequest>,
 ) -> axum::response::Response {
-    let store = match escrow_store(&s).await { Ok(st) => st, Err(r) => return r };
-    let wallet = s.wallet.read().await;
+    let store = match escrow_store(&a) { Ok(st) => st, Err(r) => return r };
+    let wallet = a.wallet.read().await;
     let client = s.client.read().await;
     let r = escrow_api::pay(&store, &wallet, &client, &id, &req).await;
     if let Ok(v) = &r {
@@ -4734,12 +6420,13 @@ async fn escrow_pay(
 
 async fn escrow_recover(
     State(s): State<FilamentAppState>,
+    a: Acct,
     Path(id): Path<String>,
     Json(req): Json<escrow_api::RecoverRequest>,
 ) -> axum::response::Response {
-    let store = match escrow_store(&s).await { Ok(st) => st, Err(r) => return r };
+    let store = match escrow_store(&a) { Ok(st) => st, Err(r) => return r };
     let built = {
-        let wallet = s.wallet.read().await;
+        let wallet = a.wallet.read().await;
         let client = s.client.read().await;
         escrow_api::recover(&store, &wallet, &client, &id, &req).await
     };
@@ -4822,13 +6509,96 @@ async fn f2f_send(
         Err(_) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid payload_hex" }))).into_response(),
     };
 
-    let encrypted = match crate::mmr_client::f2f_crypto::f2f_encrypt(&recip_pk, &plaintext) {
-        Ok(b) => b,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
-    };
+    match encrypt_and_relay_f2f(&s, to_bytes, &recip_pk, &plaintext).await {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response(),
+    }
+}
 
-    s.client.read().await.send_relay_message(to_bytes, encrypted);
-    Json(json!({ "ok": true })).into_response()
+#[derive(Deserialize)]
+struct PaymentProofBody {
+    /// Merchant address (32-byte hex) — F2F relay recipient.
+    to: String,
+    /// Merchant F2F public key (33-byte hex), from the invoice URI `f2f=` param.
+    recipient_pubkey: String,
+    /// Invoice id: base64url (22 chars) or 32 hex chars.
+    invoice_id: String,
+    /// Paying transaction id (64 hex).
+    txid: String,
+    height_hint: u32,
+    idx_hint: u16,
+}
+
+/// Encrypt `plaintext` to `recip_pk` and hand it to Keystone's F2F relay for `to`.
+async fn encrypt_and_relay_f2f(
+    s: &FilamentAppState,
+    to: [u8; 32],
+    recip_pk: &[u8; 33],
+    plaintext: &[u8],
+) -> Result<(), String> {
+    let encrypted = crate::mmr_client::f2f_crypto::f2f_encrypt(recip_pk, plaintext)
+        .map_err(|e| e.to_string())?;
+    s.client.read().await.send_relay_message(to, encrypted);
+    Ok(())
+}
+
+fn parse_invoice_id_bytes(s: &str) -> Result<[u8; 16], String> {
+    // Hex first and by exact length: `base64url_decode16` reads only the first 22 characters and every hex digit is a
+    // valid base64url character, so trying base64url first turned any 32-hex id into a different, wrong id.
+    if s.len() == 32 && s.bytes().all(|c| c.is_ascii_hexdigit()) {
+        let mut out = [0u8; 16];
+        for (i, chunk) in s.as_bytes().chunks(2).enumerate() {
+            let hi = (chunk[0] as char).to_digit(16).ok_or("bad hex")? as u8;
+            let lo = (chunk[1] as char).to_digit(16).ok_or("bad hex")? as u8;
+            out[i] = (hi << 4) | lo;
+        }
+        return Ok(out);
+    }
+    // base64url of 16 bytes is exactly 22 characters (a padded form adds `==`); anything else is not an id.
+    let t = s.trim_end_matches('=');
+    if t.len() == 22 {
+        if let Ok(b) = base64url_decode16(t) {
+            return Ok(b);
+        }
+    }
+    Err("invalid invoice_id (want base64url or 32 hex)".into())
+}
+
+/// `POST /f2f/payment-proof` — build a hint-only `PaymentProof` and relay it to the merchant
+/// (A6.3 / Path-2 residual). The merchant stamps the invoice via the inbox path; a partition
+/// referee records the payment. The MMR proof field is left empty (relay size limit).
+async fn f2f_payment_proof(
+    State(s): State<FilamentAppState>,
+    Json(body): Json<PaymentProofBody>,
+) -> axum::response::Response {
+    let to: [u8; 32] = match decode_hex32(&body.to) {
+        Ok(b) => b,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))).into_response(),
+    };
+    let recip_pk = match decode_hex33(&body.recipient_pubkey) {
+        Ok(b) => b,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))).into_response(),
+    };
+    let invoice_id = match parse_invoice_id_bytes(&body.invoice_id) {
+        Ok(b) => b,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    };
+    let txid = match decode_hex32(&body.txid) {
+        Ok(b) => b,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))).into_response(),
+    };
+    let proof = crate::mmr_client::f2f::payment_proof_hints(invoice_id, txid, body.height_hint, body.idx_hint);
+    let plaintext = crate::mmr_client::f2f::f2f_encode(&crate::mmr_client::f2f::F2fMessage::PaymentProof(proof.clone()));
+    match encrypt_and_relay_f2f(&s, to, &recip_pk, &plaintext).await {
+        Ok(()) => (StatusCode::OK, Json(json!({
+            "ok": true,
+            "msg_id": hex::encode(proof.msg_id),
+            "invoice_id": base64url_encode16(&proof.invoice_id),
+            "height_hint": proof.height_hint,
+            "idx_hint": proof.idx_hint,
+        }))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response(),
+    }
 }
 
 // ── Background task ───────────────────────────────────────────────────────────
@@ -5488,14 +7258,26 @@ pub async fn start_server(
         .route("/ipp/escrow/{id}/funding", post(ipp_funding))
         .route("/ipp/escrow/{id}/pay",     post(ipp_pay))
         .route("/ipp/delivery-confirm",    post(ipp_delivery_confirm))
+        .route("/ipp/escrow/{id}/dispute", post(ipp_dispute))
+        .route("/ipp/escrow/{id}/offer/{request_id}", get(ipp_offer))
+        .route("/ipp/merchant-check",      post(ipp_merchant_check))
+        .route("/ipp/merchant/inbox",      get(ipp_merchant_inbox))
+        .route("/ipp/merchant/agreements", get(ipp_merchant_agreements_list).put(ipp_merchant_agreements_put))
+        .route("/ipp/merchant/agreements/{id}", delete(ipp_merchant_agreements_delete))
         .route("/escrow/backup",           get(escrow_backup_export).post(escrow_backup_import))
         .route("/escrow/{id}/outpoints",   post(escrow_outpoint_add))
         .route("/escrow/{id}/outpoints/{height}/{idx}", delete(escrow_outpoint_remove))
         .route("/escrow/{id}/pay",         post(escrow_pay))
         .route("/escrow/{id}/recover",     post(escrow_recover))
+        .route("/sam/policy",              get(sam_policy_status))
+        .route("/sam/policy/refresh",      post(sam_policy_refresh))
+        .route("/sam/policy/archive",      get(sam_policy_archive_list))
+        .route("/sam/policy/archive/head", get(sam_policy_archive_head))
+        .merge(sam_publish_routes())
         .route("/f2f/pubkey",              get(f2f_pubkey))
         .route("/f2f/messages",            get(f2f_messages))
         .route("/f2f/send",                post(f2f_send))
+        .route("/f2f/payment-proof",       post(f2f_payment_proof))
         .with_state(state);
     // Every route: refuse web pages that are not allowed to use this wallet.
     let app = local_access::protect(app, local_access::LocalAccessPolicy::from_env());
@@ -5785,6 +7567,12 @@ mod invoice_json_tests {
 #[cfg(test)]
 mod escrow_route_tests {
     use super::*;
+
+    async fn acct(s: &FilamentAppState, id: Option<&str>) -> Acct {
+        let wallet = s.accounts.read().await.wallet(id).unwrap();
+        let data_dir = std::path::PathBuf::from(&s.config.read().await.data_dir);
+        Acct { wallet, dir: crate::wallet::accounts::account_data_dir(&data_dir, id).unwrap() }
+    }
     use bitcoin::secp256k1::{Keypair, Secp256k1, SecretKey};
     use network_common::common::proofs::types::{BeaconBlockData, BlockData};
 
@@ -5832,10 +7620,12 @@ mod escrow_route_tests {
     fn open_req(h: u32) -> escrow_api::OpenEscrowRequest {
         escrow_api::OpenEscrowRequest {
             provider_pk_hex: xonly(&SecretKey::from_slice(&[0x62; 32]).unwrap()),
+            provider_slot_id: None,
             unlock_height: h,
             shard_id: None,
             provider_label: "Northwind Pay".into(),
             min_lead_blocks: None,
+            bypass_sam_policy: false,
         }
     }
 
@@ -5845,19 +7635,19 @@ mod escrow_route_tests {
         let s = state(dir.path(), true).await;
 
         // H too close to the verified tip (0 + 144 lead) is refused.
-        let (code, _) = body(escrow_open(State(s.clone()), Json(open_req(100))).await).await;
+        let (code, _) = body(escrow_open(State(s.clone()), acct(&s, None).await, Json(open_req(100))).await).await;
         assert_eq!(code, StatusCode::BAD_REQUEST);
 
-        let (code, v) = body(escrow_open(State(s.clone()), Json(open_req(500))).await).await;
+        let (code, v) = body(escrow_open(State(s.clone()), acct(&s, None).await, Json(open_req(500))).await).await;
         assert_eq!(code, StatusCode::OK, "{v}");
         assert_eq!(v["state"], "empty");
         assert_eq!(v["backed_up"], false);
         let id = v["id"].as_str().unwrap().to_string();
 
         let o = EscrowOutpoint { height: 3, output_idx: 1, value_atoms: 10_000 };
-        let (code, _) = body(escrow_outpoint_add(State(s.clone()), Path(id.clone()), Json(o)).await).await;
+        let (code, _) = body(escrow_outpoint_add(State(s.clone()), acct(&s, None).await, Path(id.clone()), Json(o)).await).await;
         assert_eq!(code, StatusCode::OK);
-        let (_, list) = body(escrow_list(State(s.clone())).await).await;
+        let (_, list) = body(escrow_list(State(s.clone()), acct(&s, None).await).await).await;
         assert_eq!(list[0]["state"], "open");
         assert_eq!(list[0]["value_atoms"], 10_000);
 
@@ -5868,7 +7658,7 @@ mod escrow_route_tests {
             outpoints: None,
             min_blocks_left: None,
         };
-        let (code, v) = body(escrow_pay(State(s.clone()), Path(id.clone()), Json(pay)).await).await;
+        let (code, v) = body(escrow_pay(State(s.clone()), acct(&s, None).await, Path(id.clone()), Json(pay)).await).await;
         assert_eq!(code, StatusCode::OK, "{v}");
         assert_eq!(v["payer_sigs_hex"].as_array().unwrap().len(), 1);
         assert_eq!(v["change_atoms"], 5_800);
@@ -5880,26 +7670,26 @@ mod escrow_route_tests {
 
         // Recovery before H is refused by the wallet.
         let rec = escrow_api::RecoverRequest { to_hex: None, fee_atoms: 100, outpoints: None, broadcast: false };
-        let (code, _) = body(escrow_recover(State(s.clone()), Path(id.clone()), Json(rec)).await).await;
+        let (code, _) = body(escrow_recover(State(s.clone()), acct(&s, None).await, Path(id.clone()), Json(rec)).await).await;
         assert_eq!(code, StatusCode::BAD_REQUEST);
 
         // Backup export marks it backed up; import into a fresh wallet restores it.
-        let (code, backup) = body(escrow_backup_export(State(s.clone())).await).await;
+        let (code, backup) = body(escrow_backup_export(State(s.clone()), acct(&s, None).await).await).await;
         assert_eq!(code, StatusCode::OK);
-        let (_, list) = body(escrow_list(State(s.clone())).await).await;
+        let (_, list) = body(escrow_list(State(s.clone()), acct(&s, None).await).await).await;
         assert_eq!(list[0]["backed_up"], true);
         let other = tempfile::tempdir().unwrap();
         let s2 = state(other.path(), true).await;
-        let (code, v) = body(escrow_backup_import(State(s2.clone()), Json(backup)).await).await;
+        let (code, v) = body(escrow_backup_import(State(s2.clone()), acct(&s2, None).await, Json(backup)).await).await;
         assert_eq!(code, StatusCode::OK);
         assert_eq!(v["added"], 1);
 
         let (code, _) = body(
-            escrow_outpoint_remove(State(s.clone()), Path((id.clone(), 3, 1))).await,
+            escrow_outpoint_remove(State(s.clone()), acct(&s, None).await, Path((id.clone(), 3, 1))).await,
         )
         .await;
         assert_eq!(code, StatusCode::OK);
-        let (code, _) = body(escrow_outpoint_remove(State(s), Path(("nope".into(), 3, 1))).await).await;
+        let (code, _) = body(escrow_outpoint_remove(State(s.clone()), acct(&s, None).await, Path(("nope".into(), 3, 1))).await).await;
         assert_eq!(code, StatusCode::NOT_FOUND);
     }
 
@@ -5907,9 +7697,96 @@ mod escrow_route_tests {
     async fn watch_only_wallet_cannot_open() {
         let dir = tempfile::tempdir().unwrap();
         let s = state(dir.path(), false).await;
-        let (code, v) = body(escrow_open(State(s), Json(open_req(500))).await).await;
+        let (code, v) = body(escrow_open(State(s.clone()), acct(&s, None).await, Json(open_req(500))).await).await;
         assert_eq!(code, StatusCode::BAD_REQUEST);
         assert!(v["error"].as_str().unwrap().contains("signing key"));
+    }
+
+    /// FIL-ACCOUNTS-1: `?account=` selects the wallet and a separate payment-data folder.
+    #[tokio::test]
+    async fn payment_routes_follow_the_selected_account() {
+        use axum::extract::FromRequestParts;
+        let dir = tempfile::tempdir().unwrap();
+        let s = state(dir.path(), true).await;
+        let bob_addr = xonly(&SecretKey::from_slice(&[0x63; 32]).unwrap());
+        let bob = s.accounts.write().await.add_watch("Bob", &bob_addr).await.unwrap();
+
+        let parts = |uri: &str| axum::http::Request::builder().uri(uri).body(()).unwrap().into_parts().0;
+        let sel = Acct::from_request_parts(&mut parts(&format!("/escrow?account={}", bob.id)), &s).await.ok().unwrap();
+        assert_eq!(sel.dir, dir.path().join("account_data").join(&bob.id));
+        assert_eq!(sel.wallet.read().await.address(), bob_addr);
+        let main = Acct::from_request_parts(&mut parts("/escrow"), &s).await.ok().unwrap();
+        assert_eq!(main.dir, dir.path());
+        let unknown = Acct::from_request_parts(&mut parts("/escrow?account=acct-none"), &s).await.err().unwrap();
+        assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+
+        let upsert: crate::mmr_client::merchant_agreements::MerchantAgreementUpsert =
+            serde_json::from_value(json!({ "provider_pk_hex": "ab".repeat(32), "accept": true })).unwrap();
+        let (code, _) = body(ipp_merchant_agreements_put(State(s.clone()), sel, Json(upsert)).await).await;
+        assert_eq!(code, StatusCode::OK);
+        let (_, on_main) = body(ipp_merchant_agreements_list(State(s.clone()), main).await).await;
+        assert_eq!(on_main, json!([]), "Bob's agreement is not main's");
+        let (_, on_bob) = body(ipp_merchant_agreements_list(State(s.clone()), acct(&s, Some(&bob.id)).await).await).await;
+        assert_eq!(on_bob.as_array().unwrap().len(), 1);
+
+        // Removing the account keeps its payment data (escrow policies are needed to recover funds).
+        s.accounts.write().await.remove(&bob.id).unwrap();
+        assert!(dir.path().join("account_data").join(&bob.id).join("merchant_agreements.json").exists());
+    }
+
+    /// Merchant inbox v0 routes: empty inbox, agreements CRUD, and the Accept gate on check.
+    #[tokio::test]
+    async fn merchant_inbox_and_agreement_routes() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = state(dir.path(), true).await;
+        let provider_pk = xonly(&SecretKey::from_slice(&[0x62; 32]).unwrap());
+
+        let (code, v) = body(ipp_merchant_inbox(State(s.clone()), acct(&s, None).await).await).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(v, json!([]));
+        let (_, v) = body(ipp_merchant_agreements_list(State(s.clone()), acct(&s, None).await).await).await;
+        assert_eq!(v, json!([]));
+
+        let check: ipp_api::MerchantCheckRequest = serde_json::from_value(json!({
+            "offer": {
+                "version": 1, "provider_url": "https://p.example", "shard_id": null,
+                "sender_pk_hex": "cd".repeat(32), "provider_pk_hex": provider_pk.clone(), "unlock_height": 900,
+                "commitment": { "type": <network_common::ipp::Commitment as network_common::ipp::IppMessage>::TYPE, "body": "{}", "signer_pk_hex": provider_pk.clone(), "sig_hex": "00".repeat(64) },
+            },
+            "provider_pk_hex": provider_pk.clone(),
+        }))
+        .unwrap();
+        let (code, v) = body(ipp_merchant_check(State(s.clone()), acct(&s, None).await, Json(check.clone())).await).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        assert!(v["error"].as_str().unwrap().contains("Accept"), "{v}");
+
+        let put = |label: &str, accept: bool| -> crate::mmr_client::merchant_agreements::MerchantAgreementUpsert {
+            serde_json::from_value(json!({ "provider_pk_hex": provider_pk.clone(), "label": label, "accept": accept })).unwrap()
+        };
+        let (code, row) = body(ipp_merchant_agreements_put(State(s.clone()), acct(&s, None).await, Json(put("P", false))).await).await;
+        assert_eq!(code, StatusCode::OK, "{row}");
+        let id = row["id"].as_str().unwrap().to_string();
+        let (code, _) = body(ipp_merchant_check(State(s.clone()), acct(&s, None).await, Json(check.clone())).await).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "accept: false is not accepted");
+
+        let (_, row) = body(ipp_merchant_agreements_put(State(s.clone()), acct(&s, None).await, Json(put("P2", true))).await).await;
+        assert_eq!(row["id"], id.as_str(), "same key updates in place");
+        // Accepted: the check runs and fails at the signature; a failed check stores nothing.
+        let (code, v) = body(ipp_merchant_check(State(s.clone()), acct(&s, None).await, Json(check)).await).await;
+        assert_eq!(code, StatusCode::OK, "{v}");
+        assert_eq!(v["ok"], false);
+        let (_, v) = body(ipp_merchant_inbox(State(s.clone()), acct(&s, None).await).await).await;
+        assert_eq!(v, json!([]));
+
+        let bad: crate::mmr_client::merchant_agreements::MerchantAgreementUpsert =
+            serde_json::from_value(json!({ "provider_pk_hex": "zz" })).unwrap();
+        let (code, _) = body(ipp_merchant_agreements_put(State(s.clone()), acct(&s, None).await, Json(bad)).await).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+
+        let (code, _) = body(ipp_merchant_agreements_delete(State(s.clone()), acct(&s, None).await, Path(id.clone())).await).await;
+        assert_eq!(code, StatusCode::OK);
+        let (code, _) = body(ipp_merchant_agreements_delete(State(s.clone()), acct(&s, None).await, Path(id)).await).await;
+        assert_eq!(code, StatusCode::NOT_FOUND);
     }
 
     /// IPP-MSG-1 routes: refusals that happen before any provider round trip.
@@ -5925,7 +7802,7 @@ mod escrow_route_tests {
             provider_pk_hex: provider_pk.clone(),
             payment_request_id: "r1".into(),
         };
-        let (code, v) = body(ipp_delivery_confirm(State(s), Json(req)).await).await;
+        let (code, v) = body(ipp_delivery_confirm(State(s.clone()), acct(&s, None).await, Json(req)).await).await;
         assert_eq!(code, StatusCode::BAD_REQUEST);
         assert!(v["error"].as_str().unwrap().contains("signing key"), "{v}");
 
@@ -5933,19 +7810,29 @@ mod escrow_route_tests {
         let s = state(dir.path(), true).await;
         let req = ipp_api::IppDeliveryRequest {
             provider_url: "http://provider.example".into(),
-            provider_pk_hex: provider_pk,
+            provider_pk_hex: provider_pk.clone(),
             payment_request_id: "r1".into(),
         };
-        let (code, v) = body(ipp_delivery_confirm(State(s.clone()), Json(req)).await).await;
+        let (code, v) = body(ipp_delivery_confirm(State(s.clone()), acct(&s, None).await, Json(req)).await).await;
         assert_eq!(code, StatusCode::BAD_REQUEST);
         assert!(v["error"].as_str().unwrap().contains("https"), "{v}");
 
+        // A payment that never passed a merchant check here is not confirmed blind.
+        let req = ipp_api::IppDeliveryRequest {
+            provider_url: "http://127.0.0.1:1".into(),
+            provider_pk_hex: provider_pk.clone(),
+            payment_request_id: "r1".into(),
+        };
+        let (code, v) = body(ipp_delivery_confirm(State(s.clone()), acct(&s, None).await, Json(req)).await).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        assert!(v["error"].as_str().unwrap().contains("merchant check"), "{v}");
+
         // An escrow with no provider session cannot be reported to a provider.
-        let (code, v) = body(escrow_open(State(s.clone()), Json(open_req(500))).await).await;
+        let (code, v) = body(escrow_open(State(s.clone()), acct(&s, None).await, Json(open_req(500))).await).await;
         assert_eq!(code, StatusCode::OK, "{v}");
         let id = v["id"].as_str().unwrap().to_string();
         let notice = ipp_api::IppFundingRequest { funding_txid_hex: hex::encode([9u8; 32]) };
-        let (code, v) = body(ipp_funding(State(s), Path(id), Json(notice)).await).await;
+        let (code, v) = body(ipp_funding(State(s.clone()), acct(&s, None).await, Path(id), Json(notice)).await).await;
         assert_eq!(code, StatusCode::BAD_REQUEST);
         assert!(v["error"].as_str().unwrap().contains("not opened through a provider"), "{v}");
     }
@@ -6472,5 +8359,484 @@ mod w8_pending_watch_tests {
         for _ in 0..(3 * MISSING_TICKS_BEFORE_LEFT_BLOCK) {
             assert_eq!(see(&mut w, None), WatchAction::Quiet);
         }
+    }
+}
+
+#[cfg(test)]
+mod sam_owner_http_tests {
+    use super::*;
+    use crate::mmr_client::filament_wallet::UtxoEntry;
+    use axum::routing::get;
+    use bitcoin::secp256k1::{Keypair, Secp256k1, SecretKey};
+    use network_common::common::proofs::types::{BeaconBlockData, BlockData};
+    use network_common::common::proofs::SamWorkingSlotResponse;
+
+    async fn serve(app: Router) -> String {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        format!("http://{addr}")
+    }
+
+    /// Fake Keystone: working-slot deposit + accept mempool submits.
+    async fn keystone(deposit: u64) -> String {
+        serve(
+            Router::new()
+                .route(
+                    "/sam/working-slots/{id}",
+                    get(move |Path(id): Path<u16>| async move {
+                        Json(SamWorkingSlotResponse {
+                            slot_id: id,
+                            address_hex: "aa".repeat(32),
+                            owner_hex: "bb".repeat(32),
+                            self_assessed_value_atoms: 1_000,
+                            deposit_atoms: deposit,
+                            changed_in_epoch: 0,
+                        })
+                    }),
+                )
+                .route(
+                    "/mempool/submit/beacon",
+                    axum::routing::post(|| async {
+                        (StatusCode::OK, Json(json!({ "status": "accepted" })))
+                    }),
+                ),
+        )
+        .await
+    }
+
+    async fn rig(deposit: u64) -> (String, FilamentAppState, tempfile::TempDir) {
+        let ks = keystone(deposit).await;
+        let mut client = MultiChainClient::new(Box::new(crate::mmr_client::storage::InMemoryStorage::new()));
+        client
+            .init_beacon_chain(BlockData::Beacon(BeaconBlockData {
+                height: 0,
+                block_hash: Default::default(),
+                prev_mmr_root: Default::default(),
+                current_mmr_root: Default::default(),
+                version: 1,
+                delta: 0,
+                difficulty: 1,
+                bits: 0x1d10_0000,
+                nonce: 0,
+                tx_merkle_root: [0u8; 32],
+                merged_mining_root: [0u8; 32],
+            }))
+            .await
+            .unwrap();
+        let key = SecretKey::from_slice(&[0x71; 32]).unwrap();
+        let owner = hex::encode(
+            Keypair::from_secret_key(&Secp256k1::new(), &key)
+                .x_only_public_key()
+                .0
+                .serialize(),
+        );
+        let mut wallet = FilamentWallet::new(owner, None);
+        wallet.set_signing_key(key);
+        wallet.set_keystone_endpoints(vec![ks]);
+        wallet.set_utxos(vec![UtxoEntry {
+            height: 10,
+            output_idx: 0,
+            value: 2.0,
+            confirmations: 3,
+            coinbase: false,
+            shard_id: 0,
+            beacon: true,
+        }]);
+        let dir = tempfile::tempdir().unwrap();
+        let config = FilamentNodeConfig {
+            data_dir: dir.path().to_string_lossy().into_owned(),
+            dns_seeds: Vec::new(),
+            ..FilamentNodeConfig::default()
+        };
+        let state = FilamentAppState::new(client, wallet, config);
+        let base = serve(
+            wallet_account_routes()
+                .merge(sam_publish_routes())
+                .with_state(state.clone()),
+        )
+        .await;
+        (base, state, dir)
+    }
+
+    async fn post(base: &str, path: &str, body: Value) -> (u16, Value) {
+        let r = reqwest::Client::new()
+            .post(format!("{base}{path}"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        let status = r.status().as_u16();
+        let text = r.text().await.unwrap_or_default();
+        let val = serde_json::from_str(&text).unwrap_or_else(|_| json!({ "raw": text }));
+        (status, val)
+    }
+
+    async fn http_get(base: &str, path: &str) -> (u16, Value) {
+        let r = reqwest::get(format!("{base}{path}")).await.unwrap();
+        (r.status().as_u16(), r.json().await.unwrap_or(Value::Null))
+    }
+
+    #[tokio::test]
+    async fn working_slot_proxies_live_deposit() {
+        let (base, _, _dir) = rig(50_000_000).await;
+        let (code, body) = http_get(&base, "/sam/working-slots/4").await;
+        assert_eq!(code, 200, "{body}");
+        assert_eq!(body["slot_id"], 4);
+        assert_eq!(body["deposit_atoms"], 50_000_000);
+    }
+
+    #[tokio::test]
+    async fn reassess_dry_run_signs_over_http() {
+        let (base, _, _dir) = rig(50_000_000).await;
+        let (code, body) = post(
+            &base,
+            "/sam/reassess?dry_run=1",
+            json!({
+                "slot_id": 4,
+                "self_assessed_value_atoms": 7_000,
+                "address_hex": "",
+                "fee_atoms": 1_000,
+            }),
+        )
+        .await;
+        assert_eq!(code, 200, "{body}");
+        assert_eq!(body["op"], "reassess");
+        assert_eq!(body["dry_run"], true);
+        assert_eq!(body["status"], "signed");
+        assert!(body["tx_hex"].as_str().unwrap().len() > 20);
+    }
+
+    #[tokio::test]
+    async fn release_resolves_refund_from_live_deposit() {
+        let (base, _, _dir) = rig(50_000_000).await;
+        let (code, body) = post(
+            &base,
+            "/sam/release?dry_run=1",
+            json!({ "slot_id": 4, "fee_atoms": 1_000 }),
+        )
+        .await;
+        assert_eq!(code, 200, "{body}");
+        assert_eq!(body["op"], "release");
+        assert_eq!(body["refund_atoms"], 50_000_000);
+        assert_eq!(body["dry_run"], true);
+
+        let (code, bad) = post(
+            &base,
+            "/sam/release?dry_run=1",
+            json!({ "slot_id": 4, "refund_atoms": 1, "fee_atoms": 1_000 }),
+        )
+        .await;
+        assert_eq!(code, 400, "{bad}");
+        assert!(
+            bad["error"].as_str().unwrap().contains("does not match the live deposit"),
+            "{bad}"
+        );
+    }
+
+    #[tokio::test]
+    async fn set_meta_dry_run_signs_over_http() {
+        let (base, _, _dir) = rig(50_000_000).await;
+        let (code, body) = post(
+            &base,
+            "/sam/set-meta?dry_run=1",
+            json!({
+                "slot_id": 4,
+                "endpoint": "https://provider.example/sam",
+                "terms_hash_hex": hex::encode([9u8; 32]),
+                "schemes": [0],
+                "label": "demo",
+                "fee_atoms": 1_000,
+            }),
+        )
+        .await;
+        assert_eq!(code, 200, "{body}");
+        assert_eq!(body["slot_id"], 4);
+        assert_eq!(body["dry_run"], true);
+        assert_eq!(body["status"], "signed");
+        assert_eq!(body["cleared"], false);
+        assert!(body["tx_hex"].as_str().unwrap().len() > 20);
+        assert_ne!(body["meta_hash_hex"].as_str().unwrap(), hex::encode([0u8; 32]));
+    }
+
+    #[tokio::test]
+    async fn rent_dry_run_locks_deposit_over_http() {
+        let (base, _, _dir) = rig(50_000_000).await;
+        let (code, body) = post(
+            &base,
+            "/sam/rent?dry_run=1",
+            json!({
+                "slot_id": 4,
+                "deposit_atoms": 25_000_000,
+                "self_assessed_value_atoms": 1_000_000,
+                "fee_atoms": 1_000,
+            }),
+        )
+        .await;
+        assert_eq!(code, 200, "{body}");
+        assert_eq!(body["slot_id"], 4);
+        assert_eq!(body["deposit_atoms"], 25_000_000);
+        assert_eq!(body["dry_run"], true);
+        assert_eq!(body["status"], "signed");
+        assert!(body["tx_hex"].as_str().unwrap().len() > 20);
+    }
+}
+
+#[cfg(test)]
+mod sam12_hint_plan_tests {
+    use super::*;
+    use network_common::transaction::HintChainGeometry;
+
+    const L: u32 = 8;
+    const BEACON: Option<HintChainGeometry> = Some(HintChainGeometry::Beacon);
+
+    /// SAM-12c: plenty of room and no pending change: keep the hint with the normal window, no message.
+    #[test]
+    fn a_quiet_slot_keeps_the_hint_with_the_normal_window() {
+        // Epochs of 4096 (beacon): tip 100 is early in epoch 0, the horizon is epoch 2's start.
+        let p = plan_send_hint(100, 4096, BEACON, true, false);
+        assert_eq!((p.keep, p.expiry_cap, p.notice), (true, Some(244), None));
+    }
+
+    /// Pending change visible: the horizon is the next epoch start; enough room keeps the hint and warns,
+    /// too little room signs without it.
+    #[test]
+    fn a_pending_change_warns_or_falls_back() {
+        let roomy = plan_send_hint(100, 4096, BEACON, true, true);
+        assert!(roomy.keep && roomy.expiry_cap == Some(244));
+        assert!(roomy.notice.as_deref().unwrap().contains("changing"), "{roomy:?}");
+        // 100 blocks before the next epoch start (4096): fewer than the 144-block minimum.
+        let late = plan_send_hint(4000, 4096, BEACON, true, true);
+        assert!(!late.keep && late.expiry_cap.is_none());
+        assert!(late.notice.as_deref().unwrap().contains("full address"), "{late:?}");
+    }
+
+    /// Without a pending change the horizon is two epochs away, so the fallback never fires near an epoch end.
+    #[test]
+    fn a_quiet_slot_never_falls_back_near_an_epoch_end() {
+        let p = plan_send_hint(4090, 4096, BEACON, true, false);
+        assert!(p.keep && p.expiry_cap == Some(4090 + 144));
+    }
+
+    #[test]
+    fn unknown_geometry_or_an_unregistered_slot_pays_without_the_hint() {
+        let a = plan_send_hint(100, L, None, true, false);
+        assert!(!a.keep && a.notice.is_some());
+        let b = plan_send_hint(100, L, BEACON, false, false);
+        assert!(!b.keep && b.notice.as_deref().unwrap().contains("not registered"));
+    }
+
+    /// A shard counts in its own heights: epoch of 8 beacon blocks at calibration 16 is 128 shard blocks.
+    #[test]
+    fn a_shard_uses_its_own_heights() {
+        let geo = Some(HintChainGeometry::Shard { beacon_anchor_height: 0, shard_calibration: 16 });
+        // Tip 130 is in epoch 1 (starts at 128); no pending change: horizon = epoch 3 start = 384; 130 + 144 = 274.
+        let p = plan_send_hint(130, L, geo, true, false);
+        assert_eq!((p.keep, p.expiry_cap), (true, Some(274)));
+        // Pending: horizon = epoch 2 start = 256, only 126 blocks away: fall back.
+        let q = plan_send_hint(130, L, geo, true, true);
+        assert!(!q.keep);
+    }
+}
+
+/// Review fixes for `POST /wallet/send-multi`: the stored-invoice check and the preflight failure shape.
+#[cfg(test)]
+mod multi_send_review_tests {
+    use super::*;
+    use crate::mmr_client::invoice::InvoiceStore;
+
+    const MERCHANT: [u8; 32] = [0x77; 32];
+
+    fn invoice(allowed: &[u16], amount: u64) -> crate::mmr_client::invoice::Invoice {
+        let dir = tempfile::tempdir().unwrap();
+        let store = InvoiceStore::open(dir.path()).unwrap();
+        let id = store.create_with_shards(MERCHANT, amount, 0, allowed, "m", 1_000_000, 1).unwrap();
+        store.load(&id).unwrap()
+    }
+
+    #[test]
+    fn a_matching_multi_shard_invoice_gives_its_own_shard_set() {
+        let inv = invoice(&[1, 0], 1_000);
+        // body names nothing: the invoice's set is used, so the commitment matches the invoice
+        assert_eq!(check_stored_invoice_for_multi_send(&inv, &MERCHANT, 1_000, &[]).unwrap(), vec![0, 1]);
+        // body names the same set, unsorted with a duplicate: still the same set
+        assert_eq!(check_stored_invoice_for_multi_send(&inv, &MERCHANT, 1_000, &[1, 0, 1]).unwrap(), vec![0, 1]);
+    }
+
+    #[test]
+    fn a_different_shard_set_recipient_or_total_is_refused() {
+        let inv = invoice(&[0, 1], 1_000);
+        let (code, msg) = check_stored_invoice_for_multi_send(&inv, &MERCHANT, 1_000, &[0, 2]).unwrap_err();
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        assert!(msg.contains("differ from the invoice's"), "{msg}");
+        assert!(check_stored_invoice_for_multi_send(&inv, &[0x78; 32], 1_000, &[]).is_err());
+        assert!(check_stored_invoice_for_multi_send(&inv, &MERCHANT, 999, &[]).is_err());
+        // a donation invoice (amount 0) takes any total
+        let open = invoice(&[0, 1], 0);
+        assert!(check_stored_invoice_for_multi_send(&open, &MERCHANT, 5, &[]).is_ok());
+    }
+
+    #[test]
+    fn a_single_shard_invoice_is_not_payable_across_shards() {
+        let inv = invoice(&[0], 1_000);
+        let (code, msg) = check_stored_invoice_for_multi_send(&inv, &MERCHANT, 1_000, &[0, 1]).unwrap_err();
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        assert!(msg.contains("one shard only"), "{msg}");
+    }
+
+    #[test]
+    fn an_invoice_with_a_submitted_leg_is_never_paid_a_second_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = InvoiceStore::open(dir.path()).unwrap();
+        let id = store.create_with_shards(MERCHANT, 1_000, 0, &[0, 1], "m", 1_000_000, 1).unwrap();
+        assert!(check_stored_invoice_for_multi_send(&store.load(&id).unwrap(), &MERCHANT, 1_000, &[]).is_ok());
+        store.record_leg_submission(&id, 1, 400, [9u8; 32]).unwrap();
+        let (code, msg) = check_stored_invoice_for_multi_send(&store.load(&id).unwrap(), &MERCHANT, 1_000, &[]).unwrap_err();
+        assert_eq!(code, StatusCode::CONFLICT);
+        assert!(msg.contains("[1]") && msg.contains("twice"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn a_preflight_failure_says_nothing_was_broadcast() {
+        let legs = vec![
+            MultiShardLegPlan { shard_id: 0, amount_atoms: 600 },
+            MultiShardLegPlan { shard_id: 1, amount_atoms: 400 },
+        ];
+        let resp = multi_send_preflight_failure(&legs, 1, "Shard 2 not synced yet".into(), "ab", 1_000, &[0, 1]);
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["broadcast"], false);
+        assert_eq!(v["partial"], false);
+        assert_eq!(v["legs"][0]["status"], "not_sent");
+        assert_eq!(v["legs"][1]["status"], "error");
+        assert_eq!(v["legs"][1]["error"], "Shard 2 not synced yet");
+    }
+}
+
+/// `POST /wallet/send-multi` over HTTP: a wallet with spendable funds on two shards but no synced shard tips.
+#[cfg(test)]
+mod multi_send_http_tests {
+    use super::*;
+    use crate::mmr_client::filament_wallet::UtxoEntry;
+    use crate::mmr_client::invoice::{InvoiceState, InvoiceStore};
+    use bitcoin::secp256k1::{Keypair, Secp256k1, SecretKey};
+
+    const MERCHANT: [u8; 32] = [0x77; 32];
+
+    async fn rig() -> (String, FilamentAppState, InvoiceStore, [u8; 16], tempfile::TempDir) {
+        let client = MultiChainClient::new(Box::new(crate::mmr_client::storage::InMemoryStorage::new()));
+        let key = SecretKey::from_slice(&[0x71; 32]).unwrap();
+        let owner = hex::encode(Keypair::from_secret_key(&Secp256k1::new(), &key).x_only_public_key().0.serialize());
+        let mut wallet = FilamentWallet::new(owner, None);
+        wallet.set_signing_key(key);
+        let utxo = |shard_id: u16, height: u32| UtxoEntry {
+            height,
+            output_idx: 0,
+            value: 2.0,
+            confirmations: 3,
+            coinbase: false,
+            shard_id,
+            beacon: false,
+        };
+        wallet.set_utxos(vec![utxo(0, 10), utxo(1, 11)]);
+        let dir = tempfile::tempdir().unwrap();
+        let config = FilamentNodeConfig {
+            data_dir: dir.path().to_string_lossy().into_owned(),
+            dns_seeds: Vec::new(),
+            ..FilamentNodeConfig::default()
+        };
+        let store = InvoiceStore::open(&invoice_store_path(&config)).unwrap();
+        let id = store.create_with_shards(MERCHANT, 100_000_000, 0, &[0, 1], "m", 1_000_000, 1).unwrap();
+        let state = FilamentAppState::new(client, wallet, config);
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let app = wallet_account_routes().with_state(state.clone());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        (format!("http://{addr}"), state, store, id, dir)
+    }
+
+    async fn send(base: &str, id: [u8; 16], allowed: Vec<u16>) -> (u16, Value) {
+        let r = reqwest::Client::new()
+            .post(format!("{base}/wallet/send-multi"))
+            .json(&json!({
+                "to": hex::encode(MERCHANT),
+                "total_atoms": 100_000_000u64,
+                "fee_atoms": 10_000u64,
+                "allowed_shards": allowed,
+                "invoice_id": hex::encode(id),
+            }))
+            .send()
+            .await
+            .unwrap();
+        let code = r.status().as_u16();
+        (code, r.json().await.unwrap_or(Value::Null))
+    }
+
+    /// Before: the first leg's failure came after nothing was sent but the second leg's would come after the first
+    /// was broadcast. Now every leg is prepared first, and a failure there leaves the invoice untouched.
+    #[tokio::test]
+    async fn a_shard_that_is_not_synced_stops_the_whole_send_and_leaves_the_invoice_untouched() {
+        let (base, _state, store, id, _dir) = rig().await;
+        let before = store.load(&id).unwrap();
+        let (code, body) = send(&base, id, vec![]).await;
+        assert_eq!(code, 400, "{body}");
+        assert_eq!(body["broadcast"], false, "{body}");
+        assert_eq!(body["partial"], false, "{body}");
+        assert!(body["error"].as_str().unwrap().contains("not synced"), "{body}");
+        let legs = body["legs"].as_array().unwrap();
+        assert!(legs.iter().all(|l| l["status"] != "ok" && l.get("txid").is_none()), "{body}");
+        let after = store.load(&id).unwrap();
+        assert!(after.payment_refs.is_empty(), "a send that never left must record no leg");
+        assert_eq!(after.state, before.state);
+        assert_ne!(after.state, InvoiceState::PaymentSent);
+    }
+
+    #[tokio::test]
+    async fn an_invoice_with_a_submitted_leg_refuses_a_second_send_with_409() {
+        let (base, _state, store, id, _dir) = rig().await;
+        store.record_leg_submission(&id, 0, 40_000_000, [9u8; 32]).unwrap();
+        let (code, body) = send(&base, id, vec![]).await;
+        assert_eq!(code, 409, "{body}");
+        assert!(body["error"].as_str().unwrap().contains("twice"), "{body}");
+        // nothing new was recorded
+        assert_eq!(store.load(&id).unwrap().payment_refs.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_shard_set_that_differs_from_the_invoice_is_a_400() {
+        let (base, _state, _store, id, _dir) = rig().await;
+        let (code, body) = send(&base, id, vec![0, 2]).await;
+        assert_eq!(code, 400, "{body}");
+        assert!(body["error"].as_str().unwrap().contains("differ from the invoice"), "{body}");
+    }
+}
+
+#[cfg(test)]
+mod invoice_id_parse_tests {
+    use super::parse_invoice_id_bytes;
+    use crate::mmr_client::invoice::base64url_encode16;
+
+    /// A hex id used to be decoded as base64url from its first 22 characters: a different, wrong id.
+    #[test]
+    fn a_hex_invoice_id_round_trips() {
+        for id in [[0xABu8; 16], [0x00u8; 16], [0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 1, 2, 3, 4, 5, 6, 7, 8]] {
+            assert_eq!(parse_invoice_id_bytes(&hex::encode(id)).unwrap(), id);
+            assert_eq!(parse_invoice_id_bytes(&hex::encode(id).to_uppercase()).unwrap(), id);
+        }
+    }
+
+    #[test]
+    fn a_base64url_invoice_id_round_trips_and_other_lengths_are_refused() {
+        let id = [0x5Au8; 16];
+        let b64 = base64url_encode16(&id);
+        assert_eq!(b64.len(), 22);
+        assert_eq!(parse_invoice_id_bytes(&b64).unwrap(), id);
+        assert_eq!(parse_invoice_id_bytes(&format!("{b64}==")).unwrap(), id);
+        // trailing junk after a valid 22 characters used to be ignored
+        assert!(parse_invoice_id_bytes(&format!("{b64}XYZ")).is_err());
+        assert!(parse_invoice_id_bytes(&b64[..21]).is_err());
+        assert!(parse_invoice_id_bytes("").is_err());
+        assert!(parse_invoice_id_bytes(&"g".repeat(32)).is_err());
     }
 }

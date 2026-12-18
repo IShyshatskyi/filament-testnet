@@ -238,6 +238,8 @@ cargo build --release -p filament --features full-node --bin filament
 
 Settings persist in the data directory, and flags override only what they set.
 
+`filament --help` and `--version` print and exit 0 without starting anything. **An unknown flag, a flag without its value, or a value that does not parse (`--port abc`) stops the program with exit 2 and names it** (before December 2026 all three were ignored and the node started on a default). `--flag=value` is accepted as well as `--flag value`; `--genesis` is another spelling of `--genesis-file`.
+
 **HTTP API** on `127.0.0.1:7380` (loopback only). Groups: `/health` (`status`, `uptime_secs`, `version`); `GET /network` (the network name, its shard count at genesis, the epoch length and `genesis_hash`, the weighted beacon genesis hash a run publishes, from the genesis file or the preset; the count can grow later through expansion votes); `GET /network/run` (the testnet portal's run card, `GET <portal_url>/portal/scenario`, passed through and cached 30 s: `{configured:false}` until `portal_url` / `--portal-url` is set, https or http on this machine only; unset uses `DEFAULT_PORTAL_URL`, `https://portal-api.hcrn.net`, and `portal_url = ""` turns it off; an unreachable portal is reported as `error`);
 `/sync/{status,trust,proof-latency}`; `/chain/{all,beacon,shard/{id}}`; `/peers`; `POST /proofs/verify` (positional: `{shard_id, height, output_idx, recipient?, amount_atoms?}`; a txid alone is refused, since proofs are positional; the reply carries `assurance` = `verified_chain` or `keystone_quorum`, the named checks and the reason);
 `/events` (SSE); `/config`, `/logs`, `/notifications`; `/accounts/…`;
@@ -325,7 +327,7 @@ Like the rest of the wallet routes, these are experimental on testnet.
 
 ## 9. Path-2 P2P
 
-`filament-p2p` speaks the node P2P wire protocol **v21** (the node's floor; an older node is refused at the handshake) and negotiates `min(ours, theirs)`. A Keystone pushes
+`filament-p2p` speaks the node P2P wire protocol **v22** (the node's floor; an older node is refused at the handshake) and negotiates `min(ours, theirs)`. A Keystone pushes
 `TxInclusionNotif`, `TxSpentNotif` and `TxRevertNotif` for the addresses Filament watches
 (`WatchAddress`). Identity is checked at the handshake: first the 4-byte network magic (for example
 `SHTS` for testnet-stress, `SHT2` for testnet2), then the genesis hash. When both sides send a

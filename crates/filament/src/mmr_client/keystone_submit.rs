@@ -228,7 +228,7 @@ mod tests {
         // Shard 1 has more money, but the send is on shard 0.
         wallet.set_utxos(vec![utxo(0, 40, 0, 0.6), utxo(1, 41, 0, 50.0), utxo(0, 42, 1, 0.5)]);
 
-        let req = SendRequest { to: "77".repeat(32), amount_atoms: 100_000_000, fee_atoms: 10_000, shard_id: 0, beacon: false };
+        let req = SendRequest { to: "77".repeat(32), amount_atoms: 100_000_000, fee_atoms: 10_000, shard_id: 0, beacon: false, short_slot_id: None };
         let resp = wallet.submit_transaction(&req, 50).await.unwrap();
         assert_eq!(resp.status, "accepted");
         assert!(!resp.tx_hex.is_empty(), "F-IDX-2: send keeps the signed record");
@@ -267,7 +267,7 @@ mod tests {
         // A shard output with far more money must not be touched by a beacon send.
         wallet.set_utxos(vec![b1, utxo(0, 40, 0, 500.0), b2]);
 
-        let req = SendRequest { to: "88".repeat(32), amount_atoms: 350_000_000, fee_atoms: 10_000, shard_id: 0, beacon: true };
+        let req = SendRequest { to: "88".repeat(32), amount_atoms: 350_000_000, fee_atoms: 10_000, shard_id: 0, beacon: true, short_slot_id: None };
         assert_eq!(req.chain_id(), network_common::transaction::BEACON_CHAIN_ID);
         let resp = wallet.submit_transaction(&req, 900).await.unwrap();
         assert_eq!(resp.status, "accepted");
@@ -334,7 +334,7 @@ mod tests {
         let seen: Seen = Arc::default();
         let ep = fake_keystone(seen.clone()).await;
         let wallet = FilamentWallet::new("aa".repeat(32), None);
-        let req = SendRequest { to: "77".repeat(32), amount_atoms: 1, fee_atoms: 1, shard_id: 0, beacon: false };
+        let req = SendRequest { to: "77".repeat(32), amount_atoms: 1, fee_atoms: 1, shard_id: 0, beacon: false, short_slot_id: None };
         assert!(wallet.submit_transaction(&req, 5).await.unwrap_err().contains("no signing key"));
 
         let http = reqwest::Client::new();

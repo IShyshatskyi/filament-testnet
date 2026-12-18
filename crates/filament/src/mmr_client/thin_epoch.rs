@@ -100,13 +100,32 @@ pub async fn fetch_epoch_record(
     epoch_length: u32,
     epoch: u32,
 ) -> Result<BeaconEpochRecord, String> {
+    let resp =
+        fetch_epoch_record_response(http, urls, beacon, bitcoin_anchor_hash, epoch_length, epoch).await?;
+    verify_epoch_record(beacon, bitcoin_anchor_hash, epoch_length, epoch, &resp).map_err(|e| e.to_string())
+}
+
+/// Like [`fetch_epoch_record`], but keeps the full response so callers can read
+/// `record_proof.sam_registry_root` (S4 / IPP slot → address).
+pub async fn fetch_epoch_record_response(
+    http: &reqwest::Client,
+    urls: &[String],
+    beacon: &ThinBeaconState,
+    bitcoin_anchor_hash: [u8; 32],
+    epoch_length: u32,
+    epoch: u32,
+) -> Result<ThinEpochRecordResponse, String> {
     let at = beacon.leaf_count();
     let mut last = String::from("no Keystone answered");
     for url in urls {
         let resp: Result<ThinEpochRecordResponse, String> =
             fetch_json(http, &format!("{url}/chain/epoch-record/{epoch}?at={at}")).await.map_err(|e| e.to_string());
-        match resp.and_then(|r| verify_epoch_record(beacon, bitcoin_anchor_hash, epoch_length, epoch, &r).map_err(|e| e.to_string())) {
-            Ok(rec) => return Ok(rec),
+        match resp.and_then(|r| {
+            verify_epoch_record(beacon, bitcoin_anchor_hash, epoch_length, epoch, &r)
+                .map_err(|e| e.to_string())
+                .map(|_| r)
+        }) {
+            Ok(r) => return Ok(r),
             Err(e) => last = format!("{url}: {e}"),
         }
     }

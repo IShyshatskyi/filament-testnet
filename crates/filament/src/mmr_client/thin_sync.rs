@@ -48,7 +48,7 @@ pub struct ThinSyncParams {
     pub bitcoin_anchor_hash: [u8; 32],
     pub initial_target: [u8; 32],
     pub genesis_asserted_s_bits: u32,
-    /// Growth schedule that bounds every header's asserted network shard count.
+    /// Growth schedule that bounds every header's asserted network shard count (R-39(b)).
     pub schedule: Option<network_common::expand_voting::ExpansionSchedule>,
 }
 

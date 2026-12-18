@@ -14,17 +14,17 @@ const MAX_SHARDS: usize = 1024;
 /// Wire version this client advertises. Both sides then speak
 /// `min(ours, theirs)`.
 ///
-/// 21 is the node's current version and its handshake floor: a node refuses a peer that advertises less.
-/// Versions 18 to 21 add messages and body forms this client never sends or models (the shard-headers
+/// 22 is the node's current version and its handshake floor: a node refuses a peer that advertises less.
+/// Versions 18 to 22 add messages and body forms this client never sends or models (the shard-headers
 /// reply, compact short-address block bodies and transactions, the asserted chain count in beacon
-/// headers); the handshake bytes did not change, and the other messages arrive as `Unknown` and are
+/// headers, the one-epoch slot-change gap); the handshake bytes did not change, and the other messages arrive as `Unknown` and are
 /// skipped. Raise this number only together with the node's floor, never ahead of it.
-pub const WIRE_VERSION: u32 = 21;
+pub const WIRE_VERSION: u32 = 22;
 
 /// Oldest peer wire version this client talks to: the node's own floor (the same build rules apply to
 /// both sides, and the shard-headers reply and compact forms below it are not understood by this client).
 /// A peer older than this is refused at the handshake instead of being misread.
-pub const MIN_ACCEPTED_VERSION: u32 = 21;
+pub const MIN_ACCEPTED_VERSION: u32 = 22;
 
 /// Size of the genesis-hash trailer (wire version 11 and later).
 pub const GENESIS_HASH_LEN: usize = 32;
@@ -731,7 +731,7 @@ mod tests {
 }
 
 /// Cross-check with the node's own codec: the fixture is the bytes the node's `VersionMessage::encode`
-/// produces at wire version 21 for this exact message, every trailer filled (the node's test suite checks
+/// produces at wire version 22 for this exact message, every trailer filled (the node's test suite checks
 /// the same bytes). The client must read it field for field and write the same bytes back, so a drift in
 /// either codec, or in a trailer size, shows up here.
 #[cfg(test)]
@@ -741,7 +741,7 @@ mod node_cross_check {
 
     pub fn full_message() -> VersionMessage {
         let mut v = VersionMessage::new(
-            21,
+            22,
             0x0000_0000_0000_0005,
             0x1122_3344_5566_7788,
             NetAddr::from_socket_addr("10.1.2.3:18334".parse().unwrap(), 1),
@@ -765,8 +765,8 @@ mod node_cross_check {
         v
     }
 
-    const NODE_V21_HEX: &str = concat!(
-        "15000000050000000000000040c3336900000000010000000000000000000000000000000000ffff0a010203479e0500",
+    const NODE_V22_HEX: &str = concat!(
+        "16000000050000000000000040c3336900000000010000000000000000000000000000000000ffff0a010203479e0500",
         "00000000000000000000000000000000ffff0a040506479f8877665544332211052f583a312f2a000000020000006400",
         "00000000000003002c0100000000000028000000020000005a0000000300220100000200000001000300070000000900",
         "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
@@ -785,8 +785,8 @@ mod node_cross_check {
     );
 
     #[test]
-    fn the_full_v21_message_is_the_node_s_message_byte_for_byte() {
-        let bytes = hex_decode(NODE_V21_HEX);
+    fn the_full_v22_message_is_the_node_s_message_byte_for_byte() {
+        let bytes = hex_decode(NODE_V22_HEX);
         assert_eq!(bytes.len(), 734);
         assert_eq!(VersionMessage::decode(&bytes).unwrap(), full_message(), "client reads the node's bytes");
         assert_eq!(full_message().encode(), bytes, "client writes the node's bytes");

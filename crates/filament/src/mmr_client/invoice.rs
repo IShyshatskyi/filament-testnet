@@ -8,13 +8,18 @@
 // `(height_hint, idx_hint, txid)` after they construct the transaction, and
 // then flows back to the receiver as a `PaymentProof` F2F message.
 //
-// **State machine:**
+// **State machine (single-shard legacy):**
 //
 //   Created → Shared → PaymentSent → Pending(depth) → Confirmed → Archived
 //                 ↘                ↗                    ↘
 //               Expired                              ReorgReverted
 //
-// Design reference: the light-client protocol design
+// **Multi-leg (Wave C / mission 6, `allowed_shards.len() ≥ 2`):**
+//
+//   Created/Shared/PaymentSent (Open) → Partial → Funded → Confirmed → Archived
+//                                      ↘ ReorgReverted (per-leg rematch)
+//
+// Design reference: the light-client protocol design and the invoice commitment extension spec.
 
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
@@ -80,6 +85,7 @@ pub enum InvoiceState {
     /// Inclusion not yet verified.
     PaymentSent,
     /// Inclusion verified via MMR proof; `depth` blocks of confirmations so far.
+    /// Single-shard path only.
     Pending(u8),
     /// `MIN_CONFIRMATION_DEPTH` blocks confirmed. A matching `TxRevertNotif`
     /// still reverts this to `ReorgReverted` (P0-2) — depth does not freeze
@@ -87,11 +93,15 @@ pub enum InvoiceState {
     Confirmed,
     /// `expiry_height` passed without reaching `PaymentSent`.
     Expired,
-    /// Previously `Pending` or `Confirmed`; the containing block was orphaned
+    /// Previously `Pending`/`Partial`/`Funded`/`Confirmed`; a containing block was orphaned
     /// (reorg). Hints are cleared so a later inclusion can rematch.
     ReorgReverted,
     /// User-dismissed confirmed or expired invoice.
     Archived,
+    /// Multi-leg: ≥1 leg included, sum(included atoms) &lt; invoice total.
+    Partial,
+    /// Multi-leg: sum(included atoms) ≥ total and every submitted leg is included.
+    Funded,
 }
 
 impl InvoiceState {
@@ -107,12 +117,46 @@ impl InvoiceState {
             Self::Expired        => 5,
             Self::ReorgReverted  => 6,
             Self::Archived       => 7,
+            Self::Partial        => 8,
+            Self::Funded         => 9,
         }
     }
 
     #[allow(dead_code)] // reserved — wire encode does not yet embed state
     fn pending_depth(&self) -> u8 {
         if let Self::Pending(d) = self { *d } else { 0 }
+    }
+}
+
+/// One shard leg of a multi-shard invoice payment (Wave C / mission 6).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaymentRef {
+    pub shard_id: u16,
+    /// Atoms attributed to this leg (merchant payment on this shard).
+    pub amount_atoms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_idx: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub txid: Option<[u8; 32]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mmr_proof_bytes: Option<Vec<u8>>,
+    /// Confirmations counted for this leg after inclusion (`0` until included).
+    #[serde(default)]
+    pub depth: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assurance: Option<String>,
+}
+
+impl PaymentRef {
+    pub fn is_included(&self) -> bool {
+        self.height.is_some() && self.output_idx.is_some()
+    }
+
+    pub fn has_hints(&self) -> bool {
+        self.height.is_some() && self.output_idx.is_some() && self.txid.is_some()
+            || (self.height.is_some() && self.output_idx.is_some())
     }
 }
 
@@ -149,6 +193,11 @@ pub struct Invoice {
     // ── Relay hint ──────────────────────────────────────────────────────────
     /// Preferred relay full node, e.g. `"127.0.0.1:8334"`.
     pub relay_node: Option<String>,
+    /// Recipient's F2F public key as 66 lowercase hex chars (compressed, 33 bytes).
+    /// Carried on the `shisha:` URI as `f2f=`; not part of the binary invoice wire codec.
+    /// Stored as hex so JSON serde does not need a 33-byte array (serde stops at 32).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub f2f_pubkey_hex: Option<String>,
     /// Serialised `WeightedMMRBatchProof` bytes (set when `Confirmed`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mmr_proof_bytes: Option<Vec<u8>>,
@@ -166,6 +215,13 @@ pub struct Invoice {
     /// a small slack). `None` (older invoices, tip unknown): no backfill. Not part of the wire codec.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_tip: Option<u32>,
+    /// Multi-leg allowed shards (Wave C). Empty ⇒ legacy single `[shard_id]`.
+    /// JSON / URI only — not part of the binary wire codec.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_shards: Vec<u16>,
+    /// Multi-leg payment references (hints + inclusions). Empty on single-shard invoices.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub payment_refs: Vec<PaymentRef>,
 }
 
 /// Confirmed against Filament's own verified shard chain (strongest).
@@ -306,10 +362,75 @@ impl Invoice {
             idx_hint,
             txid,
             relay_node: None,
+            f2f_pubkey_hex: None,
             mmr_proof_bytes: None,
             assurance: None,
             created_tip: None,
+            allowed_shards: Vec::new(),
+            payment_refs: Vec::new(),
         })
+    }
+
+    /// Sorted unique allowed shards; empty store field ⇒ legacy `[shard_id]`.
+    pub fn effective_allowed_shards(&self) -> Vec<u16> {
+        let mut v = if self.allowed_shards.is_empty() {
+            vec![self.shard_id]
+        } else {
+            self.allowed_shards.clone()
+        };
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
+    /// Mission 6 / Wave C: invoice accepts payments on ≥2 shards.
+    pub fn is_multi_leg(&self) -> bool {
+        self.effective_allowed_shards().len() >= 2
+    }
+
+    /// Sum of atoms on included payment refs.
+    pub fn included_atoms(&self) -> u64 {
+        self.payment_refs
+            .iter()
+            .filter(|r| r.is_included())
+            .map(|r| r.amount_atoms)
+            .sum()
+    }
+
+    /// Recompute aggregate multi-leg state from `payment_refs` (does not persist).
+    pub fn recompute_multi_state(&mut self) {
+        if !self.is_multi_leg() {
+            return;
+        }
+        if matches!(
+            self.state,
+            InvoiceState::Expired | InvoiceState::Archived | InvoiceState::Confirmed
+        ) {
+            return;
+        }
+        let included: Vec<&PaymentRef> = self.payment_refs.iter().filter(|r| r.is_included()).collect();
+        if included.is_empty() {
+            // Keep Open-class states; after a full reorg clear may land here.
+            if matches!(
+                self.state,
+                InvoiceState::Partial | InvoiceState::Funded | InvoiceState::ReorgReverted
+            ) {
+                self.state = InvoiceState::ReorgReverted;
+            }
+            return;
+        }
+        let sum: u64 = included.iter().map(|r| r.amount_atoms).sum();
+        // Funded when sum covers the total (donation amount_atoms==0: any included leg funds).
+        let funded = if self.amount_atoms == 0 {
+            !included.is_empty()
+        } else {
+            sum >= self.amount_atoms
+        };
+        self.state = if funded {
+            InvoiceState::Funded
+        } else {
+            InvoiceState::Partial
+        };
     }
 
     /// Still awaiting a matching inclusion (or rematch after reorg).
@@ -320,6 +441,8 @@ impl Invoice {
                 | InvoiceState::Shared
                 | InvoiceState::PaymentSent
                 | InvoiceState::Pending(_)
+                | InvoiceState::Partial
+                | InvoiceState::Funded
                 | InvoiceState::ReorgReverted
         )
     }
@@ -329,16 +452,39 @@ impl Invoice {
         self.height_hint.is_some() && self.idx_hint.is_some()
     }
 
-    /// May claim a new `TxInclusionNotif`. `Pending` is excluded so a later
-    /// same-address payment cannot clobber an already-claimed invoice (NC-86).
+    /// May claim a new `TxInclusionNotif`. `Pending`/`Funded`/`Confirmed` excluded for
+    /// single-shard (NC-86). Multi-leg: `Partial`/`Funded` still accept unpaid shards.
     fn rematch_eligible(&self) -> bool {
-        matches!(
-            self.state,
-            InvoiceState::Created
-                | InvoiceState::Shared
-                | InvoiceState::PaymentSent
-                | InvoiceState::ReorgReverted
-        )
+        if self.is_multi_leg() {
+            matches!(
+                self.state,
+                InvoiceState::Created
+                    | InvoiceState::Shared
+                    | InvoiceState::PaymentSent
+                    | InvoiceState::Partial
+                    | InvoiceState::Funded
+                    | InvoiceState::ReorgReverted
+            )
+        } else {
+            matches!(
+                self.state,
+                InvoiceState::Created
+                    | InvoiceState::Shared
+                    | InvoiceState::PaymentSent
+                    | InvoiceState::ReorgReverted
+            )
+        }
+    }
+
+    /// Whether this multi invoice still needs an inclusion on `shard_id`.
+    fn multi_needs_shard(&self, shard_id: u16) -> bool {
+        if !self.effective_allowed_shards().contains(&shard_id) {
+            return false;
+        }
+        !self
+            .payment_refs
+            .iter()
+            .any(|r| r.shard_id == shard_id && r.is_included())
     }
 }
 
@@ -447,15 +593,60 @@ impl InvoiceStore {
         expiry_height: u32,
         created_at_ms: u64,
     ) -> Result<[u8; 16], InvoiceError> {
+        self.create_with_shards(
+            recipient,
+            amount_atoms,
+            shard_id,
+            &[],
+            memo,
+            expiry_height,
+            created_at_ms,
+        )
+    }
+
+    /// Create an invoice; when `allowed_shards` has ≥2 entries after normalize, it is multi-leg.
+    /// `shard_id` is the primary/display shard (first allowed when omitted from the list).
+    pub fn create_with_shards(
+        &self,
+        recipient: [u8; 32],
+        amount_atoms: u64,
+        shard_id: u16,
+        allowed_shards: &[u16],
+        memo: impl Into<String>,
+        expiry_height: u32,
+        created_at_ms: u64,
+    ) -> Result<[u8; 16], InvoiceError> {
         let _create_lock = InvoiceCreateLock::acquire(&self.base_dir)?;
+        let mut allowed: Vec<u16> = allowed_shards.to_vec();
+        allowed.sort_unstable();
+        allowed.dedup();
+        let primary = if allowed.is_empty() {
+            shard_id
+        } else if allowed.contains(&shard_id) {
+            shard_id
+        } else {
+            allowed[0]
+        };
+        // Duplicate check: same recipient + overlapping primary/allowed unhinted in-flight.
         for existing in self.list(None)? {
-            if existing.shard_id == shard_id
-                && existing.recipient == recipient
-                && existing.is_in_flight()
-                && !existing.has_outpoint_hints()
+            if existing.recipient != recipient || !existing.is_in_flight() {
+                continue;
+            }
+            if existing.has_outpoint_hints()
+                && !(existing.is_multi_leg() && existing.payment_refs.iter().any(|r| !r.is_included()))
             {
+                // Single-shard hinted, or multi with all legs hinted/included — skip.
+                if !existing.is_multi_leg() {
+                    continue;
+                }
+            }
+            let overlap = existing
+                .effective_allowed_shards()
+                .iter()
+                .any(|s| *s == primary || allowed.contains(s));
+            if overlap && !existing.has_outpoint_hints() && existing.payment_refs.is_empty() {
                 return Err(InvoiceError::DuplicateUnhintedInFlight {
-                    shard_id,
+                    shard_id: primary,
                     recipient,
                 });
             }
@@ -465,7 +656,7 @@ impl InvoiceStore {
             invoice_id,
             recipient,
             amount_atoms,
-            shard_id,
+            shard_id: primary,
             memo: memo.into(),
             expiry_height,
             created_at_ms,
@@ -474,9 +665,12 @@ impl InvoiceStore {
             idx_hint: None,
             txid: None,
             relay_node: None,
+            f2f_pubkey_hex: None,
             mmr_proof_bytes: None,
             assurance: None,
             created_tip: None,
+            allowed_shards: if allowed.len() >= 2 { allowed } else { Vec::new() },
+            payment_refs: Vec::new(),
         };
         self.write(&inv)?;
         Ok(invoice_id)
@@ -503,6 +697,7 @@ impl InvoiceStore {
     }
 
     /// Set positional hints + txid on an existing invoice, transitioning to `PaymentSent`.
+    /// Single-shard: fills the top-level hint fields. Multi-leg: use [`Self::apply_leg_hints`].
     pub fn apply_hints(
         &self,
         invoice_id:  &[u8; 16],
@@ -511,10 +706,119 @@ impl InvoiceStore {
         txid:        [u8; 32],
     ) -> Result<(), InvoiceError> {
         let mut inv = self.load(invoice_id)?;
+        if inv.is_multi_leg() {
+            let shard = inv
+                .payment_refs
+                .iter()
+                .find(|r| r.txid == Some(txid))
+                .map(|r| r.shard_id)
+                .or_else(|| {
+                    inv.effective_allowed_shards()
+                        .into_iter()
+                        .find(|s| inv.multi_needs_shard(*s))
+                })
+                .unwrap_or(inv.shard_id);
+            return self.apply_leg_hints(invoice_id, shard, 0, height_hint, idx_hint, txid);
+        }
         inv.height_hint = Some(height_hint);
         inv.idx_hint    = Some(idx_hint);
         inv.txid        = Some(txid);
         inv.state       = InvoiceState::PaymentSent;
+        self.write(&inv)
+    }
+
+    /// Append or update a multi-leg `payment_ref` with sender hints (F2F PaymentProof).
+    pub fn apply_leg_hints(
+        &self,
+        invoice_id: &[u8; 16],
+        shard_id: u16,
+        amount_atoms: u64,
+        height_hint: u32,
+        idx_hint: u16,
+        txid: [u8; 32],
+    ) -> Result<(), InvoiceError> {
+        let mut inv = self.load(invoice_id)?;
+        if !inv.effective_allowed_shards().contains(&shard_id) {
+            return Err(InvoiceError::Io(format!(
+                "shard {shard_id} not in invoice allowed_shards"
+            )));
+        }
+        if let Some(r) = inv.payment_refs.iter_mut().find(|r| r.shard_id == shard_id) {
+            if !r.is_included() {
+                r.height = Some(height_hint);
+                r.output_idx = Some(idx_hint);
+                r.txid = Some(txid);
+                if amount_atoms > 0 {
+                    r.amount_atoms = amount_atoms;
+                }
+            }
+        } else {
+            inv.payment_refs.push(PaymentRef {
+                shard_id,
+                amount_atoms,
+                height: Some(height_hint),
+                output_idx: Some(idx_hint),
+                txid: Some(txid),
+                mmr_proof_bytes: None,
+                depth: 0,
+                assurance: None,
+            });
+        }
+        // Top-level hints mirror the first/primary leg for URI/back-compat.
+        if inv.shard_id == shard_id || inv.height_hint.is_none() {
+            inv.height_hint = Some(height_hint);
+            inv.idx_hint = Some(idx_hint);
+            inv.txid = Some(txid);
+        }
+        if matches!(
+            inv.state,
+            InvoiceState::Created | InvoiceState::Shared | InvoiceState::ReorgReverted
+        ) {
+            inv.state = InvoiceState::PaymentSent;
+        }
+        inv.recompute_multi_state();
+        self.write(&inv)
+    }
+
+    /// Record a submitted multi-leg payment before inclusion (local merchant store).
+    pub fn record_leg_submission(
+        &self,
+        invoice_id: &[u8; 16],
+        shard_id: u16,
+        amount_atoms: u64,
+        txid: [u8; 32],
+    ) -> Result<(), InvoiceError> {
+        let mut inv = self.load(invoice_id)?;
+        if !inv.effective_allowed_shards().contains(&shard_id) {
+            return Err(InvoiceError::Io(format!(
+                "shard {shard_id} not in invoice allowed_shards"
+            )));
+        }
+        if let Some(r) = inv.payment_refs.iter_mut().find(|r| r.shard_id == shard_id) {
+            if r.txid.is_none() {
+                r.txid = Some(txid);
+            }
+            if amount_atoms > 0 {
+                r.amount_atoms = amount_atoms;
+            }
+        } else {
+            inv.payment_refs.push(PaymentRef {
+                shard_id,
+                amount_atoms,
+                height: None,
+                output_idx: None,
+                txid: Some(txid),
+                mmr_proof_bytes: None,
+                depth: 0,
+                assurance: None,
+            });
+        }
+        if matches!(
+            inv.state,
+            InvoiceState::Created | InvoiceState::Shared | InvoiceState::ReorgReverted
+        ) {
+            inv.state = InvoiceState::PaymentSent;
+        }
         self.write(&inv)
     }
 
@@ -535,6 +839,13 @@ impl InvoiceStore {
     pub fn set_created_tip(&self, invoice_id: &[u8; 16], tip: u32) -> Result<(), InvoiceError> {
         let mut inv = self.load(invoice_id)?;
         inv.created_tip = Some(tip);
+        self.write(&inv)
+    }
+
+    /// Stamp the merchant's F2F public key (66 hex chars) so shared `shisha:` URIs carry `f2f=`.
+    pub fn set_f2f_pubkey_hex(&self, invoice_id: &[u8; 16], hex: String) -> Result<(), InvoiceError> {
+        let mut inv = self.load(invoice_id)?;
+        inv.f2f_pubkey_hex = Some(hex);
         self.write(&inv)
     }
 
@@ -570,6 +881,7 @@ impl InvoiceStore {
     }
 
     /// FUD-5: addresses that should stay registered with Keystone (`WatchAddress`).
+    /// Multi-leg invoices register one watch per allowed shard.
     pub fn watch_registration_targets(&self) -> Result<Vec<([u8; 32], u16)>, InvoiceError> {
         let mut out = Vec::new();
         for inv in self.list(None)? {
@@ -579,9 +891,13 @@ impl InvoiceStore {
                     | InvoiceState::Shared
                     | InvoiceState::PaymentSent
                     | InvoiceState::Pending(_)
+                    | InvoiceState::Partial
+                    | InvoiceState::Funded
                     | InvoiceState::ReorgReverted
             ) {
-                out.push((inv.recipient, inv.shard_id));
+                for sid in inv.effective_allowed_shards() {
+                    out.push((inv.recipient, sid));
+                }
             }
         }
         out.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
@@ -589,12 +905,13 @@ impl InvoiceStore {
         Ok(out)
     }
 
-    /// FUD-5 / P0-1: on verified inclusion, match an invoice and enter `Pending(0)`.
+    /// FUD-5 / P0-1: on verified inclusion, match an invoice and enter `Pending(0)`
+    /// (single-shard) or update a multi-leg `payment_ref` → `Partial`/`Funded`.
     ///
     /// Hybrid matching: a hinted rematch-eligible invoice claims only its
     /// own outpoint; otherwise the newest unhinted rematch-eligible invoice
     /// for `(shard_id, address)` claims the inclusion. `Pending` is never
-    /// rematched (NC-86 coinbase-reuse clobber).
+    /// rematched on single-shard (NC-86 coinbase-reuse clobber).
     pub fn on_watch_inclusion(
         &self,
         shard_id: u16,
@@ -603,9 +920,39 @@ impl InvoiceStore {
         address: [u8; 32],
         mmr_proof_bytes: Vec<u8>,
     ) -> Result<Option<[u8; 16]>, InvoiceError> {
+        self.on_watch_inclusion_with_amount(shard_id, height, output_idx, address, 0, mmr_proof_bytes)
+    }
+
+    /// Like [`Self::on_watch_inclusion`], with optional `amount_atoms` for the multi-leg ref.
+    pub fn on_watch_inclusion_with_amount(
+        &self,
+        shard_id: u16,
+        height: u32,
+        output_idx: u16,
+        address: [u8; 32],
+        amount_atoms: u64,
+        mmr_proof_bytes: Vec<u8>,
+    ) -> Result<Option<[u8; 16]>, InvoiceError> {
         let invoices = self.list(None)?;
+        // Multi: match payment_ref hints first.
         if let Some(inv) = invoices.iter().find(|inv| {
-            inv.shard_id == shard_id
+            inv.is_multi_leg()
+                && inv.recipient == address
+                && inv.rematch_eligible()
+                && inv.multi_needs_shard(shard_id)
+                && inv.payment_refs.iter().any(|r| {
+                    r.shard_id == shard_id
+                        && !r.is_included()
+                        && r.height == Some(height)
+                        && r.output_idx == Some(output_idx)
+                })
+        }) {
+            return self.claim_multi_inclusion(inv, shard_id, height, output_idx, amount_atoms, mmr_proof_bytes);
+        }
+        // Single-shard hinted.
+        if let Some(inv) = invoices.iter().find(|inv| {
+            !inv.is_multi_leg()
+                && inv.shard_id == shard_id
                 && inv.recipient == address
                 && inv.rematch_eligible()
                 && inv.has_outpoint_hints()
@@ -614,8 +961,19 @@ impl InvoiceStore {
         }) {
             return self.claim_inclusion(inv, height, output_idx, mmr_proof_bytes);
         }
+        // Multi unhinted: newest that still needs this shard.
         if let Some(inv) = invoices.iter().find(|inv| {
-            inv.shard_id == shard_id
+            inv.is_multi_leg()
+                && inv.recipient == address
+                && inv.rematch_eligible()
+                && inv.multi_needs_shard(shard_id)
+        }) {
+            return self.claim_multi_inclusion(inv, shard_id, height, output_idx, amount_atoms, mmr_proof_bytes);
+        }
+        // Single-shard unhinted.
+        if let Some(inv) = invoices.iter().find(|inv| {
+            !inv.is_multi_leg()
+                && inv.shard_id == shard_id
                 && inv.recipient == address
                 && inv.rematch_eligible()
                 && !inv.has_outpoint_hints()
@@ -642,7 +1000,61 @@ impl InvoiceStore {
         Ok(Some(id))
     }
 
-    /// LC-47b / P0-2: revert a `Pending` or `Confirmed` payment at
+    fn claim_multi_inclusion(
+        &self,
+        inv: &Invoice,
+        shard_id: u16,
+        height: u32,
+        output_idx: u16,
+        amount_atoms: u64,
+        mmr_proof_bytes: Vec<u8>,
+    ) -> Result<Option<[u8; 16]>, InvoiceError> {
+        let mut updated = inv.clone();
+        let atoms = if amount_atoms > 0 {
+            amount_atoms
+        } else if let Some(r) = updated.payment_refs.iter().find(|r| r.shard_id == shard_id) {
+            r.amount_atoms
+        } else {
+            // Attribute remaining total across unpaid shards as a fallback.
+            let paid = updated.included_atoms();
+            updated.amount_atoms.saturating_sub(paid).max(1)
+        };
+        if let Some(r) = updated.payment_refs.iter_mut().find(|r| r.shard_id == shard_id) {
+            r.height = Some(height);
+            r.output_idx = Some(output_idx);
+            r.mmr_proof_bytes = Some(mmr_proof_bytes);
+            r.depth = 0;
+            if atoms > 0 {
+                r.amount_atoms = atoms;
+            }
+        } else {
+            updated.payment_refs.push(PaymentRef {
+                shard_id,
+                amount_atoms: atoms,
+                height: Some(height),
+                output_idx: Some(output_idx),
+                txid: None,
+                mmr_proof_bytes: Some(mmr_proof_bytes),
+                depth: 0,
+                assurance: None,
+            });
+        }
+        if updated.shard_id == shard_id {
+            updated.height_hint = Some(height);
+            updated.idx_hint = Some(output_idx);
+            updated.mmr_proof_bytes = updated
+                .payment_refs
+                .iter()
+                .find(|r| r.shard_id == shard_id)
+                .and_then(|r| r.mmr_proof_bytes.clone());
+        }
+        updated.recompute_multi_state();
+        let id = updated.invoice_id;
+        self.write(&updated)?;
+        Ok(Some(id))
+    }
+
+    /// LC-47b / P0-2: revert a `Pending`/`Confirmed`/`Partial`/`Funded` payment at
     /// `(shard_id, height, output_idx)`. Hints are cleared so rematch can
     /// take a new height after the reorg.
     pub fn on_watch_revert(
@@ -653,6 +1065,37 @@ impl InvoiceStore {
     ) -> Result<Vec<[u8; 16]>, InvoiceError> {
         let mut reverted = Vec::new();
         for inv in self.list(None)? {
+            if inv.is_multi_leg() {
+                let Some(pos) = inv.payment_refs.iter().position(|r| {
+                    r.shard_id == shard_id
+                        && r.height == Some(height)
+                        && r.output_idx == Some(output_idx)
+                }) else {
+                    continue;
+                };
+                let mut updated = inv;
+                let id = updated.invoice_id;
+                updated.payment_refs[pos].height = None;
+                updated.payment_refs[pos].output_idx = None;
+                updated.payment_refs[pos].txid = None;
+                updated.payment_refs[pos].mmr_proof_bytes = None;
+                updated.payment_refs[pos].depth = 0;
+                updated.payment_refs[pos].assurance = None;
+                if updated.shard_id == shard_id {
+                    updated.height_hint = None;
+                    updated.idx_hint = None;
+                    updated.txid = None;
+                    updated.mmr_proof_bytes = None;
+                }
+                if updated.payment_refs.iter().any(|r| r.is_included()) {
+                    updated.recompute_multi_state();
+                } else {
+                    updated.state = InvoiceState::ReorgReverted;
+                }
+                self.write(&updated)?;
+                reverted.push(id);
+                continue;
+            }
             if inv.shard_id != shard_id {
                 continue;
             }
@@ -677,7 +1120,7 @@ impl InvoiceStore {
         Ok(reverted)
     }
 
-    /// Advance `Pending` invoices toward `Confirmed` as the shard tip grows.
+    /// Advance `Pending` / multi-leg invoices toward `Confirmed` as the shard tip grows.
     pub fn advance_pending_confirmations(
         &self,
         shard_id: u16,
@@ -689,7 +1132,7 @@ impl InvoiceStore {
 
     /// Like [`Self::advance_pending_confirmations`], but with `allowed = Some(ids)` only those
     /// invoices may become `Confirmed`; the others keep counting depth (saturating at 255) and stay
-    /// `Pending`. Used when confirmation needs more than depth (design §6: the paying block must be
+    /// `Pending`/`Funded`. Used when confirmation needs more than depth (design §6: the paying block must be
     /// bound to Filament's own verified chain).
     pub fn advance_pending_confirmations_gated(
         &self,
@@ -700,6 +1143,59 @@ impl InvoiceStore {
     ) -> Result<Vec<[u8; 16]>, InvoiceError> {
         let mut confirmed = Vec::new();
         for inv in self.list(None)? {
+            if inv.is_multi_leg() {
+                if !inv.effective_allowed_shards().contains(&shard_id) {
+                    continue;
+                }
+                if !matches!(inv.state, InvoiceState::Partial | InvoiceState::Funded) {
+                    continue;
+                }
+                let mut updated = inv.clone();
+                let mut changed = false;
+                for r in updated.payment_refs.iter_mut() {
+                    if r.shard_id != shard_id || !r.is_included() {
+                        continue;
+                    }
+                    let payment_height = r.height.unwrap_or(0);
+                    let confirmations = tip_height.saturating_sub(payment_height);
+                    let d = confirmations.min(u32::from(u8::MAX)) as u8;
+                    if r.depth != d {
+                        r.depth = d;
+                        changed = true;
+                    }
+                }
+                let id = updated.invoice_id;
+                let included_legs: Vec<_> = updated.payment_refs.iter().filter(|r| r.is_included()).collect();
+                let all_deep = !included_legs.is_empty()
+                    && included_legs.iter().all(|r| u32::from(r.depth) >= min_depth);
+                // Require Funded semantics: sum covers total.
+                let funded = if updated.amount_atoms == 0 {
+                    !included_legs.is_empty()
+                } else {
+                    updated.included_atoms() >= updated.amount_atoms
+                };
+                // Gated path: every included leg must have been bind-checked (assurance stamped).
+                let legs_bound = allowed.map_or(true, |_| {
+                    included_legs.iter().all(|r| r.assurance.is_some())
+                });
+                if funded && all_deep && legs_bound && allowed.map_or(true, |a| a.contains(&id)) {
+                    let proof = updated
+                        .payment_refs
+                        .iter()
+                        .find(|r| r.shard_id == updated.shard_id)
+                        .and_then(|r| r.mmr_proof_bytes.clone())
+                        .or_else(|| updated.mmr_proof_bytes.clone())
+                        .unwrap_or_default();
+                    updated.state = InvoiceState::Confirmed;
+                    updated.mmr_proof_bytes = Some(proof.clone());
+                    self.write(&updated)?;
+                    confirmed.push(id);
+                } else if changed {
+                    updated.recompute_multi_state();
+                    self.write(&updated)?;
+                }
+                continue;
+            }
             if inv.shard_id != shard_id {
                 continue;
             }
@@ -720,6 +1216,38 @@ impl InvoiceStore {
             }
         }
         Ok(confirmed)
+    }
+
+    /// Stamp per-leg assurance on a multi invoice (and invoice-level = weakest).
+    pub fn set_leg_assurance(
+        &self,
+        invoice_id: &[u8; 16],
+        shard_id: u16,
+        assurance: &str,
+    ) -> Result<(), InvoiceError> {
+        let mut inv = self.load(invoice_id)?;
+        if let Some(r) = inv.payment_refs.iter_mut().find(|r| r.shard_id == shard_id) {
+            r.assurance = Some(assurance.to_string());
+        }
+        // Invoice-level: weakest among included legs.
+        let rank = |a: &str| -> u8 {
+            match a {
+                ASSURANCE_VERIFIED_CHAIN => 3,
+                ASSURANCE_KEYSTONE_QUORUM => 2,
+                ASSURANCE_KEYSTONE_TIP => 1,
+                _ => 0,
+            }
+        };
+        let weakest = inv
+            .payment_refs
+            .iter()
+            .filter_map(|r| r.assurance.as_deref())
+            .min_by_key(|a| rank(a))
+            .map(|s| s.to_string());
+        if let Some(w) = weakest {
+            inv.assurance = Some(w);
+        }
+        self.write(&inv)
     }
 
     /// Transition all `Created` or `Shared` invoices past `current_height` to `Expired`.
@@ -816,6 +1344,25 @@ pub fn encode_hex32(b: &[u8; 32]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
+/// Decode a 66-character hex string to a 33-byte array (compressed F2F pubkey).
+pub fn decode_hex33(s: &str) -> Result<[u8; 33], InvoiceError> {
+    if s.len() != 66 {
+        return Err(InvoiceError::BadHexLength(s.len()));
+    }
+    let mut out = [0u8; 33];
+    for (i, chunk) in s.as_bytes().chunks(2).enumerate() {
+        let hi = hex_nibble(chunk[0])?;
+        let lo = hex_nibble(chunk[1])?;
+        out[i] = (hi << 4) | lo;
+    }
+    Ok(out)
+}
+
+/// Encode a 33-byte array as 66 lowercase hex characters.
+pub fn encode_hex33(b: &[u8; 33]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
 /// Encode 16 bytes as 22-character base64url (URL-safe, no padding).
 pub fn base64url_encode16(id: &[u8; 16]) -> String {
     // Hand-rolled to avoid adding a dependency.
@@ -896,9 +1443,12 @@ mod tests {
             idx_hint:       None,
             txid:           None,
             relay_node:     None,
+            f2f_pubkey_hex: None,
             mmr_proof_bytes: None,
             assurance: None,
             created_tip: None,
+            allowed_shards: Vec::new(),
+            payment_refs: Vec::new(),
         }
     }
 
@@ -1191,5 +1741,74 @@ mod tests {
         assert_eq!(inv.state, InvoiceState::Pending(0));
         assert_eq!(inv.height_hint, Some(200));
         assert_eq!(inv.idx_hint, Some(1));
+    }
+
+    #[test]
+    fn multi_leg_create_watches_all_shards_and_partial_then_funded() {
+        let (_d, store) = temp_store();
+        let addr = [0x21u8; 32];
+        let id = store
+            .create_with_shards(addr, 100, 0, &[0, 1], "", 0, 1)
+            .unwrap();
+        let inv = store.load(&id).unwrap();
+        assert!(inv.is_multi_leg());
+        assert_eq!(inv.allowed_shards, vec![0, 1]);
+        let targets = store.watch_registration_targets().unwrap();
+        assert!(targets.contains(&(addr, 0)));
+        assert!(targets.contains(&(addr, 1)));
+
+        store
+            .on_watch_inclusion_with_amount(0, 10, 0, addr, 40, vec![1])
+            .unwrap();
+        let inv = store.load(&id).unwrap();
+        assert_eq!(inv.state, InvoiceState::Partial);
+        assert_eq!(inv.included_atoms(), 40);
+
+        store
+            .on_watch_inclusion_with_amount(1, 11, 0, addr, 60, vec![2])
+            .unwrap();
+        let inv = store.load(&id).unwrap();
+        assert_eq!(inv.state, InvoiceState::Funded);
+        assert_eq!(inv.included_atoms(), 100);
+
+        let confirmed = store
+            .advance_pending_confirmations(0, 20, 6)
+            .unwrap();
+        assert!(confirmed.is_empty(), "shard 0 depth alone must not confirm");
+        let confirmed = store
+            .advance_pending_confirmations(1, 20, 6)
+            .unwrap();
+        // After both legs at depth ≥ 6, Funded → Confirmed.
+        assert_eq!(confirmed, vec![id]);
+        assert_eq!(store.load(&id).unwrap().state, InvoiceState::Confirmed);
+    }
+
+    #[test]
+    fn multi_leg_leg_hints_and_reorg_one_leg() {
+        let (_d, store) = temp_store();
+        let addr = [0x22u8; 32];
+        let id = store
+            .create_with_shards(addr, 50, 0, &[0, 2], "", 0, 1)
+            .unwrap();
+        store
+            .apply_leg_hints(&id, 0, 20, 5, 1, [0xAAu8; 32])
+            .unwrap();
+        store
+            .apply_leg_hints(&id, 2, 30, 6, 0, [0xBBu8; 32])
+            .unwrap();
+        store
+            .on_watch_inclusion_with_amount(0, 5, 1, addr, 20, vec![1])
+            .unwrap();
+        store
+            .on_watch_inclusion_with_amount(2, 6, 0, addr, 30, vec![2])
+            .unwrap();
+        assert_eq!(store.load(&id).unwrap().state, InvoiceState::Funded);
+
+        let reverted = store.on_watch_revert(2, 6, 0).unwrap();
+        assert_eq!(reverted, vec![id]);
+        let inv = store.load(&id).unwrap();
+        assert_eq!(inv.state, InvoiceState::Partial);
+        assert_eq!(inv.included_atoms(), 20);
+        assert!(inv.multi_needs_shard(2));
     }
 }

@@ -12,6 +12,7 @@
 // and FILAMENT_ALLOWED_ORIGINS (default: none; every route).
 //
 // Usage:
+//   filament --help | --version   (exit 0; an unknown flag, a flag without its value or an unparsable value exits 2)
 //   filament [--network <testnet|testnet1|testnet2|mainnet|devnet|testnet-stress>]
 //             [--port <port>] [--keystone <http://host:port>]
 //             [--keystone-extra <http://host:port>]...
@@ -68,138 +69,148 @@ fn parse_manual_peer(spec: &str) -> Option<(String, u16)> {
 }
 
 /// Flags whose value can equal the default, so "was it given" cannot be read from the value.
-#[derive(Default)]
+#[derive(Default, Debug, PartialEq, Eq)]
 struct ExplicitFlags {
     summary_port: bool,
 }
 
-fn parse_args() -> (FilamentNodeConfig, String, ExplicitFlags) {
-    let args: Vec<String> = env::args().collect();
+const USAGE: &str = "\
+filament [OPTIONS]
+
+  --network <name>              testnet | testnet1 | testnet2 | testnet-stress | devnet | mainnet
+  --port <port>                 HTTP port of the local API (default 7380)
+  --data-dir <path>             where config.toml and the peer cache live
+  --address <64 hex>            watch-only wallet address (or FILAMENT_ADDRESS)
+  --signing-key-file <path>     spending key file for /wallet/sign-message
+  --keystone <http://host:port> Keystone REST endpoint
+  --keystone-extra <url>        another Keystone endpoint (repeatable)
+  --keystone-p2p-port <port>    ShishaNet port on the Keystone hosts (default 18334; 0 skips the dial)
+  --keystone-summary-port <port>  separate light-client summary port (default 0: each URL's own port)
+  --manual-peer <host:port>     ShishaNet peer to dial (repeatable)
+  --p2p-listen <host:port>      local P2P listen address
+  --disable-p2p                 no P2P at all
+  --indexer <url>               Eratosthenes endpoint (repeatable)
+  --portal-url <url>            testnet portal API for the run card (\"\" turns it off)
+  --genesis-file <path>         network genesis file (block 0 of the beacon chain); --genesis is the same
+  --bitcoin-anchor-hex <hex>    Bitcoin anchor override
+  --confirmation-depth <n>      blocks before an invoice counts as confirmed
+  --allow-single-keystone       run against one Keystone only (a soak or local setup)
+  --thin-sync                   follow the chain by headers and proofs
+  --thin-shard <id>             shard to follow in thin-sync mode (repeatable)
+  -h, --help                    print this help and exit
+  -V, --version                 print the version and exit
+
+Flags given here win over a config.toml saved in --data-dir. An unknown flag, a flag without its
+value, or a value that does not parse stops the program with exit 2.";
+
+#[derive(Debug)]
+enum Parsed {
+    Run { cfg: Box<FilamentNodeConfig>, address: String, explicit: ExplicitFlags },
+    Help,
+    Version,
+}
+
+/// Parse the arguments (without the program name). Anything unknown, a missing value or a value that does not
+/// parse is an error naming it: before CLI-2 (Dec 2026) all three were silently ignored and the node started on a
+/// default, e.g. `--keystone-sumary-port 18180` or `--port abc`.
+fn parse_args_from(args: &[String], default_address: String) -> Result<Parsed, String> {
     let mut cfg = FilamentNodeConfig::default();
     let mut explicit = ExplicitFlags::default();
-    let mut address = env::var("FILAMENT_ADDRESS").unwrap_or_else(|_| "0".repeat(64));
+    let mut address = default_address;
     let mut disable_p2p = false;
-    let mut i = 1;
+    let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "--network" => {
-                i += 1;
-                if i < args.len() { cfg.network = args[i].clone(); }
+        // `--flag=value` is accepted as well as `--flag value`.
+        let (name, mut inline): (String, Option<String>) = match args[i].split_once('=') {
+            Some((n, v)) if n.starts_with("--") => (n.to_string(), Some(v.to_string())),
+            _ => (args[i].clone(), None),
+        };
+        let mut value = || -> Result<String, String> {
+            if let Some(v) = inline.take() {
+                return Ok(v);
             }
+            i += 1;
+            args.get(i).cloned().ok_or_else(|| format!("{name} needs a value"))
+        };
+        let num = |name: &str, v: &str| -> Result<u64, String> {
+            v.parse::<u64>().map_err(|_| format!("{name}: '{v}' is not a number"))
+        };
+        match name.as_str() {
+            "--help" | "-h" => return Ok(Parsed::Help),
+            "--version" | "-V" => return Ok(Parsed::Version),
+            "--network" => cfg.network = value()?,
             "--port" => {
-                i += 1;
-                if i < args.len() {
-                    if let Ok(p) = args[i].parse::<u16>() { cfg.port = p; }
-                }
+                let v = value()?;
+                cfg.port = u16::try_from(num(&name, &v)?).map_err(|_| format!("{name}: '{v}' is not a port (0-65535)"))?;
             }
-            "--keystone" => {
-                i += 1;
-                if i < args.len() { cfg.keystone_endpoint = Some(args[i].clone()); }
-            }
-            "--genesis" => {
-                i += 1;
-                if i < args.len() { cfg.genesis_file = Some(args[i].clone()); }
-            }
-            "--indexer" => {
-                i += 1;
-                if i < args.len() { cfg.indexer_endpoints.push(args[i].clone()); }
-            }
-            "--portal-url" => {
-                i += 1;
-                if i < args.len() { cfg.portal_url = Some(args[i].clone()); }
-            }
-            "--keystone-extra" => {
-                i += 1;
-                if i < args.len() { cfg.keystone_rest_endpoints.push(args[i].clone()); }
-            }
+            "--keystone" => cfg.keystone_endpoint = Some(value()?),
+            "--genesis" | "--genesis-file" => cfg.genesis_file = Some(value()?),
+            "--indexer" => cfg.indexer_endpoints.push(value()?),
+            "--portal-url" => cfg.portal_url = Some(value()?),
+            "--keystone-extra" => cfg.keystone_rest_endpoints.push(value()?),
             "--manual-peer" => {
-                i += 1;
-                if i < args.len() {
-                    if let Some((host, port)) = parse_manual_peer(&args[i]) {
-                        cfg.upsert_manual_peer(host, port);
-                    } else {
-                        eprintln!("filament: bad --manual-peer {:?} (want host:port)", args[i]);
-                    }
-                }
+                let v = value()?;
+                let (host, port) = parse_manual_peer(&v).ok_or_else(|| format!("--manual-peer: '{v}' is not host:port"))?;
+                cfg.upsert_manual_peer(host, port);
             }
             "--keystone-p2p-port" => {
-                i += 1;
-                if i < args.len() {
-                    if let Ok(p) = args[i].parse::<u16>() {
-                        cfg.keystone_p2p_port = p;
-                    }
-                }
+                let v = value()?;
+                cfg.keystone_p2p_port = u16::try_from(num(&name, &v)?).map_err(|_| format!("{name}: '{v}' is not a port (0-65535)"))?;
             }
             "--keystone-summary-port" => {
-                i += 1;
-                if i < args.len() {
-                    if let Ok(p) = args[i].parse::<u16>() {
-                        cfg.light_client_summary_port = p;
-                        explicit.summary_port = true;
-                    }
-                }
+                let v = value()?;
+                cfg.light_client_summary_port =
+                    u16::try_from(num(&name, &v)?).map_err(|_| format!("{name}: '{v}' is not a port (0-65535)"))?;
+                explicit.summary_port = true;
             }
-            "--p2p-listen" => {
-                i += 1;
-                if i < args.len() { cfg.p2p_listen = args[i].clone(); }
-            }
-            "--disable-p2p" => {
-                disable_p2p = true;
-            }
-            "--address" => {
-                i += 1;
-                if i < args.len() { address = args[i].clone(); }
-            }
-            "--signing-key-file" => {
-                i += 1;
-                if i < args.len() { cfg.signing_key_file = Some(args[i].clone()); }
-            }
-            "--data-dir" => {
-                i += 1;
-                if i < args.len() { cfg.data_dir = args[i].clone(); }
-            }
+            "--p2p-listen" => cfg.p2p_listen = value()?,
+            "--disable-p2p" => disable_p2p = true,
+            "--address" => address = value()?,
+            "--signing-key-file" => cfg.signing_key_file = Some(value()?),
+            "--data-dir" => cfg.data_dir = value()?,
             "--confirmation-depth" => {
-                i += 1;
-                if i < args.len() {
-                    if let Ok(d) = args[i].parse::<u32>() {
-                        cfg.confirmation_depth = d;
-                    }
-                }
+                let v = value()?;
+                cfg.confirmation_depth = u32::try_from(num(&name, &v)?).map_err(|_| format!("{name}: '{v}' is too large"))?;
             }
-            "--allow-single-keystone" => {
-                cfg.allow_single_keystone = true;
-            }
-            "--thin-sync" => {
-                cfg.thin_sync = true;
-            }
+            "--allow-single-keystone" => cfg.allow_single_keystone = true,
+            "--thin-sync" => cfg.thin_sync = true,
             "--thin-shard" => {
-                i += 1;
-                if i < args.len() {
-                    if let Ok(id) = args[i].parse::<u16>() {
-                        cfg.thin_shards.push(id);
-                    }
-                }
+                let v = value()?;
+                cfg.thin_shards.push(u16::try_from(num(&name, &v)?).map_err(|_| format!("{name}: '{v}' is not a shard id"))?);
             }
-            "--genesis-file" => {
-                i += 1;
-                if i < args.len() {
-                    cfg.genesis_file = Some(args[i].clone());
-                }
-            }
-            "--bitcoin-anchor-hex" => {
-                i += 1;
-                if i < args.len() {
-                    cfg.bitcoin_anchor_hex = Some(args[i].clone());
-                }
-            }
-            _ => {}
+            "--bitcoin-anchor-hex" => cfg.bitcoin_anchor_hex = Some(value()?),
+            other => return Err(format!("unknown argument '{other}'")),
+        }
+        if inline.is_some() {
+            // A value was attached with `=` to a flag that takes none (`--thin-sync=1`).
+            return Err(format!("{name} takes no value"));
         }
         i += 1;
     }
     if disable_p2p {
         cfg.enable_p2p = false;
     }
-    (cfg, address, explicit)
+    Ok(Parsed::Run { cfg: Box::new(cfg), address, explicit })
+}
+
+fn parse_args() -> (FilamentNodeConfig, String, ExplicitFlags) {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let default_address = env::var("FILAMENT_ADDRESS").unwrap_or_else(|_| "0".repeat(64));
+    match parse_args_from(&args, default_address) {
+        Ok(Parsed::Run { cfg, address, explicit }) => (*cfg, address, explicit),
+        Ok(Parsed::Help) => {
+            println!("{USAGE}");
+            std::process::exit(0);
+        }
+        Ok(Parsed::Version) => {
+            println!("filament {}", env!("CARGO_PKG_VERSION"));
+            std::process::exit(0);
+        }
+        Err(msg) => {
+            eprintln!("filament: {msg} (see --help)");
+            std::process::exit(2);
+        }
+    }
 }
 
 #[tokio::main]
@@ -345,4 +356,95 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     start_server(client, wallet, config).await
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    fn p(a: &[&str]) -> Result<Parsed, String> {
+        let v: Vec<String> = a.iter().map(|s| s.to_string()).collect();
+        parse_args_from(&v, "0".repeat(64))
+    }
+    fn run(a: &[&str]) -> (FilamentNodeConfig, String, ExplicitFlags) {
+        match p(a).unwrap() {
+            Parsed::Run { cfg, address, explicit } => (*cfg, address, explicit),
+            other => panic!("expected a run, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn no_arguments_is_the_default_config() {
+        let (cfg, addr, ex) = run(&[]);
+        let d = FilamentNodeConfig::default();
+        assert_eq!((cfg.network, cfg.port, cfg.enable_p2p), (d.network, d.port, true));
+        assert_eq!(addr, "0".repeat(64));
+        assert_eq!(ex, ExplicitFlags::default());
+    }
+
+    #[test]
+    fn every_known_flag_still_parses_as_before() {
+        let (cfg, addr, ex) = run(&[
+            "--network", "testnet2", "--port", "7381", "--keystone", "http://k1:18180", "--keystone-extra", "http://k2:18180",
+            "--manual-peer", "10.0.0.5:19334", "--keystone-p2p-port", "19334", "--keystone-summary-port", "0",
+            "--p2p-listen", "0.0.0.0:7393", "--indexer", "http://e1:8380", "--portal-url", "", "--genesis-file", "g.toml",
+            "--bitcoin-anchor-hex", "ab", "--confirmation-depth", "3", "--allow-single-keystone", "--thin-sync",
+            "--thin-shard", "2", "--thin-shard", "5", "--data-dir", "/tmp/f", "--address", "ff", "--signing-key-file", "k.hex",
+        ]);
+        assert_eq!((cfg.network.as_str(), cfg.port), ("testnet2", 7381));
+        assert_eq!(cfg.keystone_endpoint.as_deref(), Some("http://k1:18180"));
+        assert_eq!(cfg.keystone_rest_endpoints, vec!["http://k2:18180"]);
+        assert_eq!((cfg.keystone_p2p_port, cfg.light_client_summary_port), (19334, 0));
+        assert!(ex.summary_port, "an explicit 0 is still explicit: it must beat a saved config (PR #548)");
+        assert_eq!(cfg.p2p_listen, "0.0.0.0:7393");
+        assert_eq!(cfg.indexer_endpoints, vec!["http://e1:8380"]);
+        assert_eq!(cfg.portal_url.as_deref(), Some(""), "an empty --portal-url turns the run card off");
+        assert_eq!(cfg.genesis_file.as_deref(), Some("g.toml"));
+        assert_eq!(cfg.bitcoin_anchor_hex.as_deref(), Some("ab"));
+        assert_eq!(cfg.confirmation_depth, 3);
+        assert!(cfg.allow_single_keystone && cfg.thin_sync);
+        assert_eq!(cfg.thin_shards, vec![2, 5]);
+        assert_eq!((cfg.data_dir.as_str(), addr.as_str(), cfg.signing_key_file.as_deref()), ("/tmp/f", "ff", Some("k.hex")));
+        assert!(cfg.manual_peers.iter().any(|(h, port)| h == "10.0.0.5" && *port == 19334));
+    }
+
+    #[test]
+    fn genesis_is_an_alias_of_genesis_file_and_equals_syntax_works() {
+        assert_eq!(run(&["--genesis", "g.toml"]).0.genesis_file.as_deref(), Some("g.toml"));
+        let (cfg, _, ex) = run(&["--port=7390", "--keystone-summary-port=18180", "--disable-p2p"]);
+        assert_eq!((cfg.port, cfg.light_client_summary_port, cfg.enable_p2p), (7390, 18180, false));
+        assert!(ex.summary_port);
+    }
+
+    #[test]
+    fn help_and_version_are_not_a_start() {
+        for a in ["--help", "-h"] {
+            assert!(matches!(p(&[a]), Ok(Parsed::Help)), "{a}");
+        }
+        for a in ["--version", "-V"] {
+            assert!(matches!(p(&[a]), Ok(Parsed::Version)), "{a}");
+        }
+        // Help wins over anything after it, so a bad value later cannot hide it.
+        assert!(matches!(p(&["--help", "--port", "abc"]), Ok(Parsed::Help)));
+    }
+
+    #[test]
+    fn a_misspelled_flag_is_refused_not_dropped() {
+        let e = p(&["--keystone-sumary-port", "18180"]).unwrap_err();
+        assert_eq!(e, "unknown argument '--keystone-sumary-port'");
+        assert!(p(&["stray"]).unwrap_err().contains("'stray'"));
+        assert!(p(&["--thin-sync=1"]).unwrap_err().contains("takes no value"));
+    }
+
+    #[test]
+    fn a_missing_or_unparsable_value_is_refused_not_dropped() {
+        assert_eq!(p(&["--port"]).unwrap_err(), "--port needs a value");
+        assert!(p(&["--keystone"]).unwrap_err().contains("needs a value"));
+        assert!(p(&["--port", "abc"]).unwrap_err().contains("not a number"));
+        assert!(p(&["--port", "70000"]).unwrap_err().contains("not a port"));
+        assert!(p(&["--keystone-p2p-port", "-1"]).unwrap_err().contains("not a number"));
+        assert!(p(&["--thin-shard", "70000"]).unwrap_err().contains("not a shard id"));
+        assert!(p(&["--manual-peer", "nohostport"]).unwrap_err().contains("host:port"));
+        assert!(p(&["--confirmation-depth", "x"]).is_err());
+    }
 }

@@ -100,6 +100,11 @@ pub struct MultiChainClient {
     #[cfg(feature = "full-node")]
     thin_beacon: Option<super::thin_sync::ThinBeaconSlot>,
 
+    /// Bitcoin-anchor hash the thin beacon state was built with (genesis parameter).
+    /// Needed to re-verify epoch records / SAM slot proofs without re-reading the genesis file.
+    #[cfg(feature = "full-node")]
+    thin_bitcoin_anchor: Option<[u8; 32]>,
+
     /// Thin shard states by shard id, for the shards the thin sync loop follows.
     #[cfg(feature = "full-node")]
     thin_shards: HashMap<u16, super::thin_sync::ShardThin>,
@@ -688,6 +693,8 @@ impl MultiChainClient {
             #[cfg(feature = "full-node")]
             thin_beacon: None,
             #[cfg(feature = "full-node")]
+            thin_bitcoin_anchor: None,
+            #[cfg(feature = "full-node")]
             thin_shards: HashMap::new(),
             #[cfg(feature = "full-node")]
             adopted_beacon_epoch: None,
@@ -957,6 +964,17 @@ impl MultiChainClient {
     #[cfg(feature = "full-node")]
     pub fn set_thin_beacon_slot(&mut self, slot: super::thin_sync::ThinBeaconSlot) {
         self.thin_beacon = Some(slot);
+    }
+
+    /// Genesis bitcoin-anchor hash used by thin sync (set with the first thin beacon round).
+    #[cfg(feature = "full-node")]
+    pub fn thin_bitcoin_anchor(&self) -> Option<[u8; 32]> {
+        self.thin_bitcoin_anchor
+    }
+
+    #[cfg(feature = "full-node")]
+    pub fn set_thin_bitcoin_anchor(&mut self, hash: [u8; 32]) {
+        self.thin_bitcoin_anchor = Some(hash);
     }
 
     /// What thin sync holds for `shard_id` (a copy), `None` if it never followed that shard.

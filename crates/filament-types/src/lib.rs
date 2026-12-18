@@ -26,6 +26,11 @@ pub mod shard_header;
 pub mod merged_mining_check;
 pub mod crypto_escrow;
 pub mod ipp;
+pub mod invoice_commitment;
+pub mod sam_op;
+pub mod sam_provider_meta;
+pub mod sam_registry_root;
+pub mod short_addr;
 
 /// `crypto::tx_sighash`, the path the node-side crate uses.
 pub mod crypto {
@@ -107,6 +112,39 @@ pub mod transaction {
     pub use crate::transaction_impl::*;
     pub use crate::txid::{shard_chain_id, txid_from_parts, BEACON_CHAIN_ID, TXID_DOMAIN_TAG};
     pub use crate::beacon_epoch_record::*;
+    pub use crate::shard_body::TransactionDescriptor;
+
+    pub use crate::{invoice_commitment, sam_op, sam_provider_meta, sam_registry_root, short_addr};
+    pub use crate::invoice_commitment::{
+        build_invoice_commitment_extension, commitment_preimage, find_invoice_commitment_for_tx,
+        invoice_commitment_hash, normalize_shards, parse_invoice_commitment, verify_invoice_commitment,
+        InvoiceCommitmentInput, APPLICATION_EXT_INVOICE_COMMITMENT, INVOICE_COMMITMENT_DOMAIN,
+        INVOICE_COMMITMENT_PAYLOAD_LEN, INVOICE_COMMITMENT_VERSION,
+    };
+    pub use crate::sam_op::{
+        fee_with_registry_flow, find_sam_op, SamOp, SamOpError, CONSENSUS_EXT_SAM_OP, SAM_OP_VERSION,
+    };
+    pub use crate::sam_provider_meta::{
+        meta_hash_of_encoded, verify_meta_preimage, SamProviderMeta, SamProviderMetaError,
+        SAM_PROVIDER_META_MAX_LEN, SAM_PROVIDER_META_TAG, SAM_PROVIDER_META_VERSION,
+        SAM_SCHEME_S0_NATIVE_ESCROW, SAM_SCHEME_S1_FLOAT_CLEARING, SAM_SCHEME_S2_POLICY_COSIGN,
+        SAM_SCHEME_S3_EXTERNAL_INSTANT,
+    };
+    pub use crate::sam_registry_root::{
+        build_sam_registry_root_extension, check_sam_registry_root_extension, empty_registry_merkle_root,
+        find_sam_registry_root, prove_sam_slot, registry_merkle_root, sam_slot_leaf, SamRegistryRoot,
+        SamSlotMeta, SamSlotProof, CONSENSUS_EXT_SAM_REGISTRY_ROOT, EMPTY_SAM_SLOT_META_HASH,
+        SAM_REGISTRY_ROOT_LEN, SAM_REGISTRY_ROOT_VERSION, SAM_SLOT_LEAF_TAG, SAM_SLOT_TREE_DEPTH,
+    };
+    pub use crate::short_addr::{
+        attach_short_addr_hints, check_hinted_flat_recipients, check_hinted_recipients,
+        compact_flat_tx_size_bytes, expand_hints, expand_outputs, find_short_addr_hints, hint_epoch_of_height,
+        hint_epoch_start_height, hint_horizon_height, plan_hint_expiry, HintChainGeometry, HintExpiry,
+        MIN_HINT_WINDOW_BLOCKS, SamHintError,
+        SamSlotTable, SamSnapshot, SamTableSlot, ShortAddrHint, ShortAddrHints,
+        CONSENSUS_EXT_SHORT_ADDR_HINTS, COMPACT_OUTPUT_SIZE, FIRST_ASSIGNABLE_SAM_SLOT, MAX_SAM_SLOTS,
+        SHORT_ADDR_HINTS_VERSION,
+    };
 
     pub mod types {
         pub use crate::transaction_impl::*;

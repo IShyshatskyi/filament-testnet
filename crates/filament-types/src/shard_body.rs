@@ -254,6 +254,9 @@ impl TxInclusionProof {
 pub struct BeaconEpochRecordProof {
     /// The record's 17-byte payload.
     pub payload: Vec<u8>,
+    /// The SAM registry Merkle root from the same coinbase, when the block carries `0x0022`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sam_registry_root: Option<[u8; 32]>,
     /// Sibling path of leaf 0 (the coinbase slot, replaced by the extension leaf).
     pub path: Vec<[u8; 32]>,
 }
@@ -262,7 +265,7 @@ impl BeaconEpochRecordProof {
     /// The record, when the payload parses and sits at leaf 0 under `body_root`.
     pub fn verify(&self, body_root: &[u8; 32]) -> Option<crate::beacon_epoch_record::BeaconEpochRecord> {
         let record = crate::beacon_epoch_record::BeaconEpochRecord::from_bytes(&self.payload)?;
-        let leaf = crate::beacon_epoch_record::beacon_ext_leaf(Some(&self.payload));
+        let leaf = crate::beacon_epoch_record::beacon_ext_leaf(Some(&self.payload), self.sam_registry_root.as_ref());
         verify_tx_merkle_path(0, &leaf, &self.path, body_root).then_some(record)
     }
 }
@@ -280,6 +283,7 @@ mod beacon_epoch_record_proof_tests {
     fn node_vector() -> (BeaconEpochRecordProof, [u8; 32]) {
         let proof = BeaconEpochRecordProof {
             payload: hex::decode("0700000000000109ffff00090600040003").unwrap(),
+            sam_registry_root: None,
             path: [
                 "2abd95278b1502f67059e31972dfc8ef7274da4f34ef42d22f00ec3ac6ada3cd",
                 "20e64c355de1d83ed8c51dbfb9226ca1b724b90e3f48f3b30db2d6b5ea155b87",

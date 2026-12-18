@@ -17,13 +17,20 @@ use serde_json::Value;
 use crate::mmr_client::filament_wallet::FilamentWallet;
 use crate::mmr_client::multi_chain_client::MultiChainClient;
 use crate::wallet::escrow::{
-    build_payment, build_recovery, new_policy, EscrowError, EscrowOutpoint, EscrowRecord, EscrowStore,
+    build_payment, build_recovery, new_policy, EscrowError, EscrowOutpoint, EscrowRecord, EscrowStore, HeldPayment,
 };
+use network_common::common::ipp::NearHMargins;
 
-/// Default room between the tip and H when opening (return window W + provider margin).
-pub const DEFAULT_MIN_LEAD_BLOCKS: u32 = 144;
-/// Default blocks that must remain before H for a new payment to settle in time.
-pub const DEFAULT_MIN_BLOCKS_LEFT: u32 = 6;
+/// The wallet's own near-H floor for a chain (`None` = beacon): the approved defaults in blocks of
+/// that chain, from the network's shard calibration. A provider's terms only raise it.
+pub fn app_floor(client: &MultiChainClient, shard_id: Option<u16>) -> NearHMargins {
+    NearHMargins::default_for_chain(shard_id.is_none(), client.shard_calibration())
+}
+
+/// Margins the wallet applies to `record`: its provider's advertised terms, never below `floor`.
+pub fn record_margins(record: &EscrowRecord, floor: NearHMargins) -> NearHMargins {
+    record.provider_margins.map_or(floor, |m| m.at_least(floor))
+}
 
 #[derive(Debug)]
 pub enum EscrowApiError {
@@ -129,22 +136,190 @@ pub struct EscrowView {
     /// Verified tip of the escrow's chain, when synced.
     pub tip_height: Option<u32>,
     /// `"empty"` (no funding output yet), `"open"` (cooperative payments possible),
-    /// `"closing"` (fewer than [`DEFAULT_MIN_BLOCKS_LEFT`] blocks before H),
+    /// `"closing"` (fewer than `max_W + R + SAFE_WINDOW` blocks left before H: no new payment),
     /// `"recoverable"` (tip ≥ H: payer-only recovery), `"unknown"` (no tip).
     pub state: &'static str,
     pub backed_up: bool,
+    /// Margins the wallet applies to this escrow (provider terms raised to the wallet's floor).
+    pub margins: NearHMargins,
+    /// The provider's longest delivery window (0 for an escrow opened by hand).
+    pub max_window_blocks: u32,
+    /// Last tip height at which a new payment is still accepted; `None` when none ever is.
+    pub last_pay_tip: Option<u32>,
+    /// Held payments with their state (`held_state`).
+    pub payments: Vec<HeldPaymentView>,
 }
 
-pub(crate) fn view(record: EscrowRecord, tip: Option<u32>) -> EscrowView {
+/// A held payment and where it stands.
+#[derive(Debug, Clone, Serialize)]
+pub struct HeldPaymentView {
+    #[serde(flatten)]
+    pub payment: HeldPayment,
+    /// See [`held_state`].
+    pub state: &'static str,
+}
+
+/// Where a held payment stands at `tip` (last applied height), H = `unlock_height`:
+/// `"spent"` (its escrow outputs are gone: in a block), `"unknown"` (no tip),
+/// `"held"` (tip < window_end), `"releasing"` (window_end ≤ tip < settle_by),
+/// `"late"` (settle_by ≤ tip < settle_by + I: should be in a block by now),
+/// `"at_risk"` (settle_by + I ≤ tip < H: the inclusion margin is used up),
+/// `"recoverable"` (tip ≥ H and not spent: the payer recovers the outputs).
+pub fn held_state(p: &HeldPayment, record: &EscrowRecord, tip: Option<u32>, margins: &NearHMargins) -> &'static str {
+    let still_unspent = p
+        .outpoints
+        .iter()
+        .any(|o| record.outpoints.iter().any(|x| x.height == o.height && x.output_idx == o.output_idx));
+    if !still_unspent {
+        return "spent";
+    }
+    let Some(t) = tip else { return "unknown" };
+    if t >= record.unlock_height {
+        "recoverable"
+    } else if t >= p.settle_by_height.saturating_add(margins.inclusion_blocks) {
+        "at_risk"
+    } else if t >= p.settle_by_height {
+        "late"
+    } else if t >= p.window_end_height {
+        "releasing"
+    } else {
+        "held"
+    }
+}
+
+/// `tip` is the last applied height, so `H − n < closing` with `n = tip + 1` reads
+/// `tip + closing ≥ H`. `closing` is `max_W + R + SAFE_WINDOW`, the same lead
+/// `ipp_api::pay_at_tip` requires before it hands out the payer's half.
+pub(crate) fn view(record: EscrowRecord, tip: Option<u32>, floor: NearHMargins) -> EscrowView {
     let value_atoms = record.outpoints.iter().map(|o| o.value_atoms).sum();
+    let margins = record_margins(&record, floor);
+    let max_window_blocks = record.provider_max_window_blocks.unwrap_or(0);
+    let closing = margins.acceptance_blocks(max_window_blocks);
     let state = match tip {
         _ if record.outpoints.is_empty() => "empty",
         None => "unknown",
         Some(t) if t >= record.unlock_height => "recoverable",
-        Some(t) if t.saturating_add(DEFAULT_MIN_BLOCKS_LEFT) >= record.unlock_height => "closing",
+        Some(t) if t.saturating_add(closing) >= record.unlock_height => "closing",
         Some(_) => "open",
     };
-    EscrowView { backed_up: record.backed_up_at_ms.is_some(), record, value_atoms, tip_height: tip, state }
+    let last_pay_tip = record.unlock_height.checked_sub(closing).and_then(|h| h.checked_sub(1));
+    let payments = record
+        .held_payments
+        .iter()
+        .map(|p| HeldPaymentView { state: held_state(p, &record, tip, &margins), payment: p.clone() })
+        .collect();
+    EscrowView {
+        backed_up: record.backed_up_at_ms.is_some(),
+        record,
+        value_atoms,
+        tip_height: tip,
+        state,
+        margins,
+        max_window_blocks,
+        last_pay_tip,
+        payments,
+    }
+}
+
+// ─── Escrow outputs as the nodes see them ─────────────────────────────────────
+
+/// One escrow output as Keystone `GET /shard/{id}/utxo/{h}/{i}` (`/chain/utxo/{h}/{i}` for the
+/// beacon chain) reports it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum NodeOutput {
+    Unspent { value_atoms: u64, recipient_hex: String },
+    Spent,
+    /// No output at that position.
+    Missing,
+}
+
+/// What each answering node said about one output. Nodes that did not answer are left out.
+#[derive(Debug, Clone, Serialize)]
+pub struct OutputReport {
+    pub height: u32,
+    pub output_idx: u16,
+    /// `(endpoint, answer)` per node that answered.
+    pub answers: Vec<(String, NodeOutput)>,
+}
+
+impl OutputReport {
+    /// The common answer, when at least one node answered and all agree.
+    pub fn agreed(&self) -> Option<&NodeOutput> {
+        let first = &self.answers.first()?.1;
+        self.answers.iter().all(|(_, a)| a == first).then_some(first)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct UtxoBody {
+    #[serde(default)]
+    spent: bool,
+    #[serde(default)]
+    value: Option<u64>,
+    #[serde(default)]
+    recipient: Option<String>,
+}
+
+/// Ask every Keystone endpoint about each output. A node's word, not a proof: callers require
+/// all answering nodes to agree (D12) and say how many answered.
+pub async fn node_outputs(
+    http: &reqwest::Client,
+    endpoints: &[String],
+    shard_id: Option<u16>,
+    outpoints: &[network_common::common::ipp::Outpoint],
+) -> Vec<OutputReport> {
+    let mut out = Vec::with_capacity(outpoints.len());
+    for o in outpoints {
+        let mut answers = Vec::new();
+        for ep in endpoints {
+            let base = ep.trim_end_matches('/');
+            let url = match shard_id {
+                Some(s) => format!("{base}/shard/{s}/utxo/{}/{}", o.height, o.output_idx),
+                None => format!("{base}/chain/utxo/{}/{}", o.height, o.output_idx),
+            };
+            let Ok(r) = http.get(&url).timeout(std::time::Duration::from_secs(5)).send().await else { continue };
+            let answer = match r.status() {
+                reqwest::StatusCode::NOT_FOUND => {
+                    // 404 is also "shard not registered"; only "no output" counts as an answer.
+                    let body: Value = r.json().await.unwrap_or(Value::Null);
+                    if body["error"].as_str().is_some_and(|e| e.contains("no output")) {
+                        NodeOutput::Missing
+                    } else {
+                        continue;
+                    }
+                }
+                s if s.is_success() => match r.json::<UtxoBody>().await {
+                    Ok(b) if b.spent => NodeOutput::Spent,
+                    Ok(UtxoBody { value: Some(v), recipient: Some(rc), .. }) => {
+                        NodeOutput::Unspent { value_atoms: v, recipient_hex: rc }
+                    }
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            answers.push((base.to_string(), answer));
+        }
+        out.push(OutputReport { height: o.height, output_idx: o.output_idx, answers });
+    }
+    out
+}
+
+/// Payments past their window whose outputs every answering node reports spent are in a block:
+/// mark them `"spent"` before the outpoint watch catches up (and before an at-risk alert).
+async fn refresh_from_nodes(v: &mut EscrowView, http: &reqwest::Client, endpoints: &[String]) {
+    if endpoints.is_empty() {
+        return;
+    }
+    for p in &mut v.payments {
+        if !matches!(p.state, "releasing" | "late" | "at_risk" | "recoverable") {
+            continue;
+        }
+        let reports = node_outputs(http, endpoints, v.record.shard_id, &p.payment.outpoints).await;
+        if !reports.is_empty() && reports.iter().all(|r| r.agreed() == Some(&NodeOutput::Spent)) {
+            p.state = "spent";
+        }
+    }
 }
 
 // ─── Funding-output watch (indexer) ───────────────────────────────────────────
@@ -335,11 +510,21 @@ pub fn apply_outpoint_gone(store: &EscrowStore, shard_id: u16, height: u32, outp
     Ok(gone)
 }
 
-pub async fn list(store: &EscrowStore, client: &MultiChainClient) -> Result<Vec<EscrowView>> {
+/// Every escrow with its state. Held payments past their window are checked against the
+/// wallet's Keystone endpoints (`http`, `endpoints`; empty = no check).
+pub async fn list(
+    store: &EscrowStore,
+    client: &MultiChainClient,
+    http: &reqwest::Client,
+    endpoints: &[String],
+) -> Result<Vec<EscrowView>> {
     let mut out = Vec::new();
     for r in store.list()? {
         let tip = local_tip(client, r.shard_id).await;
-        out.push(view(r, tip));
+        let floor = app_floor(client, r.shard_id);
+        let mut v = view(r, tip, floor);
+        refresh_from_nodes(&mut v, http, endpoints).await;
+        out.push(v);
     }
     Ok(out)
 }
@@ -348,15 +533,216 @@ pub async fn list(store: &EscrowStore, client: &MultiChainClient) -> Result<Vec<
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct OpenEscrowRequest {
+    /// Manual provider key (64 hex). Prefer [`Self::provider_slot_id`] when thin sync is up.
+    #[serde(default)]
     pub provider_pk_hex: String,
+    /// SAM slot id: Filament verifies `slot → address` and uses the address as `provider_pk`.
+    #[serde(default)]
+    pub provider_slot_id: Option<u16>,
     pub unlock_height: u32,
     /// `None` = beacon chain; `Some(n)` = shard n (0-indexed).
     #[serde(default)]
     pub shard_id: Option<u16>,
     #[serde(default)]
     pub provider_label: String,
+    /// Extra lead above the floor `R + SAFE_WINDOW` (e.g. the provider's return window); can
+    /// only raise it.
     #[serde(default)]
     pub min_lead_blocks: Option<u32>,
+    /// POL-3 advanced escape: skip the issuer's client policy (deny / allow / epoch gate).
+    /// Label in UX as bypassing the policy channel, not as "verified by Filament's policy."
+    #[serde(default)]
+    pub bypass_sam_policy: bool,
+}
+
+/// Proven (or pasted) provider identity for escrow / IPP open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedProvider {
+    pub provider_pk: [u8; 32],
+    pub slot_id: Option<u16>,
+    /// From the S4 leaf when resolved via SAM; zeros for paste-only.
+    pub meta_hash: [u8; 32],
+    /// Verified OQ-16 P-2 endpoint from slot meta (when published).
+    pub endpoint: Option<String>,
+    /// Optional display label from slot meta.
+    pub meta_label: Option<String>,
+    /// P-2 `terms_hash` when meta verified; `None` when absent / paste-only.
+    pub terms_hash: Option<[u8; 32]>,
+    /// Scheme catalog ids from verified meta (empty when unknown).
+    pub schemes: Vec<u8>,
+}
+
+/// Where the open path took the provider endpoint from (persisted on [`EscrowRecord`]).
+pub fn endpoint_source_label(pasted_url: bool, has_verified_endpoint: bool) -> &'static str {
+    if pasted_url {
+        "paste"
+    } else if has_verified_endpoint {
+        "verified_meta"
+    } else {
+        "none"
+    }
+}
+
+/// Persist slot / P-2 provenance on an escrow after resolve.
+pub fn persist_resolved_provenance(
+    store: &crate::wallet::escrow::EscrowStore,
+    id: &str,
+    resolved: &ResolvedProvider,
+    endpoint_source: &str,
+) -> Result<crate::wallet::escrow::EscrowRecord> {
+    use network_common::transaction::EMPTY_SAM_SLOT_META_HASH;
+    let meta_hash_hex = if resolved.meta_hash == EMPTY_SAM_SLOT_META_HASH || resolved.meta_hash == [0u8; 32]
+    {
+        None
+    } else {
+        Some(hex::encode(resolved.meta_hash))
+    };
+    let terms_hash_hex = resolved.terms_hash.map(hex::encode);
+    Ok(store.set_provider_provenance(
+        id,
+        resolved.slot_id,
+        meta_hash_hex,
+        terms_hash_hex,
+        resolved.schemes.clone(),
+        endpoint_source,
+        resolved.endpoint.as_deref(),
+    )?)
+}
+
+/// Newest trusted beacon governance epoch from thin sync (0 if not ready).
+pub fn trusted_beacon_epoch(client: &MultiChainClient) -> u32 {
+    #[cfg(feature = "full-node")]
+    {
+        use crate::mmr_client::thin_chain::ThinState;
+        use crate::mmr_client::thin_epoch::newest_trusted_epoch;
+        client
+            .thin_beacon_slot()
+            .and_then(|s| s.state().map(|st| newest_trusted_epoch(st, client.epoch_length())))
+            .unwrap_or(0)
+    }
+    #[cfg(not(feature = "full-node"))]
+    {
+        let _ = client;
+        0
+    }
+}
+
+/// Resolve the provider's x-only key: SAM slot proof when `slot_id` is set, else a pasted hex key.
+///
+/// When both are set, the pasted key must equal the proven address (defence in depth).
+pub async fn resolve_provider_pk(
+    wallet: &FilamentWallet,
+    client: &MultiChainClient,
+    slot_id: Option<u16>,
+    provider_pk_hex: &str,
+) -> Result<ResolvedProvider> {
+    let pasted = provider_pk_hex.trim();
+    if let Some(slot) = slot_id {
+        #[cfg(feature = "full-node")]
+        {
+            use crate::mmr_client::thin_chain::ThinState;
+            use crate::mmr_client::thin_sam::resolve_provider_slot;
+            let beacon = client
+                .thin_beacon_slot()
+                .and_then(|s| s.state().cloned())
+                .ok_or_else(|| {
+                    EscrowApiError::Unavailable(
+                        "thin beacon sync is required to resolve a SAM slot — wait for sync or paste the provider key"
+                            .into(),
+                    )
+                })?;
+            let anchor = client.thin_bitcoin_anchor().ok_or_else(|| {
+                EscrowApiError::Unavailable(
+                    "thin sync has not recorded the genesis bitcoin anchor yet".into(),
+                )
+            })?;
+            let urls = wallet.keystone_endpoints();
+            if urls.is_empty() {
+                return Err(EscrowApiError::Unavailable(
+                    "no Keystone endpoints configured — cannot fetch a SAM slot proof".into(),
+                ));
+            }
+            let resolved = resolve_provider_slot(
+                wallet.http_client(),
+                urls,
+                &beacon,
+                anchor,
+                client.epoch_length(),
+                slot,
+            )
+            .await
+            .map_err(EscrowApiError::BadRequest)?;
+            if !pasted.is_empty() {
+                let pasted_pk = hex32(pasted, "provider_pk_hex")?;
+                if pasted_pk != resolved.proof.address {
+                    return Err(EscrowApiError::BadRequest(format!(
+                        "pasted provider key does not match SAM slot {slot}'s proven address"
+                    )));
+                }
+            }
+            let (endpoint, meta_label, terms_hash, schemes) = match resolved.meta {
+                Some(m) => {
+                    let label = if m.label.is_empty() { None } else { Some(m.label) };
+                    (Some(m.endpoint), label, Some(m.terms_hash), m.schemes)
+                }
+                None => (None, None, None, Vec::new()),
+            };
+            return Ok(ResolvedProvider {
+                provider_pk: resolved.proof.address,
+                slot_id: Some(slot),
+                meta_hash: resolved.proof.meta_hash,
+                endpoint,
+                meta_label,
+                terms_hash,
+                schemes,
+            });
+        }
+        #[cfg(not(feature = "full-node"))]
+        {
+            let _ = (wallet, client, slot);
+            return Err(EscrowApiError::Unavailable(
+                "SAM slot resolution needs the full-node / thin-sync build".into(),
+            ));
+        }
+    }
+    if pasted.is_empty() {
+        return Err(EscrowApiError::BadRequest(
+            "provide a SAM slot id (preferred) or a 64-hex provider key".into(),
+        ));
+    }
+    Ok(ResolvedProvider {
+        provider_pk: hex32(pasted, "provider_pk_hex")?,
+        slot_id: None,
+        meta_hash: [0u8; 32],
+        endpoint: None,
+        meta_label: None,
+        terms_hash: None,
+        schemes: Vec::new(),
+    })
+}
+
+/// POL-3: refuse denied / non-allowlisted providers when the policy channel is active.
+pub fn admit_resolved_provider(
+    policy: Option<&crate::mmr_client::sam_policy_cache::PolicyAdmitCtx<'_>>,
+    resolved: &ResolvedProvider,
+    bypass_sam_policy: bool,
+) -> Result<()> {
+    use crate::mmr_client::sam_policy::SamPolicyFeature;
+    use crate::mmr_client::sam_policy_cache::admit_provider;
+    let meta = if resolved.meta_hash != [0u8; 32] {
+        Some(&resolved.meta_hash)
+    } else {
+        None
+    };
+    admit_provider(
+        policy,
+        SamPolicyFeature::ESCROW_OPEN,
+        resolved.slot_id,
+        &resolved.provider_pk,
+        meta,
+        bypass_sam_policy,
+    )
+    .map_err(|e| EscrowApiError::BadRequest(e.to_string()))
 }
 
 /// Store a new policy (back it up before funding: spec §5.2). The funding transaction
@@ -367,15 +753,21 @@ pub async fn open(
     wallet: &FilamentWallet,
     client: &MultiChainClient,
     req: &OpenEscrowRequest,
+    policy: Option<&crate::mmr_client::sam_policy_cache::PolicyAdmitCtx<'_>>,
 ) -> Result<EscrowView> {
-    let provider_pk = hex32(&req.provider_pk_hex, "provider_pk_hex")?;
+    let resolved =
+        resolve_provider_pk(wallet, client, req.provider_slot_id, &req.provider_pk_hex).await?;
+    admit_resolved_provider(policy, &resolved, req.bypass_sam_policy)?;
     let tip = require_tip(client, req.shard_id).await?;
-    let lead = req.min_lead_blocks.unwrap_or(DEFAULT_MIN_LEAD_BLOCKS);
-    let policy = wallet
-        .with_signing_key(|k| new_policy(k, provider_pk, req.unlock_height, tip, lead))
+    let floor = app_floor(client, req.shard_id);
+    let lead = req.min_lead_blocks.unwrap_or(0).max(floor.closing_blocks());
+    let policy_escrow = wallet
+        .with_signing_key(|k| new_policy(k, resolved.provider_pk, req.unlock_height, tip, lead))
         .map_err(EscrowApiError::BadRequest)??;
-    let rec = store.add(&policy, req.shard_id, &req.provider_label)?;
-    Ok(view(rec, Some(tip)))
+    let mut rec = store.add(&policy_escrow, req.shard_id, &req.provider_label)?;
+    let source = endpoint_source_label(false, resolved.endpoint.is_some());
+    rec = persist_resolved_provenance(store, &rec.id, &resolved, source)?;
+    Ok(view(rec, Some(tip), floor))
 }
 
 pub fn add_outpoint(store: &EscrowStore, id: &str, o: EscrowOutpoint) -> Result<EscrowRecord> {
@@ -439,6 +831,7 @@ pub struct PayRequest {
     /// Escrow outputs to spend; default all.
     #[serde(default)]
     pub outpoints: Option<Vec<OutpointRef>>,
+    /// Blocks that must be left before H; can only raise the margins' floor.
     #[serde(default)]
     pub min_blocks_left: Option<u32>,
 }
@@ -491,21 +884,24 @@ pub async fn pay(
 ) -> Result<PayResponse> {
     let record = store.get(id)?;
     let tip = require_tip(client, record.shard_id).await?;
-    pay_at_tip(store, wallet, id, req, tip)
+    let min_left = record_margins(&record, app_floor(client, record.shard_id))
+        .acceptance_blocks(record.provider_max_window_blocks.unwrap_or(0));
+    pay_at_tip(store, wallet, id, req, tip, min_left)
 }
 
-/// [`pay`] with the verified tip given (the caller got it from the light client).
+/// [`pay`] with the verified tip and the least blocks that must be left before H given.
 pub fn pay_at_tip(
     store: &EscrowStore,
     wallet: &FilamentWallet,
     id: &str,
     req: &PayRequest,
     tip: u32,
+    min_blocks_left: u32,
 ) -> Result<PayResponse> {
     let record = store.get(id)?;
     let to = hex32(&req.to_hex, "to_hex")?;
     let outpoints = pick(&record, &req.outpoints)?;
-    let left = req.min_blocks_left.unwrap_or(DEFAULT_MIN_BLOCKS_LEFT);
+    let left = req.min_blocks_left.unwrap_or(0).max(min_blocks_left);
     let pay = wallet
         .with_signing_key(|k| build_payment(&record, &outpoints, k, to, req.amount_atoms, req.fee_atoms, tip, left))
         .map_err(EscrowApiError::BadRequest)??;
@@ -615,18 +1011,87 @@ mod tests {
             backed_up_at_ms: None,
             provider_url: None,
             session_id: None,
+            provider_slot_id: None,
+            meta_hash_hex: None,
+            terms_hash_hex: None,
+            provider_schemes: Vec::new(),
+            endpoint_source: None,
+            provider_margins: None,
+            provider_max_window_blocks: None,
+            held_payments: Vec::new(),
         }
     }
 
     #[test]
+    fn paste_only_resolve_needs_a_64_hex_key() {
+        // Sync check of the paste branch (no thin sync / slot).
+        let pasted = "aa".repeat(32);
+        let bad = hex32("zz", "provider_pk_hex");
+        assert!(bad.is_err());
+        assert_eq!(hex32(&pasted, "provider_pk_hex").unwrap(), [0xaa; 32]);
+    }
+
+    #[test]
     fn view_state_follows_tip_and_h() {
+        // Beacon floor: R 6 + I 4 + F 100 = 110 blocks; the record's H is 1000.
+        let floor = NearHMargins::default_for_chain(true, 16);
+        let r = |o: Vec<EscrowOutpoint>| EscrowRecord { unlock_height: 1000, ..rec(o) };
         let o = vec![EscrowOutpoint { height: 5, output_idx: 0, value_atoms: 700 }];
-        assert_eq!(view(rec(vec![]), Some(10)).state, "empty");
-        assert_eq!(view(rec(o.clone()), None).state, "unknown");
-        assert_eq!(view(rec(o.clone()), Some(50)).state, "open");
-        assert_eq!(view(rec(o.clone()), Some(94)).state, "closing");
-        assert_eq!(view(rec(o.clone()), Some(100)).state, "recoverable");
-        assert_eq!(view(rec(o), Some(50)).value_atoms, 700);
+        assert_eq!(view(r(vec![]), Some(10), floor).state, "empty");
+        assert_eq!(view(r(o.clone()), None, floor).state, "unknown");
+        // n = tip + 1: tip 889 leaves 110 blocks (open), tip 890 leaves 109 (closing).
+        assert_eq!(view(r(o.clone()), Some(889), floor).state, "open");
+        assert_eq!(view(r(o.clone()), Some(890), floor).state, "closing");
+        assert_eq!(view(r(o.clone()), Some(1000), floor).state, "recoverable");
+        assert_eq!(view(r(o.clone()), Some(50), floor).value_atoms, 700);
+        // A provider's larger F moves "closing" earlier; a smaller one cannot move it later.
+        let mut wide = r(o.clone());
+        wide.provider_margins = Some(NearHMargins { finality_blocks: 200, ..floor });
+        assert_eq!(view(wide, Some(800), floor).state, "closing");
+        let mut narrow = r(o.clone());
+        narrow.provider_margins = Some(NearHMargins { finality_blocks: 1, ..floor });
+        assert_eq!(view(narrow, Some(890), floor).state, "closing");
+
+        // Last tip for a new payment: H − (max_W + R + SAFE) − 1, the same bound pay applies.
+        assert_eq!(view(r(o.clone()), Some(10), floor).last_pay_tip, Some(889));
+        let mut win = r(o.clone());
+        win.provider_max_window_blocks = Some(40);
+        let v = view(win.clone(), Some(849), floor);
+        assert_eq!((v.last_pay_tip, v.state, v.max_window_blocks), (Some(849), "open", 40));
+        assert_eq!(view(win, Some(850), floor).state, "closing");
+        let mut tiny = r(o);
+        tiny.unlock_height = 110;
+        assert_eq!(view(tiny, Some(0), floor).last_pay_tip, None);
+    }
+
+    #[test]
+    fn held_state_boundaries() {
+        use network_common::common::ipp::{Outpoint, SignedMessage};
+        let floor = NearHMargins::default_for_chain(true, 16); // I = 4
+        let mut r = EscrowRecord { unlock_height: 1000, ..rec(vec![EscrowOutpoint { height: 5, output_idx: 0, value_atoms: 700 }]) };
+        let p = HeldPayment {
+            payment_request_id: "x".into(),
+            txid_hex: String::new(),
+            merchant_hex: String::new(),
+            amount_atoms: 1,
+            fee_atoms: 1,
+            outpoints: vec![Outpoint { height: 5, output_idx: 0 }],
+            window_end_height: 700,
+            settle_by_height: 706,
+            created_at_ms: 0,
+            commitment: SignedMessage { msg_type: String::new(), body: String::new(), signer_pk_hex: String::new(), sig_hex: String::new() },
+            dispute_case_ref: None,
+        };
+        let s = |t| held_state(&p, &r, t, &floor);
+        assert_eq!(s(None), "unknown");
+        assert_eq!((s(Some(699)), s(Some(700))), ("held", "releasing"));
+        assert_eq!((s(Some(705)), s(Some(706))), ("releasing", "late"));
+        assert_eq!((s(Some(709)), s(Some(710))), ("late", "at_risk"));
+        assert_eq!((s(Some(999)), s(Some(1000))), ("at_risk", "recoverable"));
+        r.outpoints.clear();
+        assert_eq!(held_state(&p, &r, Some(710), &floor), "spent");
+        r.held_payments = vec![p.clone()];
+        assert_eq!(view(r, Some(710), floor).payments[0].state, "spent");
     }
 
     /// Funding watch against a fake indexer: new outputs are added, an indexed-and-missing

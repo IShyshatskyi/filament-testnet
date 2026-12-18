@@ -65,6 +65,82 @@ pub struct FiatTerms {
     pub rate_time_unix: u64,
 }
 
+// ─── Near-H margins (R-IPP-NEAR-H-1, owner-approved Dec 11, 2026) ─────────────
+//
+// All counts are blocks of the escrow's chain. A beacon interval is 1 beacon block or
+// `shard_calibration` shard blocks. `n` is the next block height (tip + 1). A payment with a
+// delivery window of `W` blocks is accepted when `H − n ≥ W + R + SAFE_WINDOW`; then
+// `window_end = n + W`, `settle_by = window_end + R`, and `SAFE_WINDOW = I + F` blocks remain
+// after `settle_by` for inclusion and finality before the payer can recover the output.
+
+/// Beacon intervals from broadcast to inclusion (`I`): congestion and one rebroadcast.
+pub const INCLUSION_BEACON_INTERVALS: u32 = 4;
+/// Beacon intervals between the end of the delivery window and `settle_by` (`R`).
+pub const RELEASE_BEACON_INTERVALS: u32 = 6;
+/// Finality depth (`F`) when the nodes' resolved reorg depth is unknown: the P2P layer's
+/// defaults for an unconfigured node (`UNCONFIGURED_DEPTH_SHARD` / `_BEACON` in `p2p-proto`).
+pub const DEFAULT_FINALITY_BLOCKS_SHARD: u32 = 256;
+pub const DEFAULT_FINALITY_BLOCKS_BEACON: u32 = 100;
+/// A provider requires this multiple of the TX-12 fee floor at intake: the fee is signed by the
+/// payer and cannot be raised when the floor rises before broadcast.
+pub const FEE_HEADROOM_FACTOR: u64 = 2;
+
+/// `I`, `F` and `R` for one chain. A provider advertises its own in `OpenBalanceAck`; a wallet
+/// applies the componentwise maximum of those and its own floor ([`NearHMargins::at_least`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NearHMargins {
+    /// `I`: blocks from broadcast to inclusion.
+    pub inclusion_blocks: u32,
+    /// `F`: depth at which a payment is final (the nodes' resolved reorg depth).
+    pub finality_blocks: u32,
+    /// `R`: blocks from the end of the delivery window to `settle_by`.
+    pub release_blocks: u32,
+}
+
+impl NearHMargins {
+    /// `I` and `R` from their beacon-interval counts; `finality_blocks` from the node config.
+    pub fn for_chain(is_beacon: bool, shard_calibration: u32, finality_blocks: u32) -> Self {
+        let per_interval = if is_beacon { 1 } else { shard_calibration.max(1) };
+        Self {
+            inclusion_blocks: INCLUSION_BEACON_INTERVALS.saturating_mul(per_interval),
+            finality_blocks,
+            release_blocks: RELEASE_BEACON_INTERVALS.saturating_mul(per_interval),
+        }
+    }
+
+    /// [`Self::for_chain`] with the unconfigured-node finality depth.
+    pub fn default_for_chain(is_beacon: bool, shard_calibration: u32) -> Self {
+        let f = if is_beacon { DEFAULT_FINALITY_BLOCKS_BEACON } else { DEFAULT_FINALITY_BLOCKS_SHARD };
+        Self::for_chain(is_beacon, shard_calibration, f)
+    }
+
+    /// `SAFE_WINDOW = I + F`: blocks H must leave after `settle_by`.
+    pub fn safe_window(&self) -> u32 {
+        self.inclusion_blocks.saturating_add(self.finality_blocks)
+    }
+
+    /// `R + SAFE_WINDOW`: with fewer blocks left before H (`H − n`), no payment is accepted.
+    pub fn closing_blocks(&self) -> u32 {
+        self.release_blocks.saturating_add(self.safe_window())
+    }
+
+    /// `W + R + SAFE_WINDOW`: blocks that must be left before H to accept a payment with a
+    /// delivery window of `window_blocks`. Also the least lead H needs at open, with `W` the
+    /// provider's longest window.
+    pub fn acceptance_blocks(&self, window_blocks: u32) -> u32 {
+        window_blocks.saturating_add(self.closing_blocks())
+    }
+
+    /// Componentwise maximum: terms never go below `floor`.
+    pub fn at_least(self, floor: Self) -> Self {
+        Self {
+            inclusion_blocks: self.inclusion_blocks.max(floor.inclusion_blocks),
+            finality_blocks: self.finality_blocks.max(floor.finality_blocks),
+            release_blocks: self.release_blocks.max(floor.release_blocks),
+        }
+    }
+}
+
 // ─── Messages (§2 table) ──────────────────────────────────────────────────────
 
 /// A typed IPP message; `TYPE` is its tag in `SignedMessage` and in the signed digest.
@@ -103,6 +179,10 @@ pub struct OpenBalanceAck {
     pub provider_pk_hex: String,
     pub unlock_height: u32,
     pub policy_hash_hex: String,
+    /// The provider's near-H margins for this escrow's chain.
+    pub margins: NearHMargins,
+    /// Longest delivery / return window the provider accepts, in escrow-chain blocks.
+    pub max_window_blocks: u32,
 }
 ipp_message!(OpenBalanceAck, "open-balance-ack");
 
@@ -136,6 +216,11 @@ pub struct Commitment {
     pub version: u32,
     /// Provider's registry slot (beacon chain).
     pub provider_id: u32,
+    /// Clearing scheme id (D15 catalog): `0` = S0 native escrow IPP. Omitted on older
+    /// wires ⇒ `0` ([`Default`] via serde). Filament “IPP” remains S0 (D16); non-zero
+    /// schemes must not be labeled as silent IPP.
+    #[serde(default)]
+    pub scheme: u8,
     pub merchant_id: String,
     pub payment_request_id: String,
     pub chain_id: u16,
@@ -148,10 +233,12 @@ pub struct Commitment {
     pub fee_atoms: u64,
     pub fee_payer: FeePayer,
     pub category: String,
-    /// End of the delivery / return window: beacon height and wall-clock date.
+    /// End of the delivery / return window: escrow-chain height and wall-clock date. After it,
+    /// with no dispute open, the provider completes the payment without waiting for the merchant.
     pub window_end_height: u32,
     pub window_end_unix: u64,
-    /// Latest escrow-chain height by which the provider completes the payment.
+    /// Latest escrow-chain height at which the provider broadcasts the completed payment;
+    /// at least `window_end_height`.
     pub settle_by_height: u32,
     pub agreement_hash_hex: String,
     pub kyc_level: String,
@@ -244,12 +331,18 @@ impl std::fmt::Display for IppError {
 impl std::error::Error for IppError {}
 
 impl Commitment {
-    /// Field checks that need no chain state. `unlock_height` is the escrow's H and
-    /// `safety_margin` the provider's margin (blocks); `now_unix` the receiver's clock.
-    pub fn check(&self, unlock_height: u32, safety_margin: u32, now_unix: u64) -> Result<(), IppError> {
+    /// Field checks that need no chain state. `unlock_height` is the escrow's H, `margins` the
+    /// margins the receiver applies (its floor or the provider's terms, whichever is larger);
+    /// `now_unix` the receiver's clock. H must leave `SAFE_WINDOW` blocks after `settle_by`.
+    pub fn check(&self, unlock_height: u32, margins: &NearHMargins, now_unix: u64) -> Result<(), IppError> {
         let bad = |s: &str| Err(IppError::Invalid(s.to_string()));
         if self.version != IPP_VERSION {
             return Err(IppError::UnsupportedVersion(self.version));
+        }
+        // D16: protocol IPP commitments reserve native escrow outpoints. Scheme 3
+        // (partner-settlement / no D1) is refused here until liability copy ships.
+        if self.scheme == 3 {
+            return bad("scheme 3 partner-settlement commitments are not active yet");
         }
         if self.escrow_outpoints.is_empty() || self.amount_atoms == 0 {
             return bad("commitment reserves no escrow output or no amount");
@@ -257,8 +350,13 @@ impl Commitment {
         if (self.settlement == Settlement::Fiat) != self.fiat.is_some() {
             return bad("fiat terms must be present exactly in fiat mode");
         }
-        if self.settle_by_height.saturating_add(safety_margin) >= unlock_height {
-            return bad("settle-by height leaves no safety margin before the escrow unlock height");
+        if self.settle_by_height < self.window_end_height {
+            return bad("settle-by height is before the end of the delivery window");
+        }
+        if unlock_height.saturating_sub(self.settle_by_height) < margins.safe_window()
+            || self.settle_by_height >= unlock_height
+        {
+            return bad("settle-by height leaves less than the inclusion and finality margin before the escrow unlock height");
         }
         if self.expires_at_unix <= self.issued_at_unix || now_unix >= self.expires_at_unix {
             return bad("commitment is expired");
@@ -350,6 +448,7 @@ mod tests {
         Commitment {
             version: IPP_VERSION,
             provider_id: 212,
+            scheme: 0,
             merchant_id: "m-42".into(),
             payment_request_id: "pr-7".into(),
             chain_id: 2,
@@ -404,15 +503,54 @@ mod tests {
         assert_eq!(serde_json::from_str::<SignedMessage>(&wire).unwrap(), signed);
     }
 
+    const SHARD: NearHMargins = NearHMargins { inclusion_blocks: 64, finality_blocks: 256, release_blocks: 96 };
+
+    #[test]
+    fn near_h_margins_follow_the_approved_numbers() {
+        // Mainnet calibration 16: a beacon interval is 16 shard blocks.
+        let shard = NearHMargins::default_for_chain(false, 16);
+        assert_eq!(shard, SHARD);
+        assert_eq!(shard.safe_window(), 320);
+        assert_eq!(shard.closing_blocks(), 416);
+        assert_eq!(shard.acceptance_blocks(144), 560);
+        let beacon = NearHMargins::default_for_chain(true, 16);
+        assert_eq!(beacon, NearHMargins { inclusion_blocks: 4, finality_blocks: 100, release_blocks: 6 });
+        assert_eq!(beacon.safe_window(), 104);
+        assert_eq!(beacon.closing_blocks(), 110);
+        // A provider's terms are raised to the floor field by field, never lowered.
+        let provider = NearHMargins { inclusion_blocks: 32, finality_blocks: 512, release_blocks: 96 };
+        assert_eq!(provider.at_least(SHARD), NearHMargins { inclusion_blocks: 64, finality_blocks: 512, release_blocks: 96 });
+        assert_eq!(NearHMargins::for_chain(false, 0, 7).inclusion_blocks, 4, "calibration 0 counts as 1");
+    }
+
+    #[test]
+    fn commitment_scheme_defaults_to_s0_when_omitted() {
+        let mut c = commitment();
+        let mut v = serde_json::to_value(&c).unwrap();
+        v.as_object_mut().unwrap().remove("scheme");
+        let parsed: Commitment = serde_json::from_value(v).unwrap();
+        assert_eq!(parsed.scheme, 0);
+        c.scheme = 3;
+        assert!(c.check(1_720, &SHARD, 1_790_000_100).is_err());
+    }
+
     #[test]
     fn commitment_checks() {
         let c = commitment();
-        assert!(c.check(2_000, 300, 1_790_000_100).is_ok());
-        assert!(c.check(1_600, 300, 1_790_000_100).is_err(), "settle-by too close to H");
-        assert!(c.check(2_000, 300, 1_790_003_600).is_err(), "expired");
+        // settle_by 1400 + SAFE_WINDOW 320 = 1720: the boundary value passes, one block less does not.
+        assert!(c.check(1_720, &SHARD, 1_790_000_100).is_ok());
+        assert!(c.check(1_719, &SHARD, 1_790_000_100).is_err(), "settle-by too close to H");
+        assert!(c.check(1_400, &SHARD, 1_790_000_100).is_err(), "settle-by at H");
+        assert!(c.check(1_000, &SHARD, 1_790_000_100).is_err(), "settle-by past H");
+        assert!(c.check(2_000, &SHARD, 1_790_003_600).is_err(), "expired");
+        let mut early = c.clone();
+        early.settle_by_height = early.window_end_height - 1;
+        assert!(early.check(2_000, &SHARD, 1_790_000_100).is_err(), "settle-by before window end");
+        early.settle_by_height = early.window_end_height;
+        assert!(early.check(2_000, &SHARD, 1_790_000_100).is_ok(), "settle-by at window end");
         let mut fiat = c.clone();
         fiat.settlement = Settlement::Fiat;
-        assert!(fiat.check(2_000, 300, 1_790_000_100).is_err(), "fiat without terms");
+        assert!(fiat.check(2_000, &SHARD, 1_790_000_100).is_err(), "fiat without terms");
         fiat.fiat = Some(FiatTerms {
             amount_minor: 1_250,
             currency: "EUR".into(),
@@ -420,7 +558,7 @@ mod tests {
             rate_source: "ecb".into(),
             rate_time_unix: 1_790_000_000,
         });
-        assert!(fiat.check(2_000, 300, 1_790_000_100).is_ok());
+        assert!(fiat.check(2_000, &SHARD, 1_790_000_100).is_ok());
         let json = serde_json::to_value(&fiat).unwrap();
         assert_eq!(json["settlement"], "fiat");
         assert_eq!(json["fee_payer"], "merchant");

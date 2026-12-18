@@ -40,15 +40,7 @@ pub enum ChainId {
 }
 
 impl ChainId {
-    /// Convert to string for file paths and database keys
-    pub fn to_string(&self) -> String {
-        match self {
-            ChainId::Beacon => "beacon".to_string(),
-            ChainId::Shard(id) => format!("shard_{}", id),
-        }
-    }
-    
-    /// Parse from string (inverse of to_string)
+    /// Parse from string (inverse of the `Display` form, `ToString::to_string`)
     pub fn from_string(s: &str) -> Result<Self, String> {
         if s == "beacon" {
             Ok(ChainId::Beacon)
@@ -62,9 +54,13 @@ impl ChainId {
     }
 }
 
+/// The string used for file paths and database keys: `beacon`, `shard_<id>`.
 impl std::fmt::Display for ChainId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.to_string())
+        match self {
+            ChainId::Beacon => f.write_str("beacon"),
+            ChainId::Shard(id) => write!(f, "shard_{}", id),
+        }
     }
 }
 

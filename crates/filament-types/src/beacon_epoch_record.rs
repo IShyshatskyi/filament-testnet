@@ -55,18 +55,25 @@ impl BeaconEpochRecord {
     }
 }
 
-/// Leaf 0 of the beacon body root: `BLAKE3(tag || 0x00)` without a record, `BLAKE3(tag || 0x01 || payload)` with one.
-pub fn beacon_ext_leaf(record_payload: Option<&[u8]>) -> [u8; 32] {
+/// Leaf 0 of the beacon body root: `BLAKE3(tag || flags || [payload if bit 0] || [sam_root if bit 1])`.
+/// Bit 0 marks the epoch record (`0x0004`), bit 1 the SAM registry root (`0x0022`). Flags 0 and 1 are
+/// the encoding used before the registry root existed, so those leaves are unchanged.
+pub fn beacon_ext_leaf(record_payload: Option<&[u8]>, sam_registry_root: Option<&[u8; 32]>) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     h.update(BEACON_EXT_LEAF_TAG);
-    match record_payload {
-        None => {
-            h.update(&[0x00]);
-        }
-        Some(p) => {
-            h.update(&[0x01]);
-            h.update(p);
-        }
+    let mut flags = 0u8;
+    if record_payload.is_some() {
+        flags |= 0x01;
+    }
+    if sam_registry_root.is_some() {
+        flags |= 0x02;
+    }
+    h.update(&[flags]);
+    if let Some(p) = record_payload {
+        h.update(p);
+    }
+    if let Some(r) = sam_registry_root {
+        h.update(r);
     }
     h.finalize().into()
 }
@@ -86,8 +93,8 @@ mod tests {
     #[test]
     fn the_ext_leaf_matches_the_node() {
         // Pinned from the node implementation (network-common `beacon_ext_leaf`).
-        assert_eq!(hex::encode(beacon_ext_leaf(None)), "0d91aa65fe6cc06cadffbe7d8c0ce246a634eda49ced1a5edd92a80b89f0f841");
+        assert_eq!(hex::encode(beacon_ext_leaf(None, None)), "0d91aa65fe6cc06cadffbe7d8c0ce246a634eda49ced1a5edd92a80b89f0f841");
         let payload = hex::decode("0700000000000109ffff00090600040003").unwrap();
-        assert_eq!(hex::encode(beacon_ext_leaf(Some(&payload))), "90467c747b9aef09c2e89333ac83cefc18f90a9db93a98e2ebe5a8806dfe0ff5");
+        assert_eq!(hex::encode(beacon_ext_leaf(Some(&payload), None)), "90467c747b9aef09c2e89333ac83cefc18f90a9db93a98e2ebe5a8806dfe0ff5");
     }
 }

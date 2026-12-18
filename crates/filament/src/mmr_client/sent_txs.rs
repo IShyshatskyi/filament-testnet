@@ -85,6 +85,27 @@ pub struct SentTx {
     /// The transaction that spent the inputs instead, as the indexer reported it.
     #[serde(default)]
     pub conflicted_by: Option<String>,
+    /// When set, Filament will send a F2F `PaymentProof` once this send is `included`
+    /// (A6.3 / Path-2 residual). Cleared after a successful send.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payment_proof: Option<PendingPaymentProof>,
+    /// True after a `PaymentProof` for this send was handed to the relay.
+    #[serde(default)]
+    pub payment_proof_sent: bool,
+}
+
+/// Merchant invoice details so the payer can notify them after inclusion.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PendingPaymentProof {
+    /// Invoice id (16 bytes) as lowercase hex.
+    pub invoice_id_hex: String,
+    /// Merchant address (32 bytes) as lowercase hex — F2F relay recipient.
+    pub to_hex: String,
+    /// Merchant F2F public key (33 bytes) as lowercase hex.
+    pub f2f_pubkey_hex: String,
+    /// Index of the invoice payee output in this transaction (0 for a normal Filament send).
+    #[serde(default)]
+    pub payee_output_idx: u16,
 }
 
 impl SentTx {
@@ -141,6 +162,8 @@ impl SentTx {
             stage: None,
             confirmations: 0,
             conflicted_by: None,
+            payment_proof: None,
+            payment_proof_sent: false,
         }
     }
 }
