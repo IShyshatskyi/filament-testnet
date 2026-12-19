@@ -92,6 +92,68 @@ pub struct SentTx {
     /// True after a `PaymentProof` for this send was handed to the relay.
     #[serde(default)]
     pub payment_proof_sent: bool,
+    /// The multi-shard invoice this send is one leg of (`/wallet/send-multi`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invoice_leg: Option<InvoiceLegRef>,
+}
+
+/// The invoice commitment preimage a multi-shard leg was signed under, kept so the payer can export
+/// the portal claim later (`GET /wallet/claim-bundle/{invoice_id}`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InvoiceLegRef {
+    /// Invoice id (16 bytes) as lowercase hex.
+    pub invoice_id_hex: String,
+    /// Merchant address (32 bytes) as lowercase hex.
+    pub merchant_hex: String,
+    pub total_atoms: u64,
+    /// Sorted, de-duplicated: the set the commitment hash binds.
+    pub allowed_shards: Vec<u16>,
+}
+
+/// The `multi_shard_invoice` portal claim for `invoice_id_hex`, built from this wallet's own legs, or
+/// `None` when no leg of it was recorded. `claim.legs` is only the included legs (what the portal will
+/// accept); status `legs` lists every live leg with its stage. `ready` is true once at least two
+/// distinct shards have an included leg. One entry per shard (prefer included, else newest).
+pub fn claim_bundle(entries: &[SentTx], invoice_id_hex: &str) -> Option<serde_json::Value> {
+    let mut legs: Vec<&SentTx> = entries
+        .iter()
+        .filter(|t| t.invoice_leg.as_ref().is_some_and(|r| r.invoice_id_hex.eq_ignore_ascii_case(invoice_id_hex)))
+        .collect();
+    let invoice = legs.first()?.invoice_leg.clone()?;
+    // A leg that lost its inputs to another spend cannot be included; leaving it in would only make the claim fail.
+    legs.retain(|t| t.replaced_by.is_none() && t.conflicted_by.is_none());
+    // Newest first so the first win per shard is the latest attempt; included still beats a newer pending.
+    legs.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms));
+    let mut by_shard: std::collections::BTreeMap<u16, &SentTx> = std::collections::BTreeMap::new();
+    for t in legs {
+        match by_shard.get(&t.shard_id) {
+            None => {
+                by_shard.insert(t.shard_id, t);
+            }
+            Some(prev) if prev.stage.as_deref() != Some("included") && t.stage.as_deref() == Some("included") => {
+                by_shard.insert(t.shard_id, t);
+            }
+            _ => {}
+        }
+    }
+    let status: Vec<&SentTx> = by_shard.into_values().collect();
+    let claim_legs: Vec<&SentTx> = status.iter().copied().filter(|t| t.stage.as_deref() == Some("included")).collect();
+    Some(serde_json::json!({
+        "mission": "multi_shard_invoice",
+        "claim": {
+            "invoiceId": invoice.invoice_id_hex,
+            "merchantHex": invoice.merchant_hex,
+            "totalAtoms": invoice.total_atoms,
+            "allowedShards": invoice.allowed_shards,
+            "legs": claim_legs.iter().map(|t| serde_json::json!({ "shardId": t.shard_id, "txHex": t.tx_hex })).collect::<Vec<_>>(),
+        },
+        "legs": status.iter().map(|t| serde_json::json!({
+            "shardId": t.shard_id,
+            "txid": t.txid,
+            "stage": t.stage.as_deref().unwrap_or("unchecked"),
+        })).collect::<Vec<_>>(),
+        "ready": claim_legs.len() >= 2,
+    }))
 }
 
 /// Merchant invoice details so the payer can notify them after inclusion.
@@ -164,6 +226,7 @@ impl SentTx {
             conflicted_by: None,
             payment_proof: None,
             payment_proof_sent: false,
+            invoice_leg: None,
         }
     }
 }
@@ -492,6 +555,66 @@ mod tests {
         let raw = SentTx::record(&tx, "cd".repeat(32), &e.owner, 0, false, Vec::new(), 50, 1);
         assert_eq!(raw.fee_atoms, None);
         assert_eq!(plan_replacement(&raw, 10_000), Err(ReplaceError::NoChange));
+    }
+
+    #[test]
+    fn claim_bundle_collects_this_invoices_legs_in_portal_claim_shape() {
+        let invoice = InvoiceLegRef {
+            invoice_id_hex: "11".repeat(16),
+            merchant_hex: hex::encode([7u8; 32]),
+            total_atoms: 2 * ADMIT,
+            allowed_shards: vec![0, 1],
+        };
+        let leg = |shard: u16, txid: &str, stage: &str, at_ms: u64| {
+            let (mut e, _) = sent(5_000);
+            e.txid = txid.repeat(32);
+            e.shard_id = shard;
+            e.stage = Some(stage.into());
+            e.created_at_ms = at_ms;
+            e.invoice_leg = Some(invoice.clone());
+            e
+        };
+        let other = sent(5_000).0;
+        let mut entries = vec![leg(1, "b1", "included", 2), other, leg(0, "a0", "pending", 1)];
+        assert_eq!(claim_bundle(&entries, &"22".repeat(16)), None);
+
+        let b = claim_bundle(&entries, &"11".repeat(16)).unwrap();
+        assert_eq!(b["mission"], "multi_shard_invoice");
+        // The portal refuses unknown claim fields and infers the mission from the shape.
+        assert!(b["claim"].get("mission").is_none());
+        assert_eq!(b["claim"]["merchantHex"], invoice.merchant_hex);
+        assert_eq!(b["claim"]["allowedShards"], serde_json::json!([0, 1]));
+        // Pending legs stay in status `legs` only; the claim body is what the portal will accept.
+        assert_eq!(b["claim"]["legs"].as_array().unwrap().len(), 1);
+        assert_eq!(b["claim"]["legs"][0]["shardId"], 1);
+        assert_eq!(b["legs"].as_array().unwrap().len(), 2);
+        assert_eq!(b["ready"], false);
+
+        entries[2].stage = Some("included".into());
+        let b = claim_bundle(&entries, &"11".repeat(16)).unwrap();
+        assert_eq!(b["ready"], true);
+        let shards: Vec<u64> = b["claim"]["legs"].as_array().unwrap().iter().map(|l| l["shardId"].as_u64().unwrap()).collect();
+        assert_eq!(shards, vec![0, 1]);
+
+        // A leg that lost its inputs is dropped, and one included leg alone is not ready.
+        entries[0].conflicted_by = Some("cc".repeat(32));
+        let b = claim_bundle(&entries, &"11".repeat(16)).unwrap();
+        assert_eq!(b["claim"]["legs"].as_array().unwrap().len(), 1);
+        assert_eq!(b["ready"], false);
+
+        // Two attempts on the same shard: keep the included one even if an older pending exists.
+        let entries = vec![
+            leg(0, "old", "pending", 10),
+            leg(0, "new", "included", 5),
+            leg(1, "b1", "included", 6),
+        ];
+        let b = claim_bundle(&entries, &"11".repeat(16)).unwrap();
+        assert_eq!(b["claim"]["legs"].as_array().unwrap().len(), 2);
+        assert_eq!(b["legs"].as_array().unwrap().len(), 2);
+        assert_eq!(b["ready"], true);
+        let shard0 = b["legs"].as_array().unwrap().iter().find(|l| l["shardId"] == 0).unwrap();
+        assert_eq!(shard0["txid"], "new".repeat(32));
+        assert_eq!(shard0["stage"], "included");
     }
 
     #[test]

@@ -109,7 +109,9 @@ pub struct MultiChainClient {
     #[cfg(feature = "full-node")]
     thin_shards: HashMap<u16, super::thin_sync::ShardThin>,
 
-    /// Newest trusted beacon epoch record adopted from `GET /chain/summary/v2` (T-CS1 F-4).
+    /// Newest beacon epoch record verified against the thin beacon's chain (the tip's epoch, via
+    /// `GET /chain/epoch-record`; R-39 Option 2). Not from `GET /chain/summary/v2`, whose boundary
+    /// blocks are not bound to Filament's chain.
     #[cfg(feature = "full-node")]
     adopted_beacon_epoch: Option<network_common::transaction::BeaconEpochRecord>,
 
@@ -983,7 +985,7 @@ impl MultiChainClient {
         self.thin_shards.get(&shard_id).cloned()
     }
 
-    /// Newest trusted epoch record from summary v2, if adopted this session.
+    /// Newest epoch record the thin beacon verified this session, if any.
     #[cfg(feature = "full-node")]
     pub fn adopted_beacon_epoch(&self) -> Option<&network_common::transaction::BeaconEpochRecord> {
         self.adopted_beacon_epoch.as_ref()

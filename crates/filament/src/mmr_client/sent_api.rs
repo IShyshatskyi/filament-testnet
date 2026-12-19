@@ -17,7 +17,9 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::mmr_client::filament_server::{fetch_indexer_tx_status, FilamentAppState, WalletSel};
+use crate::mmr_client::filament_server::{
+    fetch_indexer_tx_status, parse_invoice_id_bytes, FilamentAppState, WalletSel,
+};
 use crate::mmr_client::filament_wallet::{FilamentWallet, UtxoEntry};
 use crate::mmr_client::keystone_submit::{self, NodeResult};
 use crate::mmr_client::sent_txs::{
@@ -49,6 +51,35 @@ pub fn sent_routes() -> Router<FilamentAppState> {
         .route("/wallet/sent/{txid}/hex", get(sent_hex))
         .route("/wallet/sent/{txid}/rebroadcast", post(sent_rebroadcast))
         .route("/wallet/sent/{txid}/replace", post(sent_replace))
+        .route("/wallet/claim-bundle/{invoice_id}", get(claim_bundle))
+}
+
+/// `GET /wallet/claim-bundle/{invoice_id}` — the `multi_shard_invoice` portal claim for one invoice this
+/// wallet paid with `/wallet/send-multi`, ready to paste into the hub. Asks the indexer about legs not
+/// yet final. `claim.legs` is included-only; status `legs` list every live leg; `ready` once ≥2 shards
+/// are included.
+async fn claim_bundle(
+    State(s): State<FilamentAppState>,
+    WalletSel(wallet): WalletSel,
+    Path(invoice_id): Path<String>,
+) -> Response {
+    let id = match parse_invoice_id_bytes(invoice_id.trim()) {
+        Ok(b) => hex::encode(b),
+        Err(e) => return fail(StatusCode::BAD_REQUEST, "invoice_id_invalid", e),
+    };
+    let (owner, utxos, _) = wallet_view(&wallet).await;
+    let entries = s.sent.lock().map(|store| store.list(&owner)).unwrap_or_default();
+    let mut legs = Vec::new();
+    for entry in entries {
+        if entry.invoice_leg.as_ref().is_some_and(|r| r.invoice_id_hex == id) {
+            let ask = entry.replaced_by.is_none() && !entry.is_final();
+            legs.push(assess(&s, entry, &utxos, ask).await.entry);
+        }
+    }
+    match sent_txs::claim_bundle(&legs, &id) {
+        Some(bundle) => Json(bundle).into_response(),
+        None => fail(StatusCode::NOT_FOUND, "not_found", "this wallet sent no multi-shard leg for that invoice"),
+    }
 }
 
 fn fail(status: StatusCode, code: &str, error: impl Into<String>) -> Response {

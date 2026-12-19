@@ -95,9 +95,13 @@ pub const SHARD_LAG_EPOCHS: u32 = 1;
 pub fn count_after_steps(base: u16, steps: u32, step_numerator: u16, step_denominator: u16) -> u16 {
     let mut n = base;
     for _ in 0..steps {
-        n = n
+        let next = n
             .saturating_add(compute_step_with(n, step_numerator, step_denominator))
             .min(MAX_COMMITTED_CHAIN_COUNT);
+        if next == n {
+            break;
+        }
+        n = next;
     }
     n
 }
@@ -137,6 +141,19 @@ impl ExpansionSchedule {
             done += 1;
         }
         n
+    }
+
+    /// Ceiling at `height` from one verified epoch count `c(epoch) = count`.
+    ///
+    /// The node rule allows `active + step(active)`, and `active` at a height of epoch `e` is
+    /// `c(e)` (or `c(e - 1)` inside the activation-delay window, which is never larger). Counts
+    /// only grow, and by at most one step per finished epoch, so `c(e) <= count_after_steps(count,
+    /// e - epoch)` when `epoch <= e`, and `c(e) <= count` when `epoch > e`. The result is therefore
+    /// never below what an honest header may assert. It is exact after the delay window when
+    /// `epoch == e`, and one step loose inside it.
+    pub fn max_asserted_count_from(&self, height: u32, epoch: u32, count: u16) -> u16 {
+        let e = height / self.epoch_length.max(1);
+        count_after_steps(count.max(1), e.saturating_sub(epoch).saturating_add(1), self.step_numerator, self.step_denominator)
     }
 }
 

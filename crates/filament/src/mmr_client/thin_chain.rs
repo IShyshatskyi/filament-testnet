@@ -25,12 +25,17 @@
 //! at the default growth), but it is exact about a young chain, where a fake chain gains most: without it a
 //! fake chain could assert s = 12 and need up to 2^(12 - s_real) less hashing than its `bits` claim. Past the
 //! schedule's reach the same trust applies as before NC-224 (the packed leaf count was equally free); the fake
-//! chain still has to be heavier than the real one to win the comparison between Keystones. A verified epoch
-//! table (beacon epoch record + proof, as thin shards use) would make the bound exact; it is not built.
+//! chain still has to be heavier than the real one to win the comparison between Keystones.
+//!
+//! R-39 Option 2: once an epoch record has been verified against this state's chain
+//! ([`ThinBeaconState::record_verified_epoch`]), the nearest one tightens the ceiling to EX-7 itself
+//! (`ExpansionSchedule::max_asserted_count_from`: exact after the activation-delay window of the
+//! record's own epoch, one step loose inside it). The schedule stays the bound until then.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 use network_common::expand_voting::ExpansionSchedule;
+use network_common::transaction::BeaconEpochRecord;
 use network_common::common::blocks::beacon_wire_header::{WireBeaconHeader, WIRE_BEACON_HEADER_SIZE};
 use network_common::common::proofs::{ThinSessionResponse, ThinTipResponse};
 use network_common::common::crypto::weighted_hash::{bag_peaks_weighted_u128, WeightedHash};
@@ -99,6 +104,9 @@ pub trait ThinState: Clone + Send + Sync + 'static {
     fn weight(&self) -> u128;
     /// `prev_mmr_root` of the held full header at `height`, if it is one of the recent ones.
     fn prev_root_at(&self, height: u32) -> Option<WeightedHash>;
+    /// Keep facts verified against `old`'s chain when this state extends it (a new session that
+    /// lands on the same chain). Default: nothing to keep.
+    fn inherit_verified(&mut self, _old: &Self) {}
     fn height(&self) -> Option<u32> {
         self.leaf_count().checked_sub(1)
     }
@@ -116,6 +124,9 @@ impl ThinState for ThinBeaconState {
     }
     fn prev_root_at(&self, height: u32) -> Option<WeightedHash> {
         self.recent().find(|h| h.height == height).map(|h| h.prev_mmr_root)
+    }
+    fn inherit_verified(&mut self, old: &Self) {
+        self.inherit_verified_counts(old)
     }
 }
 
@@ -139,6 +150,10 @@ pub struct ThinBeaconState {
     /// Growth schedule from the genesis parameters. When set, a header may not assert a network
     /// shard count above what the chain could have grown to by its height (R-39(b)).
     schedule: Option<ExpansionSchedule>,
+    /// `epoch -> active_shard_count` from epoch records verified against **this** chain (R-39 Option 2).
+    /// It lives and dies with the state: a reorganisation installs a new state from a session, which
+    /// starts empty, so a count from a chain Filament left can never bound headers of another one.
+    epoch_counts: BTreeMap<u32, u16>,
     /// Peaks, left to right (the order `compute_peaks_after_append` uses).
     peaks: Vec<WeightedHash>,
     leaf_count: u32,
@@ -157,6 +172,7 @@ impl ThinBeaconState {
             initial_target,
             genesis_asserted_s_bits,
             schedule: None,
+            epoch_counts: BTreeMap::new(),
             peaks: Vec::new(),
             leaf_count: 0,
             root: anchor,
@@ -195,6 +211,67 @@ impl ThinBeaconState {
 
     pub fn tip(&self) -> Option<&WireBeaconHeader> {
         self.recent.back()
+    }
+
+    /// Remember an epoch record the caller verified against this state's chain
+    /// (`thin_epoch::verify_epoch_record` at this state's leaf count). One record gives two counts:
+    /// its own epoch's and, through `prev_active_shard_count`, the previous epoch's.
+    pub fn record_verified_epoch(&mut self, rec: &BeaconEpochRecord) {
+        if rec.epoch_index == 0 {
+            return;
+        }
+        self.epoch_counts.insert(rec.epoch_index, rec.active_shard_count);
+        if rec.epoch_index >= 2 {
+            self.epoch_counts.insert(rec.epoch_index - 1, rec.prev_active_shard_count);
+        }
+    }
+
+    /// Add counts the caller verified against this state's chain (epoch 0 is ignored).
+    pub fn merge_verified_counts(&mut self, counts: &[(u32, u16)]) {
+        for &(e, c) in counts {
+            if e >= 1 {
+                self.epoch_counts.insert(e, c);
+            }
+        }
+    }
+
+    /// Verified `c(epoch)` for this chain, if known (epoch 0 is the genesis count, not stored here).
+    pub fn epoch_count(&self, epoch: u32) -> Option<u16> {
+        self.epoch_counts.get(&epoch).copied()
+    }
+
+    /// Every verified `(epoch, count)`, ascending.
+    pub fn verified_epoch_counts(&self) -> Vec<(u32, u16)> {
+        self.epoch_counts.iter().map(|(e, c)| (*e, *c)).collect()
+    }
+
+    /// Take over the verified counts of `old` when this state extends `old`'s chain (same root at the
+    /// same leaf count, or the header after `old`'s tip links to `old`'s root). Otherwise nothing.
+    pub fn inherit_verified_counts(&mut self, old: &Self) {
+        let extends = match self.leaf_count.cmp(&old.leaf_count) {
+            std::cmp::Ordering::Equal => self.root == old.root,
+            std::cmp::Ordering::Greater => self.recent.iter().any(|h| h.height == old.leaf_count && h.prev_mmr_root == old.root),
+            std::cmp::Ordering::Less => false,
+        };
+        if extends {
+            for (e, c) in &old.epoch_counts {
+                self.epoch_counts.entry(*e).or_insert(*c);
+            }
+        }
+    }
+
+    /// Highest network count a header at `height` may assert: the genesis growth schedule (Option 1),
+    /// tightened by the nearest verified epoch count (Option 2). `None` without a schedule.
+    pub fn asserted_count_ceiling(&self, height: u32) -> Option<u16> {
+        let sch = self.schedule.as_ref()?;
+        let mut ceiling = sch.max_asserted_count_at(height);
+        let e = height / sch.epoch_length.max(1);
+        let below = self.epoch_counts.range(..=e).next_back();
+        let above = self.epoch_counts.range(e + 1..).next();
+        for (ep, c) in below.into_iter().chain(above) {
+            ceiling = ceiling.min(sch.max_asserted_count_from(height, *ep, *c));
+        }
+        Some(ceiling)
     }
 
     /// The last (up to) [`RECENT_HEADERS`] headers, oldest first.
@@ -296,14 +373,17 @@ impl ThinBeaconState {
 
     /// Proof-of-work check of one header against this state's genesis facts.
     pub fn check_pow(&self, h: &WireBeaconHeader) -> Result<(), ThinSyncError> {
-        // R-39(b): the asserted count sets the hash-sorting width the work is judged at, and a
-        // thin client has no verified epoch record to hold it to `active + step`. Bound it by the
-        // growth schedule instead (height 0 carries no assertion).
-        if let (Some(sch), true) = (&self.schedule, h.height > 0) {
-            if h.asserted_chain_count > sch.max_asserted_count_at(h.height) {
-                return Err(ThinSyncError::BadPow(
-                    "asserted network count is above what the chain's growth schedule allows",
-                ));
+        // R-39: the asserted count sets the hash-sorting width the work is judged at. Bound it by EX-7
+        // from the nearest verified epoch record, or by the genesis growth schedule until one is
+        // verified (height 0 carries no assertion).
+        if let (Some(ceiling), true) = (self.asserted_count_ceiling(h.height), h.height > 0) {
+            if h.asserted_chain_count > ceiling {
+                let by_schedule = self.schedule.is_some_and(|s| h.asserted_chain_count > s.max_asserted_count_at(h.height));
+                return Err(ThinSyncError::BadPow(if by_schedule {
+                    "asserted network count is above what the chain's growth schedule allows"
+                } else {
+                    "asserted network count is above EX-7 from the verified epoch record"
+                }));
             }
         }
         network_common::common::pow_check::validate_wire_beacon_headers_pow_seq(

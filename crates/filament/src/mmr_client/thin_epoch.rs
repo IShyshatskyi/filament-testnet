@@ -87,8 +87,32 @@ pub async fn fetch_historical_epoch_record(
         return Ok(c);
     }
     let rec = fetch_epoch_record(http, urls, beacon, bitcoin_anchor_hash, epoch_length, epoch).await?;
-    insert_count(counts, epoch, rec.active_shard_count);
+    insert_record(counts, &rec);
     Ok(rec.active_shard_count)
+}
+
+/// R-39 Option 2: make sure the thin beacon holds the verified record of its **tip's** epoch, so
+/// `check_pow` bounds new headers by EX-7 instead of the genesis schedule. At most one request per
+/// epoch (none while the record is held). The current epoch's record is safe to use here, unlike for
+/// [`newest_trusted_epoch`]: it is verified against this state's own chain and stored in that state,
+/// and a reorganisation replaces the state (and the table) with a new session.
+///
+/// Returns the record when one was fetched this call.
+pub async fn ensure_tip_epoch_record(
+    http: &reqwest::Client,
+    urls: &[String],
+    beacon: &mut ThinBeaconState,
+    bitcoin_anchor_hash: [u8; 32],
+    epoch_length: u32,
+) -> Result<Option<BeaconEpochRecord>, String> {
+    let Some(tip) = beacon.height() else { return Ok(None) };
+    let epoch = tip / epoch_length.max(1);
+    if epoch == 0 || beacon.epoch_count(epoch).is_some() {
+        return Ok(None);
+    }
+    let rec = fetch_epoch_record(http, urls, beacon, bitcoin_anchor_hash, epoch_length, epoch).await?;
+    beacon.record_verified_epoch(&rec);
+    Ok(Some(rec))
 }
 
 /// Fetch and verify one epoch's record from the first Keystone that gives a valid answer.
@@ -139,11 +163,27 @@ fn insert_count(counts: &mut Vec<(u32, u16)>, epoch: u32, count: u16) {
     }
 }
 
+/// A verified record gives its own epoch's count and the previous epoch's (`prev_active_shard_count`).
+pub fn insert_record(counts: &mut Vec<(u32, u16)>, rec: &BeaconEpochRecord) {
+    insert_count(counts, rec.epoch_index, rec.active_shard_count);
+    if rec.epoch_index >= 2 {
+        insert_count(counts, rec.epoch_index - 1, rec.prev_active_shard_count);
+    }
+}
+
 /// Merge trusted epoch counts from a verified [`MMRChainSummaryV2`] into `counts`.
 ///
 /// T-CS1 F-4: Filament adopts `active_shard_count` (and returns the newest record for `k`)
 /// only after [`verify_chain_summary_v2`]. The summary tip height must match Filament's
 /// own verified beacon tip (same leaf) so we do not adopt params from a heavier/foreign tip.
+///
+/// **Not sound today (R-39 Option 2 review, Dec 19, 2026); the sync loop does not call it.** A
+/// summary's epoch-boundary block is a `BeaconBlockData`, from which the PoW leaf cannot be
+/// recomputed (the wire header's coinbase hash and asserted count are missing), and nothing ties it
+/// to a leaf of `recent_blocks_proof` or that proof's root to Filament's root. A Keystone can pair
+/// any body root with a matching record path, so the counts are its word. Use
+/// [`fetch_epoch_record`] (header range proof against Filament's own chain) until the summary
+/// carries the wire header of each boundary block.
 pub fn adopt_counts_from_summary_v2(
     summary: &MMRChainSummaryV2,
     genesis_anchor: [u8; 32],
@@ -218,28 +258,43 @@ async fn count_of_epoch(
         return Ok(c);
     }
     let rec = fetch_epoch_record(http, urls, beacon, bitcoin_anchor_hash, epoch_length, epoch).await?;
-    insert_count(counts, epoch, rec.active_shard_count);
+    insert_record(counts, &rec);
     Ok(rec.active_shard_count)
 }
 
-/// Make sure the counts the admissible range of a shard's blocks needs are verified: every epoch from
-/// two before the shard's activation epoch up to [`newest_trusted_epoch`]. Fetches only what is
-/// missing; stops at the first epoch no Keystone can prove (the caller retries next round).
+/// Make sure the counts the admissible range of a shard's held blocks needs are verified (R-39
+/// Option 2, sparse fill): `c(E-1)` and `c(E-2)` for every epoch `E` from `oldest_block_epoch` (the
+/// epoch of the oldest shard block the caller will check; `None` = the beacon's current epoch) up to
+/// the beacon's current one, never below two before the shard's activation epoch and never above
+/// [`newest_trusted_epoch`]. Not the whole prefix since activation: a block whose counts are not held
+/// is checked without the range (the shard module's documented fallback), never refused.
+///
+/// Walks newest first and fetches only what is missing; each record also gives the previous epoch's
+/// count, so a steady state costs one request per new epoch. Stops at the first epoch no Keystone
+/// can prove (the caller retries next round).
 pub async fn ensure_epoch_counts(
     http: &reqwest::Client,
     urls: &[String],
     beacon: &ThinBeaconState,
     bitcoin_anchor_hash: [u8; 32],
     p: &ThinShardParams,
+    oldest_block_epoch: Option<u32>,
     counts: &mut Vec<(u32, u16)>,
 ) -> Result<(), String> {
     let Some(activation) = p.activation_height() else {
         return Ok(());
     };
-    let newest = newest_trusted_epoch(beacon, p.epoch_length);
-    let first = (activation / p.epoch_length.max(1)).saturating_sub(2).max(1);
-    for epoch in first..=newest {
-        count_of_epoch(http, urls, beacon, bitcoin_anchor_hash, p.epoch_length, counts, epoch).await?;
+    let el = p.epoch_length.max(1);
+    let newest = newest_trusted_epoch(beacon, el);
+    let current = beacon.leaf_count().saturating_sub(1) / el;
+    let from_blocks = oldest_block_epoch.unwrap_or(current).min(current).saturating_sub(2);
+    let first = (activation / el).saturating_sub(2).max(from_blocks).max(1);
+    let mut epoch = newest;
+    while epoch >= first {
+        if known(counts, epoch).is_none() {
+            count_of_epoch(http, urls, beacon, bitcoin_anchor_hash, el, counts, epoch).await?;
+        }
+        epoch -= 1;
     }
     Ok(())
 }

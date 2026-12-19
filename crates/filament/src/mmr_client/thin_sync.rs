@@ -112,6 +112,10 @@ impl<S: ThinState> ThinSlot<S> {
         self.state.as_ref()
     }
 
+    pub fn state_mut(&mut self) -> Option<&mut S> {
+        self.state.as_mut()
+    }
+
     pub fn install(&mut self, st: S, now: Instant) {
         self.state = Some(st);
         self.last_quorum_at = Some(now);
@@ -439,7 +443,11 @@ pub async fn run_round<K: ThinKind>(
     if let Some(best) = choose(current.as_ref(), &views, required) {
         report.quorum = true;
         if current.as_ref().map_or(true, |c| !same_state(c, best)) {
-            slot.install(best.clone(), now);
+            let mut chosen = best.clone();
+            if let Some(c) = current.as_ref() {
+                chosen.inherit_verified(c);
+            }
+            slot.install(chosen, now);
             report.installed = true;
         } else {
             slot.mark_quorum(now);

@@ -2534,7 +2534,26 @@ impl FilamentRuntime {
         };
         let mut slot = self.client.read().await.thin_beacon_slot().unwrap_or_default();
         let report = crate::mmr_client::thin_sync::thin_round(http, urls, &params, required, &mut slot).await;
+        // R-39 Option 2: the verified record of the tip's epoch tightens the asserted-count bound to EX-7.
+        let mut tip_record = None;
+        if let (Some(st), Some(sch)) = (slot.state_mut(), params.schedule) {
+            match crate::mmr_client::thin_epoch::ensure_tip_epoch_record(
+                http,
+                urls,
+                st,
+                params.bitcoin_anchor_hash,
+                sch.epoch_length,
+            )
+            .await
+            {
+                Ok(rec) => tip_record = rec,
+                Err(e) => log::debug!("thin sync: tip epoch record not verified yet: {e}"),
+            }
+        }
         let mut client = self.client.write().await;
+        if let Some(rec) = tip_record {
+            client.set_adopted_beacon_epoch(rec);
+        }
         client.set_thin_bitcoin_anchor(params.bitcoin_anchor_hash);
         // POL-2: after a thin round, refresh the client policy for the newest trusted epoch.
         let trusted_epoch = {
@@ -2668,9 +2687,7 @@ impl FilamentRuntime {
         urls: &[String],
         (network, genesis_file, required): (String, Option<String>, usize),
     ) {
-        use crate::mmr_client::thin_epoch::{
-            discover_dynamic_activation, ensure_epoch_counts, fetch_and_adopt_summary_v2,
-        };
+        use crate::mmr_client::thin_epoch::{discover_dynamic_activation, ensure_epoch_counts};
         use crate::mmr_client::thin_shard::{anchor_from_header_proof, discover_anchor, ThinShardParams};
         use crate::mmr_client::thin_sync::ShardThin;
 
@@ -2685,47 +2702,20 @@ impl FilamentRuntime {
                 return;
             }
         };
-        // T-CS1 F-4 orchestration (owner): (1) local beacon + summary/v2 for params,
-        // (2) shard rounds reuse those params, (3) Keystone only when a header/epoch is missing.
-        let mut summary_seed: Vec<(u32, u16)> = Vec::new();
-        if let Some(beacon) = self.client.read().await.thin_beacon_slot().and_then(|s| s.state().cloned()) {
-            let el = network_common::expand_voting::epoch_length();
-            match fetch_and_adopt_summary_v2(
-                http,
-                urls,
-                &beacon,
-                genesis.bitcoin_anchor_hash,
-                el,
-                &mut summary_seed,
-            )
-            .await
-            {
-                Ok(rec) => {
-                    log::info!(
-                        "thin shard sync: adopted summary/v2 epoch {} count={} k_active={:#x}",
-                        rec.epoch_index,
-                        rec.active_shard_count,
-                        rec.k_active_kbits
-                    );
-                    self.client.write().await.set_adopted_beacon_epoch(rec);
-                }
-                Err(e) => log::debug!("thin shard sync: summary/v2 not adopted: {e}"),
-            }
-        }
+        // R-39 Option 2: epoch counts are facts of the beacon chain, the same for every shard. They
+        // live in one table on the thin beacon state (verified against its chain); each shard reads
+        // it, fetches only what its held blocks still miss, and what it fetched goes back to the
+        // table while the beacon is still on the chain it was verified against.
+        let beacon = self.client.read().await.thin_beacon_slot().and_then(|s| s.state().cloned());
+        let mut shared: Vec<(u32, u16)> = beacon.as_ref().map(|b| b.verified_epoch_counts()).unwrap_or_default();
         for shard_id in targets {
             let mut params = ThinShardParams::from_genesis(&genesis, shard_id);
             let mut entry: ShardThin = self.client.read().await.thin_shard(shard_id).unwrap_or_default();
             params.dynamic_activation = entry.dynamic_activation;
-            // Local-first: reuse epoch_counts already verified (summary/v2 or prior on-demand).
-            params.epoch_counts = entry.epoch_counts.clone();
-            for &(e, c) in &summary_seed {
-                match params.epoch_counts.binary_search_by_key(&e, |(ep, _)| *ep) {
-                    Ok(i) => params.epoch_counts[i].1 = c,
-                    Err(i) => params.epoch_counts.insert(i, (e, c)),
-                }
+            if beacon.is_some() {
+                entry.epoch_counts = shared.clone();
             }
-            entry.epoch_counts = params.epoch_counts.clone();
-            let beacon = self.client.read().await.thin_beacon_slot().and_then(|s| s.state().cloned());
+            params.epoch_counts = entry.epoch_counts.clone();
             // DYN-1: a shard an expand vote opened is found from verified epoch records, never guessed.
             if params.is_dynamic() && params.activation_height().is_none() {
                 let Some(beacon) = beacon.as_ref() else {
@@ -2742,6 +2732,8 @@ impl FilamentRuntime {
                     Ok(None) => {}
                     Err(e) => log::warn!("thin shard sync: shard {shard_id} activation: {e}"),
                 }
+                shared = entry.epoch_counts.clone();
+                params.epoch_counts = entry.epoch_counts.clone();
             }
             let Some(activation) = params.activation_height() else {
                 entry.note = Some("awaiting_activation");
@@ -2783,10 +2775,31 @@ impl FilamentRuntime {
             };
             // V7 / DAA-C1: the epoch counts the admissible range of this shard's blocks needs.
             if let Some(beacon) = beacon.as_ref() {
-                if let Err(e) = ensure_epoch_counts(http, urls, beacon, genesis.bitcoin_anchor_hash, &params, &mut entry.epoch_counts).await {
+                // The oldest block this round can check: the start of the held window (a new session
+                // brings the newest blocks, so with no state the beacon's current epoch is the guess).
+                let oldest_block_epoch = {
+                    use crate::mmr_client::thin_chain::ThinState;
+                    entry
+                        .slot
+                        .state()
+                        .and_then(|st| st.height())
+                        .and_then(|h| params.epoch_of_shard_height(h.saturating_sub(crate::mmr_client::thin_shard::RECENT_BLOCKS as u32)))
+                };
+                if let Err(e) = ensure_epoch_counts(
+                    http,
+                    urls,
+                    beacon,
+                    genesis.bitcoin_anchor_hash,
+                    &params,
+                    oldest_block_epoch,
+                    &mut entry.epoch_counts,
+                )
+                .await
+                {
                     log::warn!("thin shard sync: shard {shard_id} epoch records: {e}");
                 }
                 params.epoch_counts = entry.epoch_counts.clone();
+                shared = entry.epoch_counts.clone();
             }
             entry.note = None;
             let report =
@@ -2817,6 +2830,18 @@ impl FilamentRuntime {
                     anchor,
                 )
                 .await;
+            }
+        }
+        // Counts fetched this round were verified against `beacon`; keep them only if the beacon held
+        // now is that state or extends it.
+        if let Some(mut verified_on) = beacon {
+            verified_on.merge_verified_counts(&shared);
+            let mut client = self.client.write().await;
+            if let Some(mut slot) = client.thin_beacon_slot() {
+                if let Some(st) = slot.state_mut() {
+                    st.inherit_verified_counts(&verified_on);
+                }
+                client.set_thin_beacon_slot(slot);
             }
         }
     }
@@ -3679,6 +3704,12 @@ async fn wallet_send_multi(
         );
         // Wave C: schedule a PaymentProof for every accepted leg (merchant applies per-leg hints).
         entry.payment_proof = pending_proof.clone();
+        entry.invoice_leg = Some(crate::mmr_client::sent_txs::InvoiceLegRef {
+            invoice_id_hex: hex::encode(invoice_id_bytes),
+            merchant_hex: to.to_ascii_lowercase(),
+            total_atoms,
+            allowed_shards: commit_shards.clone(),
+        });
         crate::mmr_client::sent_api::record_send(&s, entry, &results);
 
         match answer {
@@ -3749,6 +3780,7 @@ async fn wallet_send_multi(
         "commitment_hex": commitment_hex,
         "total_atoms": total_atoms,
         "allowed_shards": commit_shards,
+        "claim_bundle_path": format!("/wallet/claim-bundle/{}", hex::encode(invoice_id_bytes)),
     });
     match first_failure {
         None => {
@@ -6542,7 +6574,7 @@ async fn encrypt_and_relay_f2f(
     Ok(())
 }
 
-fn parse_invoice_id_bytes(s: &str) -> Result<[u8; 16], String> {
+pub(crate) fn parse_invoice_id_bytes(s: &str) -> Result<[u8; 16], String> {
     // Hex first and by exact length: `base64url_decode16` reads only the first 22 characters and every hex digit is a
     // valid base64url character, so trying base64url first turned any 32-hex id into a different, wrong id.
     if s.len() == 32 && s.bytes().all(|c| c.is_ascii_hexdigit()) {

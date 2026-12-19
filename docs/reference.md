@@ -259,6 +259,7 @@ submitted in `<data_dir>/sent_txs.json` (mode 0600: signed transactions, never k
 | `GET /wallet/sent/{txid}/hex` | The signed bytes, as a receipt of what was signed |
 | `POST /wallet/sent/{txid}/rebroadcast` `{keystones?}` | Sends the same bytes again. Nothing is signed. |
 | `POST /wallet/sent/{txid}/replace` `{fee_atoms, keystones?, dry_run?}` | Signs a replacement with a higher total fee |
+| `GET /wallet/claim-bundle/{invoice_id}` | The `multi_shard_invoice` portal claim (`claim.legs` = included only) for an invoice this wallet paid with `/wallet/send-multi`, status `legs` with stages, and `ready` once ≥2 shards are included |
 
 `/wallet/send` and `/wallet/broadcast` also take `keystones`: a list of node URLs, and then only those get the
 transaction (without it, the configured list and the first node that accepts). All of these take `?account=`.
