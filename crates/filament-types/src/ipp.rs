@@ -78,7 +78,7 @@ pub const INCLUSION_BEACON_INTERVALS: u32 = 4;
 /// Beacon intervals between the end of the delivery window and `settle_by` (`R`).
 pub const RELEASE_BEACON_INTERVALS: u32 = 6;
 /// Finality depth (`F`) when the nodes' resolved reorg depth is unknown: the P2P layer's
-/// defaults for an unconfigured node (`UNCONFIGURED_DEPTH_SHARD` / `_BEACON` in `p2p-proto`).
+/// defaults for an unconfigured node (`UNCONFIGURED_DEPTH_SHARD` / `_BEACON` in the node).
 pub const DEFAULT_FINALITY_BLOCKS_SHARD: u32 = 256;
 pub const DEFAULT_FINALITY_BLOCKS_BEACON: u32 = 100;
 /// A provider requires this multiple of the TX-12 fee floor at intake: the fee is signed by the
