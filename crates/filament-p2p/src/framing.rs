@@ -13,8 +13,8 @@ pub const MAX_PAYLOAD: usize = 32 * 1024 * 1024;
 /// The four magic bytes for `network`, in the order they appear on the wire.
 ///
 /// Named networks use `SH` plus a two-letter tag:
-/// `mainnet` `SHMN`, `testnet1` `SHT1`, `testnet2` `SHT2`, `devnet` `SHDV`,
-/// `testnet-stress` `SHTS`. Any other name gets `SX` plus the first two bytes
+/// `mainnet` `SHMN`, `testnet1` `SHT1`, `testnet2` `SHT2`, `testnet3` `SHT3`,
+/// `devnet` `SHDV`, `testnet-stress` `SHTS`. Any other name gets `SX` plus the first two bytes
 /// of `BLAKE3("shisha-p2p-magic:shishanet:" || name)`, so a private network
 /// has a stable magic of its own and can never collide with a named one.
 pub fn magic_bytes_for_network(network: &str) -> [u8; 4] {
@@ -22,6 +22,7 @@ pub fn magic_bytes_for_network(network: &str) -> [u8; 4] {
         "mainnet" => Some(b"MN"),
         "testnet1" => Some(b"T1"),
         "testnet2" => Some(b"T2"),
+        "testnet3" => Some(b"T3"),
         "devnet" => Some(b"DV"),
         "testnet-stress" => Some(b"TS"),
         _ => None,
@@ -146,6 +147,7 @@ mod tests {
         assert_eq!(&magic_bytes_for_network("mainnet"), b"SHMN");
         assert_eq!(&magic_bytes_for_network("testnet1"), b"SHT1");
         assert_eq!(&magic_bytes_for_network("testnet2"), b"SHT2");
+        assert_eq!(&magic_bytes_for_network("testnet3"), b"SHT3");
         assert_eq!(&magic_bytes_for_network("devnet"), b"SHDV");
         assert_eq!(&magic_bytes_for_network("testnet-stress"), b"SHTS");
         assert_eq!(magic_for_network("devnet"), M);

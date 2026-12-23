@@ -12,13 +12,14 @@
 //! 2. Hosts from Keystone REST URLs + `keystone_p2p_port`
 //! 3. Live peer-cache entries
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use filament_p2p::{
-    shard_mask, Capabilities, LightClientInboundNotif, PeerManager, ShardMask, ShishaProtocol, NODE_LIGHT,
+    shard_mask, Capabilities, LightClientInboundNotif, PeerManager, ShardMask, ShishaMessage, ShishaProtocol,
+    MAX_RELAY_PAYLOAD, NODE_LIGHT, RELAY_TTL_BLOCKS,
 };
 use tokio::sync::{watch, RwLock};
 
@@ -27,6 +28,35 @@ use super::multi_chain_client::MultiChainClient;
 /// First wait before a dial target that is not connected is dialed again, and the longest wait between dials.
 const REDIAL_FIRST_DELAY: Duration = Duration::from_secs(6);
 const REDIAL_MAX_DELAY: Duration = Duration::from_secs(60);
+
+/// How often the nodes are asked for relayed messages, in ticks of the 5 s watch task.
+const RELAY_POLL_TICKS: u32 = 6;
+/// Relayed messages remembered as delivered. A node repeats a message on every request until it expires.
+const RELAY_SEEN_MAX: usize = 4096;
+
+/// Which relayed messages were already delivered, by hash of their bytes (a node's own ids are not trusted).
+#[derive(Default)]
+struct RelaySeen {
+    ids: HashSet<[u8; 32]>,
+    order: VecDeque<[u8; 32]>,
+}
+
+impl RelaySeen {
+    /// True the first time `(recipient, payload)` is offered.
+    fn first_time(&mut self, recipient: &[u8; 32], payload: &[u8]) -> bool {
+        let id = *blake3::Hasher::new().update(recipient).update(payload).finalize().as_bytes();
+        if !self.ids.insert(id) {
+            return false;
+        }
+        self.order.push_back(id);
+        if self.order.len() > RELAY_SEEN_MAX {
+            if let Some(old) = self.order.pop_front() {
+                self.ids.remove(&old);
+            }
+        }
+        true
+    }
+}
 
 /// Running Filament-side PeerManager + shutdown handle.
 pub struct FilamentP2p {
@@ -50,6 +80,19 @@ impl FilamentP2p {
             hex::encode(address)
         );
         self.mgr.send_to_all_peers(msg);
+    }
+
+    /// Hand an encrypted message for `recipient` to every connected node, which holds it until the recipient asks.
+    /// `Err` when it was handed to none. A node does not confirm that it stored the message.
+    pub async fn send_relay_message(&self, recipient: [u8; 32], payload: Vec<u8>) -> Result<(), String> {
+        if payload.len() > MAX_RELAY_PAYLOAD {
+            return Err(format!("the message is {} bytes; a node relays at most {MAX_RELAY_PAYLOAD}", payload.len()));
+        }
+        let msg = ShishaMessage::RelayMessage { recipient, ttl_blocks: RELAY_TTL_BLOCKS, payload };
+        match self.mgr.send_to_all_peers_counted(msg).await {
+            0 => Err("no node is connected over P2P; the message was not sent".into()),
+            _ => Ok(()),
+        }
     }
 
     /// Resolve `host:port` and dial (used for live peer-add after startup).
@@ -203,8 +246,10 @@ pub async fn start_filament_p2p(
     let mgr = PeerManager::new(protocol, caps, listen_addr, 32, shutdown_rx);
 
     let client_for_handler = Arc::clone(&client);
+    let relay_seen = Arc::new(Mutex::new(RelaySeen::default()));
     mgr.set_light_client_notif_handler(Arc::new(move |notif| {
         let client = Arc::clone(&client_for_handler);
+        let relay_seen = Arc::clone(&relay_seen);
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
                 let c = client.read().await;
@@ -242,6 +287,18 @@ pub async fn start_filament_p2p(
                         output_idx,
                     } => {
                         c.handle_tx_revert_notif(shard_id, height, output_idx).await;
+                    }
+                    LightClientInboundNotif::Relayed { recipient, payloads } => {
+                        if !c.relay_recipients().contains(&recipient) {
+                            return; // never asked for
+                        }
+                        for payload in payloads {
+                            let new = payload.len() <= MAX_RELAY_PAYLOAD
+                                && relay_seen.lock().expect("relay_seen poisoned").first_time(&recipient, &payload);
+                            if new {
+                                c.handle_relay_message(recipient, payload).await;
+                            }
+                        }
                     }
                 }
             });
@@ -309,6 +366,7 @@ pub async fn start_filament_p2p(
     let mut shutdown_watch = shutdown_tx.subscribe();
     tokio::spawn(async move {
         let mut last_total = mgr_watch.connections_total();
+        let mut ticks_to_relay_poll = 0;
         let mut ticker = tokio::time::interval(Duration::from_secs(5));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -319,6 +377,14 @@ pub async fn start_filament_p2p(
                     mgr_watch.set_subscription_mask(next);
                     let n = mgr_watch.peers().len();
                     let total = mgr_watch.connections_total();
+                    // Nodes hold relayed messages until they are asked for them.
+                    if n > 0 && (ticks_to_relay_poll == 0 || total != last_total) {
+                        for recipient in client_watch.read().await.relay_recipients() {
+                            mgr_watch.send_to_all_peers(ShishaMessage::GetRelayMessages { recipient, since_relay_id: [0; 8] });
+                        }
+                        ticks_to_relay_poll = RELAY_POLL_TICKS;
+                    }
+                    ticks_to_relay_poll = u32::saturating_sub(ticks_to_relay_poll, 1);
                     if n > 0 && total != last_total {
                         log::info!(
                             "Filament P2P: {n} peer(s), new connection(s) since the last look; replaying WatchAddress registrations"

@@ -1,8 +1,9 @@
 // filament-p2p/src/messages.rs — the ShishaNet message subset Filament
 // actually uses: handshake (Version/VerAck/Ping/Pong) + the Path-2
 // light-client messages (WatchAddress/ShardSubscribeUpdate out; TxInclusionNotif/
-// TxSpentNotif/TxRevertNotif in). Every other real ShishaNet message type
-// (sync, mempool, relay, compact blocks, ...) is intentionally not modelled
+// TxSpentNotif/TxRevertNotif in) + the Filament-to-Filament relay (RelayMessage/
+// GetRelayMessages out; RelayMessageBundle in). Every other real ShishaNet message
+// type (sync, mempool, compact blocks, ...) is intentionally not modelled
 // — see `PeerManager::run`'s doc comment for how unknown commands are
 // handled on receipt (skipped, not an error).
 
@@ -12,6 +13,11 @@ use crate::shard_mask::{ShardMask, SHARD_MASK_LEN};
 
 pub const NET_ADDR_SIZE: usize = 26;
 const MAX_SHARDS: usize = 1024;
+
+/// Largest relay payload a node stores; it penalises a peer that sends more.
+pub const MAX_RELAY_PAYLOAD: usize = 1024;
+/// Beacon blocks a node is asked to hold a relayed message.
+pub const RELAY_TTL_BLOCKS: u16 = 144;
 
 /// Wire version this client advertises. Both sides then speak `min(ours, theirs)`.
 ///
@@ -415,6 +421,14 @@ pub enum ShishaMessage {
     },
     TxSpentNotif { shard_id: u16, spend_height: u32, output_height: u32, output_idx: u16 },
     TxRevertNotif { shard_id: u16, height: u32, output_idx: u16 },
+    /// Asks a node to hold an encrypted message for `recipient` for `ttl_blocks` beacon blocks. The node keeps at
+    /// most [`MAX_RELAY_PAYLOAD`] bytes and does not answer.
+    RelayMessage { recipient: [u8; 32], ttl_blocks: u16, payload: Vec<u8> },
+    /// Asks a node for every message it holds for `recipient` whose id is above `since_relay_id`. Ids are hashes,
+    /// not a sequence, so only zeros ask for all of them.
+    GetRelayMessages { recipient: [u8; 32], since_relay_id: [u8; 8] },
+    /// The node's answer: `(relay_id, payload)` for each held message.
+    RelayMessageBundle { recipient: [u8; 32], messages: Vec<([u8; 8], Vec<u8>)> },
     /// Any message type this client doesn't model — carried through so the
     /// read loop can log/ignore it instead of erroring the connection.
     Unknown { command: String },
@@ -432,6 +446,9 @@ impl ShishaMessage {
             Self::TxInclusionNotif { .. } => "txinclnotif",
             Self::TxSpentNotif { .. } => "txspentnotif",
             Self::TxRevertNotif { .. } => "txrevertntf",
+            Self::RelayMessage { .. } => "relaymessage",
+            Self::GetRelayMessages { .. } => "getrelaymsgs",
+            Self::RelayMessageBundle { .. } => "relaymsgbndl",
             Self::Unknown { command } => command,
         }
     }
@@ -476,6 +493,25 @@ impl ShishaMessage {
                 buf.extend_from_slice(&shard_id.to_le_bytes());
                 buf.extend_from_slice(&height.to_le_bytes());
                 buf.extend_from_slice(&output_idx.to_le_bytes());
+                buf
+            }
+            Self::GetRelayMessages { recipient, since_relay_id } => [&recipient[..], &since_relay_id[..]].concat(),
+            Self::RelayMessageBundle { recipient, messages } => {
+                let mut buf = recipient.to_vec();
+                buf.extend_from_slice(&(messages.len() as u16).to_le_bytes());
+                for (id, payload) in messages {
+                    buf.extend_from_slice(id);
+                    buf.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+                    buf.extend_from_slice(payload);
+                }
+                buf
+            }
+            Self::RelayMessage { recipient, ttl_blocks, payload } => {
+                let mut buf = Vec::with_capacity(36 + payload.len());
+                buf.extend_from_slice(recipient);
+                buf.extend_from_slice(&ttl_blocks.to_le_bytes());
+                buf.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+                buf.extend_from_slice(payload);
                 buf
             }
             Self::Unknown { .. } => vec![],
@@ -536,6 +572,42 @@ impl ShishaMessage {
                 let height = u32::from_le_bytes(payload[2..6].try_into().unwrap());
                 let output_idx = u16::from_le_bytes(payload[6..8].try_into().unwrap());
                 Ok(Self::TxRevertNotif { shard_id, height, output_idx })
+            }
+            "getrelaymsgs" => {
+                if payload.len() < 40 {
+                    return Err("getrelaymsgs too short".to_string());
+                }
+                Ok(Self::GetRelayMessages {
+                    recipient: payload[..32].try_into().unwrap(),
+                    since_relay_id: payload[32..40].try_into().unwrap(),
+                })
+            }
+            "relaymsgbndl" => {
+                if payload.len() < 34 {
+                    return Err("relaymsgbndl too short".to_string());
+                }
+                let recipient: [u8; 32] = payload[..32].try_into().unwrap();
+                let count = u16::from_le_bytes(payload[32..34].try_into().unwrap());
+                let mut rest = &payload[34..];
+                let mut messages = Vec::new();
+                for _ in 0..count {
+                    let head = rest.get(..10).ok_or("relaymsgbndl truncated")?;
+                    let len = u16::from_le_bytes(head[8..10].try_into().unwrap()) as usize;
+                    let body = rest.get(10..10 + len).ok_or("relaymsgbndl truncated")?;
+                    messages.push((head[..8].try_into().unwrap(), body.to_vec()));
+                    rest = &rest[10 + len..];
+                }
+                Ok(Self::RelayMessageBundle { recipient, messages })
+            }
+            "relaymessage" => {
+                if payload.len() < 36 {
+                    return Err("relaymessage too short".to_string());
+                }
+                let recipient: [u8; 32] = payload[0..32].try_into().unwrap();
+                let ttl_blocks = u16::from_le_bytes(payload[32..34].try_into().unwrap());
+                let len = u16::from_le_bytes(payload[34..36].try_into().unwrap()) as usize;
+                let body = payload.get(36..36 + len).ok_or("relaymessage payload truncated")?.to_vec();
+                Ok(Self::RelayMessage { recipient, ttl_blocks, payload: body })
             }
             other => Ok(Self::Unknown { command: other.to_string() }),
         }
@@ -743,6 +815,39 @@ mod tests {
             }
             _ => panic!("wrong variant"),
         }
+    }
+
+    #[test]
+    fn relay_bundle_and_its_request_roundtrip() {
+        let ask = ShishaMessage::GetRelayMessages { recipient: [4; 32], since_relay_id: [1; 8] };
+        assert!(matches!(
+            ShishaMessage::decode(ask.command(), &ask.encode()).unwrap(),
+            ShishaMessage::GetRelayMessages { recipient, since_relay_id } if recipient == [4; 32] && since_relay_id == [1; 8]
+        ));
+        let sent = vec![([1; 8], vec![9, 9]), ([2; 8], vec![])];
+        let m = ShishaMessage::RelayMessageBundle { recipient: [4; 32], messages: sent.clone() };
+        let bytes = m.encode();
+        match ShishaMessage::decode(m.command(), &bytes).unwrap() {
+            ShishaMessage::RelayMessageBundle { recipient, messages } => assert_eq!((recipient, messages), ([4; 32], sent)),
+            _ => panic!("wrong variant"),
+        }
+        for cut in [10, 33, 40, bytes.len() - 1] {
+            assert!(ShishaMessage::decode("relaymsgbndl", &bytes[..cut]).is_err(), "cut at {cut}");
+        }
+    }
+
+    #[test]
+    fn relay_message_roundtrips_and_refuses_a_short_payload() {
+        let m = ShishaMessage::RelayMessage { recipient: [4; 32], ttl_blocks: 144, payload: vec![1, 2, 3] };
+        let bytes = m.encode();
+        match ShishaMessage::decode(m.command(), &bytes).unwrap() {
+            ShishaMessage::RelayMessage { recipient, ttl_blocks, payload } => {
+                assert_eq!((recipient, ttl_blocks, payload), ([4; 32], 144, vec![1, 2, 3]));
+            }
+            _ => panic!("wrong variant"),
+        }
+        assert!(ShishaMessage::decode("relaymessage", &bytes[..bytes.len() - 1]).is_err());
+        assert!(ShishaMessage::decode("relaymessage", &bytes[..20]).is_err());
     }
 
     #[test]

@@ -19,7 +19,7 @@
 //             [--manual-peer <host:port>]... [--keystone-p2p-port <port>]
 //             [--keystone-summary-port <port>] [--genesis-file <path>]
 //             [--data-dir <path>] [--p2p-listen <host:port>] [--disable-p2p]
-//             [--no-listen-beacon]
+//             [--no-listen-beacon | --listen-beacon]
 //             [--indexer <http://host:port>]... [--genesis <genesis_<network>.toml>]
 //             [--portal-url <https://host>]
 //
@@ -73,6 +73,7 @@ fn parse_manual_peer(spec: &str) -> Option<(String, u16)> {
 #[derive(Default, Debug, PartialEq, Eq)]
 struct ExplicitFlags {
     summary_port: bool,
+    listen_beacon: bool,
 }
 
 const USAGE: &str = "\
@@ -91,6 +92,7 @@ filament [OPTIONS]
   --p2p-listen <host:port>      local P2P listen address
   --disable-p2p                 no P2P at all
   --no-listen-beacon            clear beacon bit 0; do not receive beacon headers
+  --listen-beacon               receive beacon headers (the default; undoes a saved --no-listen-beacon)
   --indexer <url>               Eratosthenes endpoint (repeatable)
   --portal-url <url>            testnet portal API for the run card (\"\" turns it off)
   --genesis-file <path>         network genesis file (block 0 of the beacon chain); --genesis is the same
@@ -167,7 +169,10 @@ fn parse_args_from(args: &[String], default_address: String) -> Result<Parsed, S
             }
             "--p2p-listen" => cfg.p2p_listen = value()?,
             "--disable-p2p" => disable_p2p = true,
-            "--no-listen-beacon" => cfg.listen_beacon = false,
+            "--no-listen-beacon" | "--listen-beacon" => {
+                cfg.listen_beacon = name == "--listen-beacon";
+                explicit.listen_beacon = true;
+            }
             "--address" => address = value()?,
             "--signing-key-file" => cfg.signing_key_file = Some(value()?),
             "--data-dir" => cfg.data_dir = value()?,
@@ -260,8 +265,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if !cli_config.enable_p2p {
             persisted.enable_p2p = false;
         }
-        if !cli_config.listen_beacon {
-            persisted.listen_beacon = false;
+        if explicit.listen_beacon {
+            persisted.listen_beacon = cli_config.listen_beacon;
         }
         if cli_config.confirmation_depth != FilamentNodeConfig::default().confirmation_depth {
             persisted.confirmation_depth = cli_config.confirmation_depth;
@@ -421,7 +426,11 @@ mod cli_tests {
         assert_eq!((cfg.port, cfg.light_client_summary_port, cfg.enable_p2p), (7390, 18180, false));
         assert!(ex.summary_port);
         assert!(run(&[]).0.listen_beacon, "Filament listens to the beacon unless asked not to");
-        assert!(!run(&["--no-listen-beacon"]).0.listen_beacon);
+        assert!(!run(&[]).2.listen_beacon, "not given: a saved setting stays");
+        for (flag, on) in [("--no-listen-beacon", false), ("--listen-beacon", true)] {
+            let (cfg, _, ex) = run(&[flag]);
+            assert_eq!((cfg.listen_beacon, ex.listen_beacon), (on, true), "{flag} beats a saved setting");
+        }
     }
 
     #[test]

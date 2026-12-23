@@ -29,6 +29,13 @@ use crate::mmr_client::light_client_config::FilamentBootstrapConfig;
 use crate::mmr_client::proof_selector::DEFAULT_DENSITY_THRESHOLD;
 use crate::mmr_client::protocol::LightClientRequest;
 
+/// Hands `(recipient, encrypted payload)` to the P2P layer; `Err` when no node got it.
+pub type RelaySendFn = Arc<
+    dyn Fn([u8; 32], Vec<u8>) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>>
+        + Send
+        + Sync,
+>;
+
 /// Multi-chain light client coordinator
 #[allow(dead_code)] // several fields are written for future sync/peer paths; still wired in construction
 pub struct MultiChainClient {
@@ -175,9 +182,11 @@ pub struct MultiChainClient {
 
     /// Optional callback that physically sends a `RelayMessage` to a full-node
     /// peer over ShishaNet.  Receives `(recipient_address, encrypted_payload)`.
-    /// Left `None` until the P2P layer is wired; `send_relay_message` returns
-    /// silently when unset.
-    relay_send_fn: Option<Arc<dyn Fn([u8; 32], Vec<u8>) + Send + Sync>>,
+    /// `None` while P2P is off; `send_relay_message` then fails.
+    relay_send_fn: Option<RelaySendFn>,
+
+    /// The wallet's own address: messages for it are fetched, next to those for the watched addresses.
+    relay_recipient: Option<[u8; 32]>,
 
     /// FUD-5: UTXOs learned from verified watch notifications.
     watch_state: std::sync::Mutex<super::watch_notify::WatchNotifyState>,
@@ -706,6 +715,7 @@ impl MultiChainClient {
             watch_addresses: Vec::new(),
             send_watch_fn: None,
             relay_send_fn: None,
+            relay_recipient: None,
             watch_state: std::sync::Mutex::new(super::watch_notify::WatchNotifyState::default()),
         }
     }
@@ -1099,22 +1109,32 @@ impl MultiChainClient {
 
     /// Install the callback that physically sends a `RelayMessage` over
     /// ShishaNet.  Call once the P2P layer is live.
-    pub fn set_relay_send_fn(&mut self, f: Arc<dyn Fn([u8; 32], Vec<u8>) + Send + Sync>) {
+    pub fn set_relay_send_fn(&mut self, f: RelaySendFn) {
         self.relay_send_fn = Some(f);
     }
 
-    /// Send an encrypted F2F payload to `recipient` via the relay.
-    /// No-op (with a debug log) when the relay send callback is not wired.
-    pub fn send_relay_message(&self, recipient: [u8; 32], encrypted_payload: Vec<u8>) {
-        match &self.relay_send_fn {
-            Some(f) => {
-                debug!("F2F: relaying {} bytes to {}", encrypted_payload.len(), hex::encode(recipient));
-                f(recipient, encrypted_payload);
-            }
-            None => {
-                debug!("F2F: relay_send_fn not wired — dropping outbound relay message");
-            }
-        }
+    /// Fetch relayed messages for the wallet address `address` too.
+    pub fn set_relay_recipient(&mut self, address: [u8; 32]) {
+        self.relay_recipient = Some(address);
+    }
+
+    /// Every address relayed messages are fetched for: the wallet's and those of its watched payments.
+    pub fn relay_recipients(&self) -> Vec<[u8; 32]> {
+        let mut all: Vec<[u8; 32]> =
+            self.relay_recipient.into_iter().chain(self.watch_addresses.iter().map(|&(a, _)| a)).collect();
+        all.sort_unstable();
+        all.dedup();
+        all
+    }
+
+    /// Send an encrypted F2F payload to `recipient` via the relay. `Err` when it left this client for no node,
+    /// so the caller must not treat the message as sent.
+    pub async fn send_relay_message(&self, recipient: [u8; 32], encrypted_payload: Vec<u8>) -> Result<(), String> {
+        let Some(f) = &self.relay_send_fn else {
+            return Err("P2P is off; the message was not sent".into());
+        };
+        debug!("F2F: relaying {} bytes to {}", encrypted_payload.len(), hex::encode(recipient));
+        f(recipient, encrypted_payload).await
     }
 
     /// Called by the inbound ShishaNet message handler when a

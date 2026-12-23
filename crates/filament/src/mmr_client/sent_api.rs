@@ -159,7 +159,7 @@ async fn assess(s: &FilamentAppState, mut entry: SentTx, utxos: &[UtxoEntry], as
         save_stage(s, &entry);
         return Assessment { entry, status, reasons: Vec::new(), age_secs };
     }
-    if entry.is_final() {
+    if entry.is_final() && !entry.proof_pending() {
         return Assessment { entry, status, reasons: Vec::new(), age_secs };
     }
 
@@ -238,13 +238,84 @@ async fn maybe_send_payment_proof(s: &FilamentAppState, entry: &mut SentTx, stat
             return;
         }
     };
-    s.client.read().await.send_relay_message(to, encrypted);
+    // Not handed to any node: stay unsent, so the next status check tries again.
+    if let Err(e) = s.client.read().await.send_relay_message(to, encrypted).await {
+        log::warn!("payment proof for {}: {e}", entry.txid);
+        return;
+    }
     entry.payment_proof_sent = true;
     log::info!(
         "payment proof for {} relayed (invoice {}, height {height}, idx {idx_hint})",
         entry.txid,
         pending.invoice_id_hex
     );
+}
+
+/// Blocks past a leg's expiry before an indexer's "not seen" is taken as final (it may be behind).
+const EXPIRED_LEG_MARGIN: u32 = 20;
+
+/// `Some(409)` when this Filament already sent legs of the invoice that are paid or may still be.
+///
+/// Every account counts, and every leg is checked with the indexer first. A leg stops counting only when another
+/// transaction spent its coins, or when it expired some blocks ago, the indexer does not know it and the wallet
+/// still holds its coins. With no indexer answer a leg counts: refusing costs a retry, paying twice costs the money.
+pub async fn refuse_repeated_invoice(
+    s: &FilamentAppState,
+    wallet: &tokio::sync::RwLock<FilamentWallet>,
+    invoice_id_hex: &str,
+    merchant_hex: &str,
+    total_atoms: u64,
+) -> Option<Response> {
+    let legs = s.sent.lock().map(|store| store.invoice_legs(invoice_id_hex, merchant_hex)).unwrap_or_default();
+    if legs.is_empty() {
+        return None;
+    }
+    let (owner, utxos, _) = wallet_view(wallet).await;
+    let ids: Vec<String> = legs.iter().map(|t| t.txid.clone()).collect();
+    let mut live = Vec::new();
+    // Newest first, so a replacement is judged before the original it replaced.
+    for leg in legs {
+        let known: &[UtxoEntry] = if leg.owner == owner { &utxos } else { &[] };
+        let a = assess(s, leg, known, true).await;
+        let t = a.entry;
+        let stage = t.stage.as_deref().unwrap_or("unchecked");
+        // A replaced original is represented by its replacement, unless the original won after all.
+        let replaced = stage == "replaced" && t.replaced_by.as_ref().is_some_and(|r| ids.contains(r));
+        if replaced || stage == "conflicted" {
+            continue;
+        }
+        if matches!(a.status["status"].as_str(), Some("unknown") | Some("dropped")) && inputs_unspent(known, &t) {
+            let expiry = sent_txs::decode(&t.tx_hex).map(|tx| tx.expiration_height);
+            let tip = crate::mmr_client::escrow_api::local_tip(&*s.client.read().await, Some(t.shard_id)).await;
+            if matches!((expiry, tip), (Some(e), Some(tip)) if e > 0 && tip > e.saturating_add(EXPIRED_LEG_MARGIN)) {
+                continue;
+            }
+        }
+        live.push(t);
+    }
+    if live.is_empty() {
+        return None;
+    }
+    let paid = live.iter().fold(0u64, |sum, t| sum.saturating_add(t.amount_atoms));
+    Some(
+        (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "this invoice already has payments sent from here; paying it again could pay twice. Nothing was sent.",
+                "code": "invoice_already_sent",
+                "broadcast": false,
+                "sent_atoms": paid,
+                "remaining_atoms": total_atoms.saturating_sub(paid),
+                "legs": live.iter().map(|t| json!({
+                    "shard_id": t.shard_id,
+                    "amount_atoms": t.amount_atoms,
+                    "txid": t.txid,
+                    "stage": t.stage.as_deref().unwrap_or("unchecked"),
+                })).collect::<Vec<_>>(),
+            })),
+        )
+            .into_response(),
+    )
 }
 
 fn save_stage(s: &FilamentAppState, t: &SentTx) {
@@ -303,7 +374,7 @@ async fn sent_list(
         let ask = ask_indexer
             && asked < MAX_ASKED
             && entry.replaced_by.is_none()
-            && !entry.is_final()
+            && (!entry.is_final() || entry.proof_pending())
             && now_ms().saturating_sub(entry.created_at_ms) <= ASK_WINDOW_MS;
         asked += usize::from(ask);
         sent.push(public(&assess(&s, entry, &utxos, ask).await.entry));
@@ -548,6 +619,9 @@ async fn sent_replace(
         now_ms(),
     );
     next.replaces = Some(txid.clone());
+    // The replacement pays the same payees under the same extensions, so it stands in for the original here too.
+    next.payment_proof = entry.payment_proof.clone();
+    next.invoice_leg = entry.invoice_leg.clone();
     if !results.iter().any(|r| r.ok) {
         // Refused by every node that answered: nothing is kept. Unanswered ones keep it for a retry,
         // and the original stays current until a node accepts the replacement.
@@ -734,6 +808,86 @@ mod tests {
         assert_eq!((code, copy["tx_hex"].as_str().unwrap()), (200, hex::encode(&r.a.1.lock().unwrap()[0]).as_str()));
         assert_eq!(r.get("/wallet/sent/00/hex").await.0, 404);
         assert!(r.asked.lock().unwrap().iter().all(|(q, _)| q.contains("admit=false")), "watching never rebroadcasts");
+    }
+
+    /// The proof used to be marked as sent although nothing carried it.
+    #[tokio::test]
+    async fn a_payment_proof_stays_owed_until_a_node_takes_it() {
+        let r = rig().await;
+        let pk = r.state.wallet.read().await.f2f_pubkey().to_owned();
+        let (code, sent) =
+            r.send(json!({ "beacon": true, "invoice_id": "ab".repeat(16), "f2f_pubkey_hex": hex::encode(pk) })).await;
+        assert_eq!(code, 200, "{sent}");
+        let txid = sent["txid"].as_str().unwrap().to_string();
+        let bytes = r.a.1.lock().unwrap()[0].clone();
+        let included = |confirmations: u64| json!({ "status": "included", "confirmations": confirmations, "height": 12, "out_start": 1 });
+        r.answers.lock().unwrap().insert(bytes, included(sent_txs::FINAL_CONFIRMATIONS));
+        let proof_sent = || r.state.sent.lock().unwrap().get(&r.owner, &txid).unwrap().payment_proof_sent;
+
+        r.get("/wallet/sent?status=1").await;
+        assert!(!proof_sent(), "no node is connected");
+
+        // Connected later, when the send is already final: the proof still goes out, once.
+        let taken: Arc<Mutex<Vec<[u8; 32]>>> = Default::default();
+        let t = taken.clone();
+        r.state.client.write().await.set_relay_send_fn(Arc::new(move |to, _| {
+            t.lock().unwrap().push(to);
+            Box::pin(async { Ok(()) })
+        }));
+        r.get("/wallet/sent?status=1").await;
+        r.get("/wallet/sent?status=1").await;
+        assert!(proof_sent());
+        assert_eq!(taken.lock().unwrap().as_slice(), [[0x77; 32]]);
+    }
+
+    /// A payer has no stored invoice, so its own record must stop a second payment of the same invoice.
+    #[tokio::test]
+    async fn an_invoice_is_not_paid_twice_from_the_payers_side() {
+        let r = rig().await;
+        let sent = r.send(json!({})).await.1;
+        let (txid, bytes) = (sent["txid"].as_str().unwrap().to_string(), r.a.1.lock().unwrap()[0].clone());
+        let (invoice, merchant) = ("cd".repeat(16), "77".repeat(32));
+        r.state.sent.lock().unwrap().update(&r.owner, &txid, |t| {
+            t.invoice_leg = Some(sent_txs::InvoiceLegRef {
+                invoice_id_hex: invoice.clone(), merchant_hex: merchant.clone(), total_atoms: 250_000_000, allowed_shards: vec![0, 1],
+            });
+        });
+        let body = |id: &str| json!({ "to": merchant, "total_atoms": 250_000_000u64, "fee_atoms": 1_000, "invoice_id": id });
+        let answer = |v: Value| r.answers.lock().unwrap().insert(bytes.clone(), v);
+
+        for status in ["pending", "included", "unknown"] {
+            answer(json!({ "status": status, "confirmations": 1 }));
+            let (code, refused) = r.post("/wallet/send-multi", body(&invoice)).await;
+            assert_eq!((code, refused["code"].as_str()), (409, Some("invoice_already_sent")), "{status}: {refused}");
+            assert_eq!((&refused["sent_atoms"], &refused["remaining_atoms"]), (&json!(100_000_000), &json!(150_000_000)));
+            assert_eq!(refused["legs"][0]["txid"], json!(txid));
+        }
+        // Another invoice, or a leg whose coins another transaction spent, is not held back (this wallet then has
+        // too few shards, which is the next check).
+        assert_eq!(r.post("/wallet/send-multi", body(&"ce".repeat(16))).await.0, 400);
+        answer(json!({ "status": "conflicted", "spender_txid": "00".repeat(32) }));
+        let (code, next) = r.post("/wallet/send-multi", body(&invoice)).await;
+        assert_eq!(code, 400, "{next}");
+        assert!(next["error"].as_str().unwrap().contains("at least 2 shards"), "{next}");
+    }
+
+    /// A fee replacement is still the same payment of the invoice.
+    #[tokio::test]
+    async fn a_replaced_leg_still_counts_once() {
+        let r = rig().await;
+        let txid = r.send(json!({})).await.1["txid"].as_str().unwrap().to_string();
+        let leg = sent_txs::InvoiceLegRef {
+            invoice_id_hex: "cd".repeat(16), merchant_hex: "77".repeat(32), total_atoms: 250_000_000, allowed_shards: vec![0, 1],
+        };
+        r.state.sent.lock().unwrap().update(&r.owner, &txid, |t| t.invoice_leg = Some(leg.clone()));
+        let (code, done) = r.post(&format!("/wallet/sent/{txid}/replace"), json!({ "fee_atoms": 3_000 })).await;
+        assert_eq!(code, 200, "{done}");
+        let (code, refused) = r
+            .post("/wallet/send-multi", json!({ "to": leg.merchant_hex, "total_atoms": 250_000_000u64, "fee_atoms": 1_000, "invoice_id": leg.invoice_id_hex }))
+            .await;
+        assert_eq!(code, 409, "{refused}");
+        assert_eq!(refused["sent_atoms"], 100_000_000);
+        assert_eq!(refused["legs"][0]["txid"], done["replacement"]["txid"]);
     }
 
     #[tokio::test]

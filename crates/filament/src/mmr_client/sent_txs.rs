@@ -182,6 +182,11 @@ impl SentTx {
         self.stage.as_deref() == Some("included") && self.confirmations >= FINAL_CONFIRMATIONS
     }
 
+    /// A `PaymentProof` is owed to the merchant and has not left yet.
+    pub fn proof_pending(&self) -> bool {
+        self.payment_proof.is_some() && !self.payment_proof_sent
+    }
+
     pub fn any_accepted(&self) -> bool {
         self.submissions.iter().any(|s| s.result.ok)
     }
@@ -264,6 +269,19 @@ impl SentStore {
 
     pub fn list(&self, owner: &str) -> Vec<SentTx> {
         self.items.iter().filter(|t| t.owner == owner).cloned().collect()
+    }
+
+    /// Every recorded leg of one merchant's invoice, from any account, newest first.
+    pub fn invoice_legs(&self, invoice_id_hex: &str, merchant_hex: &str) -> Vec<SentTx> {
+        self.items
+            .iter()
+            .filter(|t| {
+                t.invoice_leg.as_ref().is_some_and(|r| {
+                    r.invoice_id_hex.eq_ignore_ascii_case(invoice_id_hex) && r.merchant_hex.eq_ignore_ascii_case(merchant_hex)
+                })
+            })
+            .cloned()
+            .collect()
     }
 
     pub fn get(&self, owner: &str, txid: &str) -> Option<SentTx> {

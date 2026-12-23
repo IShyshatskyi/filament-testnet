@@ -1225,7 +1225,8 @@ pub fn watch_client_token(data_dir: &str, wallet_address: &str) -> Vec<u8> {
 }
 
 /// POST `/light/watch` to every configured Keystone when `watch_address` is called,
-/// and also send ShishaNet `WatchAddress` over P2P when a PeerManager is live.
+/// and also send ShishaNet `WatchAddress` over P2P when a PeerManager is live. The same connections carry
+/// F2F relay messages both ways.
 pub fn wire_watch_sender(
     client: &mut MultiChainClient,
     wallet: &FilamentWallet,
@@ -1235,6 +1236,15 @@ pub fn wire_watch_sender(
     let token = watch_client_token(&config.data_dir, wallet.address());
     let token_str = String::from_utf8_lossy(&token).into_owned();
     let endpoints = config.all_keystone_endpoints();
+    if let Some(address) = hex::decode(wallet.address()).ok().and_then(|b| b.try_into().ok()) {
+        client.set_relay_recipient(address);
+    }
+    if let Some(p2p) = p2p.clone() {
+        client.set_relay_send_fn(Arc::new(move |recipient, payload| {
+            let p2p = Arc::clone(&p2p);
+            Box::pin(async move { p2p.send_relay_message(recipient, payload).await })
+        }));
+    }
     client.set_watch_address_fn(Arc::new(move |address, shard_id| {
         let body = json!({
             "address_hex": hex::encode(address),
@@ -1571,7 +1581,8 @@ const BACKFILL_MIN_INTERVAL_SECS: u64 = 30;
 
 /// The shard's tip now, for [`crate::mmr_client::invoice::Invoice::created_tip`]: Filament's own
 /// verified tip when thin sync follows the shard and is synced, otherwise the highest tip at least
-/// `required` Keystones reach. `None` when neither is available.
+/// `required` Keystones reach. `None` when neither is available, so with fewer than `required`
+/// answers too: one Keystone alone does not set the tip unless the config allows a single one.
 pub async fn current_shard_tip(
     client: &Arc<RwLock<MultiChainClient>>,
     keystone_endpoints: &[String],
@@ -1596,7 +1607,7 @@ pub async fn current_shard_tip(
             reports.push(h as u32);
         }
     }
-    quorum_tip(&reports, required.min(reports.len()).max(1))
+    quorum_tip(&reports, required)
 }
 
 /// Store the tip of each of `shards` as invoice `id`'s creation tip there: the late-payment
@@ -3625,6 +3636,16 @@ async fn wallet_send_multi(
                 }
             }
         }
+    }
+
+    // The payer's own record: normally only the merchant holds the invoice, so the check above does not see an
+    // earlier attempt of this payer.
+    if let Some(refusal) = crate::mmr_client::sent_api::refuse_repeated_invoice(
+        &s, &sel_wallet, &hex::encode(invoice_id_bytes), &hex::encode(merchant), total_atoms,
+    )
+    .await
+    {
+        return refusal;
     }
 
     let pending_proof = match f2f_pubkey_hex.as_deref() {
@@ -6601,7 +6622,7 @@ async fn f2f_send(
 
     match encrypt_and_relay_f2f(&s, to_bytes, &recip_pk, &plaintext).await {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response(),
+        Err(e) => (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": e }))).into_response(),
     }
 }
 
@@ -6628,8 +6649,7 @@ async fn encrypt_and_relay_f2f(
 ) -> Result<(), String> {
     let encrypted = crate::mmr_client::f2f_crypto::f2f_encrypt(recip_pk, plaintext)
         .map_err(|e| e.to_string())?;
-    s.client.read().await.send_relay_message(to, encrypted);
-    Ok(())
+    s.client.read().await.send_relay_message(to, encrypted).await
 }
 
 pub(crate) fn parse_invoice_id_bytes(s: &str) -> Result<[u8; 16], String> {
@@ -6687,7 +6707,7 @@ async fn f2f_payment_proof(
             "height_hint": proof.height_hint,
             "idx_hint": proof.idx_hint,
         }))).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response(),
+        Err(e) => (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": e }))).into_response(),
     }
 }
 

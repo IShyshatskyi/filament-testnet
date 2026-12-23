@@ -60,6 +60,8 @@ pub enum LightClientInboundNotif {
     },
     Spent { shard_id: u16, spend_height: u32, output_height: u32, output_idx: u16 },
     Revert { shard_id: u16, height: u32, output_idx: u16 },
+    /// Encrypted messages a node holds for `recipient`, repeated on every request until they expire there.
+    Relayed { recipient: [u8; 32], payloads: Vec<Vec<u8>> },
 }
 
 type PeerId = u64;
@@ -343,6 +345,11 @@ impl PeerManager {
         });
     }
 
+    /// Queue `msg` for every connected peer; the number of peers it was queued for.
+    pub async fn send_to_all_peers_counted(&self, msg: ShishaMessage) -> usize {
+        self.peers.read().await.values().filter(|h| h.tx.send(msg.clone()).is_ok()).count()
+    }
+
     async fn handle_connection(
         self: &Arc<Self>,
         mut stream: TcpStream,
@@ -441,6 +448,10 @@ impl PeerManager {
             ShishaMessage::TxRevertNotif { shard_id, height, output_idx } => {
                 LightClientInboundNotif::Revert { shard_id, height, output_idx }
             }
+            ShishaMessage::RelayMessageBundle { recipient, messages } => LightClientInboundNotif::Relayed {
+                recipient,
+                payloads: messages.into_iter().map(|(_, payload)| payload).collect(),
+            },
             _ => return,
         };
 
