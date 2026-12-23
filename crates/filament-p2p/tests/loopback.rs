@@ -14,6 +14,7 @@ fn caps(services: u64, port: u16) -> Capabilities {
         shard_heights: vec![],
         nonce: rand::random(),
         listen_addr: format!("127.0.0.1:{port}").parse().unwrap(),
+        subscription_mask: [0u8; 512],
     }
 }
 
@@ -160,13 +161,13 @@ async fn client_speaks_the_current_version_with_the_network_magic_and_trailers()
     assert_eq!(&first_frame[4..11], b"version");
     assert_eq!(version.version, WIRE_VERSION);
     assert_eq!(version.genesis_hash, [0u8; GENESIS_HASH_LEN], "a client that does not know the chain says so");
-    assert_eq!(version.subscription_mask, [0u8; 128]);
-    // The payload must carry every trailer: mask (128) and genesis hash (32) at the end.
+    assert_eq!(version.subscription_mask, [0u8; 512]);
+    // The payload must carry every trailer: mask (512) and genesis hash (32) near the end.
     let payload_len = u32::from_le_bytes(first_frame[16..20].try_into().unwrap()) as usize;
     assert_eq!(first_frame.len(), 24 + payload_len);
     let decoded_len = version.encode().len();
     assert_eq!(payload_len, decoded_len, "no unparsed bytes left in the client's own message");
-    assert!(payload_len >= 4 + 8 + 8 + 52 + 8 + 1 + 4 + 2 + 6 + 6 + 128 + 32);
+    assert!(payload_len >= 4 + 8 + 8 + 52 + 8 + 1 + 4 + 2 + 6 + 6 + 512 + 32);
     let _ = shutdown.send(());
 }
 
@@ -183,9 +184,8 @@ async fn completes_the_handshake_with_a_current_node() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn refuses_a_peer_older_than_the_minimum_version() {
-    // 14 predates the fork-height meaning; 17 was this client's own version; 21 is one below the floor
-    // (it expands short-address slots without the one-epoch change gap).
-    for old in [14u32, 17, 21] {
+    // 22 was this client's own version; 24 is one below the floor (128-byte shard mask).
+    for old in [14u32, 22, 24] {
         let (addr, node) = scripted_node("devnet", node_version(old, [0u8; GENESIS_HASH_LEN])).await;
         let (mgr, shutdown) = client("devnet", None);
         mgr.connect(addr).await;
@@ -224,38 +224,6 @@ async fn accepts_the_same_chain_and_an_unknown_one() {
     mgr.connect(addr).await;
     tokio::time::sleep(Duration::from_millis(250)).await;
     assert_eq!(mgr.peers().len(), 1);
-    let _ = node.await;
-    let _ = shutdown.send(());
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn completes_handshake_with_a_v22_keystone_style_peer() {
-    // Current Keystones advertise registry current (22) with tip trailers after
-    // the genesis hash (v16+). We speak 22; negotiation is min(ours, theirs).
-    let tip_trailer = [0x11u8; 40]; // opaque later-version bytes
-    let (addr, node) = scripted_node("devnet", move |_| {
-        let mut v = VersionMessage::new(
-            22,
-            NODE_NETWORK,
-            0xABCD_EF01,
-            filament_p2p::NetAddr::from_socket_addr("127.0.0.1:1".parse().unwrap(), 0),
-            filament_p2p::NetAddr::from_socket_addr("127.0.0.1:2".parse().unwrap(), NODE_NETWORK),
-        );
-        v.genesis_hash = [0u8; GENESIS_HASH_LEN];
-        let mut payload = v.encode();
-        payload.extend_from_slice(&tip_trailer);
-        // Re-decode through our parser to confirm trailers are ignored, then
-        // reply with a clean v22 message (scripted peer still sends via encode).
-        let parsed = VersionMessage::decode(&payload).expect("v22 tip trailer ignored");
-        assert_eq!(parsed.version, 22);
-        assert_eq!(parsed.genesis_hash, [0u8; GENESIS_HASH_LEN]);
-        parsed
-    })
-    .await;
-    let (mgr, shutdown) = client("devnet", None);
-    mgr.connect(addr).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(mgr.peers().len(), 1, "v22 Keystone-style peer must complete handshake");
     let _ = node.await;
     let _ = shutdown.send(());
 }
@@ -407,4 +375,44 @@ async fn a_peer_that_never_sends_verack_is_dropped_too() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_default_handshake_timeout_is_five_seconds() {
     assert_eq!(filament_p2p::peer_manager::HANDSHAKE_TIMEOUT, Duration::from_secs(5));
+}
+
+/// After the handshake the peer goes silent without closing the socket (a sleeping laptop, a lost network): the
+/// client asks once with a ping, then drops the connection so that it can be dialed again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_that_goes_silent_is_pinged_then_dropped() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let magic = magic_for_network("devnet");
+    let node = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let v = node_version(WIRE_VERSION, [0u8; GENESIS_HASH_LEN])(&VersionMessage::new(
+            WIRE_VERSION, 0, 0,
+            filament_p2p::NetAddr::from_socket_addr("127.0.0.1:1".parse().unwrap(), 0),
+            filament_p2p::NetAddr::from_socket_addr("127.0.0.1:1".parse().unwrap(), 0),
+        ));
+        stream.write_all(&frame(magic, "version", &v.encode())).await.unwrap();
+        stream.write_all(&frame(magic, "verack", &[])).await.unwrap();
+        let (mut buf, mut chunk, mut commands) = (Vec::new(), [0u8; 4096], Vec::new());
+        while let Ok(n) = stream.read(&mut chunk).await {
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            while let Some((m, used)) = try_decode(magic, &buf).unwrap() {
+                buf.drain(..used);
+                commands.push(m.command);
+            }
+        }
+        commands
+    });
+    let (mgr, _shutdown) = client("devnet", None);
+    mgr.set_idle_timeout(Duration::from_millis(1000));
+    mgr.connect(addr).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(mgr.peers().len(), 1);
+    let commands = tokio::time::timeout(Duration::from_secs(4), node).await.expect("never dropped").unwrap();
+    assert_eq!(commands, ["version", "verack", "ping"]);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(mgr.peers().len(), 0);
 }

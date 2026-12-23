@@ -253,7 +253,7 @@ URL as given, so `PORT` is the Keystone HTTP port the operator published. A live
 |---|---|
 | [`crates/filament`](crates/filament) | The client, HTTP server, wallet, invoices, thin sync |
 | [`crates/filament-types`](crates/filament-types) | Clean-room types and verification: weighted hashes, proofs, genesis, shard header and body, merged-mining check |
-| [`crates/filament-p2p`](crates/filament-p2p) | Node P2P codec and peer manager (wire v22) for the light-client handshake |
+| [`crates/filament-p2p`](crates/filament-p2p) | Node P2P codec and peer manager (wire v25) for the light-client handshake |
 
 `filament-types` and `filament-p2p` are independent re-implementations of the node's code. Every
 consensus function in them is checked byte for byte against the node through

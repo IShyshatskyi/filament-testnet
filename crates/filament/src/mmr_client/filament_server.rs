@@ -1,9 +1,9 @@
 // src/mmr_client/filament_server.rs — Filament HTTP API server (port 7380)
 //
 // All 14+ endpoints described in the app plan.
-// Only compiled when the `full-node` feature is active (axum, tower-http).
+// Only compiled when the `server` feature is active (axum, tower-http).
 
-#![cfg(feature = "full-node")]
+#![cfg(feature = "server")]
 
 use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
@@ -92,6 +92,12 @@ pub struct FilamentNodeConfig {
     /// poll. Live `POST /peers` / Tauri `add_peer` also dial when P2P is up.
     #[serde(default = "default_enable_p2p")]
     pub enable_p2p: bool,
+    /// When true (default), Filament sets beacon bit 0 and receives beacon
+    /// headers. `--no-listen-beacon` or `listen_beacon = false` clears the bit.
+    /// The advertised mask is built when P2P starts, and the 5-second refresh
+    /// keeps the bit in that state. A change takes effect on the next start.
+    #[serde(default = "default_listen_beacon")]
+    pub listen_beacon: bool,
     /// Bind address for Filament's light-client listener (`127.0.0.1:0` =
     /// ephemeral outbound-oriented bind).
     #[serde(default = "default_p2p_listen")]
@@ -340,6 +346,8 @@ fn default_keystone_p2p_port() -> u16 { 18334 }
 
 fn default_enable_p2p() -> bool { true }
 
+fn default_listen_beacon() -> bool { true }
+
 fn default_p2p_listen() -> String { "127.0.0.1:0".into() }
 
 fn default_confirmation_depth() -> u32 { 6 }
@@ -472,6 +480,7 @@ impl Default for FilamentNodeConfig {
             keystone_rest_port: default_keystone_rest_port(),
             keystone_p2p_port: default_keystone_p2p_port(),
             enable_p2p: default_enable_p2p(),
+            listen_beacon: default_listen_beacon(),
             p2p_listen: default_p2p_listen(),
             confirmation_depth: default_confirmation_depth(),
             bitcoin_anchor_hex: None,
@@ -1289,6 +1298,12 @@ pub async fn maybe_start_filament_p2p(
         listen,
         dial,
         client,
+        config.listen_beacon,
+        // A network started from its own genesis file may reuse a known name, so the built-in hash does not apply.
+        match config.genesis_file {
+            Some(_) => None,
+            None => crate::mmr_client::filament_p2p::genesis_hash_for_network(&config.network),
+        },
     )
     .await
     {
@@ -1584,6 +1599,27 @@ pub async fn current_shard_tip(
     quorum_tip(&reports, required.min(reports.len()).max(1))
 }
 
+/// Store the tip of each of `shards` as invoice `id`'s creation tip there: the late-payment
+/// backfill looks only on shards where it is known. A shard whose tip nobody reports is left out.
+pub async fn record_creation_tips(
+    client: &Arc<RwLock<MultiChainClient>>,
+    cfg: &FilamentNodeConfig,
+    store: &InvoiceStore,
+    id: &[u8; 16],
+    shards: &[u16],
+) {
+    let (endpoints, required) = (cfg.all_keystone_endpoints(), cfg.required_keystones());
+    let tips = futures_util::future::join_all(
+        shards.iter().map(|sid| current_shard_tip(client, &endpoints, *sid, required)),
+    )
+    .await;
+    for (sid, tip) in shards.iter().zip(tips) {
+        if let Some(tip) = tip {
+            let _ = store.set_created_tip_on(id, *sid, tip);
+        }
+    }
+}
+
 /// Late-payment backfill from an indexer. A payment mined while Filament was not watching (the
 /// app was closed for more than the Keystone's 64-block replay window, or the invoice was created
 /// on another device) is never pushed to it. For every open invoice with a known creation tip, ask
@@ -1596,9 +1632,12 @@ pub async fn current_shard_tip(
 /// * otherwise: [`quorum_payment`] (the output proved inside a block record that `required`
 ///   Keystones agree on).
 ///
+/// A multi-leg invoice is looked up on each allowed shard whose creation tip is known, and each leg is claimed
+/// with the amount proved for it; the largest payment on a shard is tried first.
+///
 /// The indexer is a hint, never evidence. A lying one can at most make the checks fail, so an
 /// invoice is never moved to `Pending` on its word alone (a wrong `Pending` would also block the real
-/// payment, which is never rematched). Returns the number of invoices claimed.
+/// payment, which is never rematched). Returns the number of payments claimed.
 pub async fn backfill_invoices_from_indexer(
     client: &Arc<RwLock<MultiChainClient>>,
     data_dir: &std::path::Path,
@@ -1614,77 +1653,99 @@ pub async fn backfill_invoices_from_indexer(
         return 0;
     }
     let Ok(store) = InvoiceStore::open(data_dir) else { return 0 };
-    let open: Vec<_> = store
-        .list(None)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|i| {
-            matches!(i.state, InvoiceState::Created | InvoiceState::Shared | InvoiceState::PaymentSent)
-                && i.created_tip.is_some()
-                && !i.has_outpoint_hints()
-        })
-        .collect();
-    if open.is_empty() {
-        return 0;
-    }
+    let all = store.list(None).unwrap_or_default();
+    // An output that already pays one invoice does not pay a second one to the same address.
+    let mut taken: HashMap<(u16, u32, u16), [u8; 16]> =
+        all.iter().flat_map(|i| i.claimed_outpoints().into_iter().map(|o| (o, i.invoice_id))).collect();
     let http = reqwest::Client::new();
     let mut claimed = 0usize;
-    for inv in open {
-        let floor = inv.created_tip.unwrap_or(0).saturating_sub(BACKFILL_SLACK_BLOCKS);
-        let (mut outs, _indexed) = match escrow_api::indexer_outputs(
-            &http,
-            indexer_endpoints,
-            &hex::encode(inv.recipient),
-            Some(inv.shard_id),
-        )
-        .await
-        {
-            Ok(v) => v,
-            Err(e) => {
-                log::debug!("invoice backfill: shard {}: indexer: {e}", inv.shard_id);
+    for inv in all {
+        let multi = inv.is_multi_leg();
+        let open = matches!(inv.state, InvoiceState::Created | InvoiceState::Shared | InvoiceState::PaymentSent);
+        let shards = if multi {
+            // One payment per shard. A leg can be missing after others arrived, or after a reorg.
+            if !open && !matches!(inv.state, InvoiceState::Partial | InvoiceState::ReorgReverted) {
                 continue;
             }
+            inv.effective_allowed_shards()
+        } else if open && !inv.has_outpoint_hints() {
+            vec![inv.shard_id]
+        } else {
+            continue;
         };
-        outs.retain(|o| o.height >= floor && o.value_atoms >= inv.amount_atoms);
-        outs.sort_by_key(|o| (o.height, o.output_idx));
-        for o in outs {
-            let followed = if thin_sync {
-                client.read().await.thin_shard(inv.shard_id).filter(|t| t.followable())
+        for shard_id in shards {
+            let Some(created) = inv.created_tip_on(shard_id) else { continue };
+            let floor = created.saturating_sub(BACKFILL_SLACK_BLOCKS);
+            let recipient = hex::encode(inv.recipient);
+            let mut outs = match escrow_api::indexer_outputs(&http, indexer_endpoints, &recipient, Some(shard_id)).await {
+                Ok((outs, _indexed)) => outs,
+                Err(e) => {
+                    log::debug!("invoice backfill: shard {shard_id}: indexer: {e}");
+                    continue;
+                }
+            };
+            outs.retain(|o| {
+                o.height >= floor
+                    && taken.get(&(shard_id, o.height, o.output_idx)).is_none_or(|id| *id == inv.invoice_id)
+                    && if multi { o.value_atoms > 0 && inv.takes_leg(shard_id, o.value_atoms) } else { o.value_atoms >= inv.amount_atoms }
+            });
+            if multi {
+                // The largest first: a leg takes one payment, and a tiny one must not stand in for the real one.
+                outs.sort_by_key(|o| (std::cmp::Reverse(o.value_atoms), o.height, o.output_idx));
             } else {
-                None
-            };
-            let binding = match followed {
-                Some(entry) => {
-                    if entry.slot.status(Instant::now()) != "synced" {
-                        Binding::Unbound("thin state not synced".into())
-                    } else if let Some(st) = entry.slot.state() {
-                        bind_payment(&http, keystone_endpoints, st, inv.shard_id, o.height, o.output_idx, &inv.recipient, inv.amount_atoms, &[]).await
-                    } else {
-                        Binding::Unbound("no thin state yet".into())
-                    }
-                }
-                None => {
-                    quorum_payment(&http, keystone_endpoints, inv.shard_id, o.height, o.output_idx, &inv.recipient, inv.amount_atoms, required_keystones).await
-                }
-            };
-            match binding {
-                Binding::Bound => {
-                    match store.on_watch_inclusion(inv.shard_id, o.height, o.output_idx, inv.recipient, Vec::new()) {
-                        Ok(Some(_)) => {
-                            claimed += 1;
-                            log::info!(
-                                "invoice backfill: shard {}: output at ({}, {}) pays an open invoice, proved; Pending",
-                                inv.shard_id, o.height, o.output_idx
-                            );
+                outs.sort_by_key(|o| (o.height, o.output_idx));
+            }
+            let mut funded = false;
+            for o in outs {
+                // What the proof must show at least; the indexer's own figure is not evidence.
+                let atoms = if multi { o.value_atoms } else { inv.amount_atoms };
+                let followed = if thin_sync {
+                    client.read().await.thin_shard(shard_id).filter(|t| t.followable())
+                } else {
+                    None
+                };
+                let binding = match followed {
+                    Some(entry) => {
+                        if entry.slot.status(Instant::now()) != "synced" {
+                            Binding::Unbound("thin state not synced".into())
+                        } else if let Some(st) = entry.slot.state() {
+                            bind_payment(&http, keystone_endpoints, st, shard_id, o.height, o.output_idx, &inv.recipient, atoms, &[]).await
+                        } else {
+                            Binding::Unbound("no thin state yet".into())
                         }
-                        Ok(None) => {}
-                        Err(e) => log::warn!("invoice backfill: {e}"),
                     }
-                    break;
+                    None => {
+                        quorum_payment(&http, keystone_endpoints, shard_id, o.height, o.output_idx, &inv.recipient, atoms, required_keystones).await
+                    }
+                };
+                if let Binding::Unbound(why) = binding {
+                    log::debug!("invoice backfill: shard {shard_id}: output at height {} not proved: {why}", o.height);
+                    continue;
                 }
-                Binding::Unbound(why) => {
-                    log::debug!("invoice backfill: shard {}: output at height {} not proved: {why}", inv.shard_id, o.height);
+                let state = if multi {
+                    store.claim_leg(&inv.invoice_id, shard_id, o.height, o.output_idx, atoms)
+                } else {
+                    store
+                        .on_watch_inclusion(shard_id, o.height, o.output_idx, inv.recipient, atoms, Vec::new())
+                        .map(|id| id.map(|_| InvoiceState::Pending(0)))
+                };
+                match state {
+                    Ok(Some(state)) => {
+                        claimed += 1;
+                        taken.insert((shard_id, o.height, o.output_idx), inv.invoice_id);
+                        log::info!(
+                            "invoice backfill: shard {shard_id}: output at ({}, {}) pays an open invoice, proved; {state:?}",
+                            o.height, o.output_idx
+                        );
+                        funded = state == InvoiceState::Funded;
+                    }
+                    Ok(None) => {}
+                    Err(e) => log::warn!("invoice backfill: {e}"),
                 }
+                break;
+            }
+            if funded {
+                break;
             }
         }
     }
@@ -1743,8 +1804,7 @@ pub async fn advance_watch_invoice_confirmations(
         .list(None)
         .unwrap_or_default()
         .into_iter()
-        .filter(|inv| matches!(inv.state, crate::mmr_client::invoice::InvoiceState::Pending(_)))
-        .map(|inv| inv.shard_id)
+        .flat_map(|inv| inv.confirming_shards())
         .collect();
     shard_ids.sort_unstable();
     shard_ids.dedup();
@@ -2670,7 +2730,7 @@ impl FilamentRuntime {
                 ids.extend(
                     all.iter()
                         .filter(|i| !matches!(i.state, InvoiceState::Confirmed | InvoiceState::Expired | InvoiceState::Archived))
-                        .map(|i| i.shard_id),
+                        .flat_map(|i| i.effective_allowed_shards()),
                 );
             }
         }
@@ -5253,10 +5313,7 @@ async fn invoice_create(
             // The shard tip now: the late-payment indexer backfill ignores outputs mined before it.
             {
                 let cfg = s.config.read().await.clone();
-                let primary = inv.as_ref().map(|i| i.shard_id).unwrap_or(body.shard_id);
-                if let Some(tip) = current_shard_tip(&s.client, &cfg.all_keystone_endpoints(), primary, cfg.required_keystones()).await {
-                    let _ = store.set_created_tip(&id, tip);
-                }
+                record_creation_tips(&s.client, &cfg, &store, &id, &watch_shards).await;
             }
             let mut reply = json!({ "invoice_id": base64url_encode16(&id) });
             if let Some(i) = inv {
@@ -5306,6 +5363,7 @@ pub fn invoice_detail_json(b64_id: &str, inv: &crate::mmr_client::invoice::Invoi
             "amount_atoms": r.amount_atoms,
             "height": r.height,
             "output_idx": r.output_idx,
+            "included": r.is_included(),
             "txid": r.txid.as_ref().map(hex::encode),
             "depth": r.depth,
             "assurance": r.assurance,
@@ -5421,6 +5479,13 @@ fn contact_store_open(cfg: &FilamentNodeConfig) -> Result<ContactStore, ContactE
     ContactStore::open(&path)
 }
 
+fn contact_routes() -> Router<FilamentAppState> {
+    Router::new()
+        .route("/contacts",        get(contacts_list).post(contacts_add))
+        .route("/contacts/import", post(contacts_import))
+        .route("/contacts/{id}",   get(contacts_get).put(contacts_update).delete(contacts_delete))
+}
+
 #[derive(Deserialize)]
 struct AddContactBody {
     name:        String,
@@ -5482,9 +5547,32 @@ async fn contacts_delete(
 
 #[derive(Deserialize)]
 struct UpdateContactBody {
-    name:     Option<String>,
-    shard_id: Option<u16>,
-    notes:    Option<String>,
+    name:        Option<String>,
+    address_hex: Option<String>,
+    shard_id:    Option<u16>,
+    notes:       Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ImportContactBody {
+    uri: String,
+}
+
+/// `POST /contacts/import` — add the contact on a `shisha:?addr=…` card (scanned or pasted).
+async fn contacts_import(
+    State(s): State<FilamentAppState>,
+    Json(b): Json<ImportContactBody>,
+) -> axum::response::Response {
+    let card = match crate::AddressCard::parse(&b.uri) {
+        Ok(c)  => c,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))).into_response(),
+    };
+    contacts_add(State(s), Json(AddContactBody {
+        name:        card.name,
+        address_hex: hex::encode(card.address),
+        shard_id:    card.shard_id,
+        notes:       String::new(),
+    })).await
 }
 
 async fn contacts_update(
@@ -5493,8 +5581,10 @@ async fn contacts_update(
     Json(b): Json<UpdateContactBody>,
 ) -> axum::response::Response {
     match contact_store_open(&*s.config.read().await) {
-        Ok(store) => match store.update(&id, b.name, b.shard_id, b.notes) {
+        Ok(store) => match store.update(&id, b.name, b.address_hex, b.shard_id, b.notes) {
             Ok(c)  => (StatusCode::OK, Json(json!(c))).into_response(),
+            Err(e @ (ContactError::InvalidAddress | ContactError::NameTooLong | ContactError::NotesTooLong)) =>
+                (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))).into_response(),
             Err(e) => (StatusCode::NOT_FOUND, Json(json!({ "error": e.to_string() }))).into_response(),
         },
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
@@ -5580,27 +5670,20 @@ fn notify_held_payments(s: &FilamentAppState, views: &[escrow_api::EscrowView]) 
     }
 }
 
-/// POL-3: build a policy admit context from AppState (None when the channel is misconfigured).
+/// POL-3: what a policy admit check needs from AppState. A channel error (e.g. a mistyped issuer
+/// key) is passed on, so that the check refuses instead of being skipped.
 async fn policy_admit_ctx(
     s: &FilamentAppState,
-) -> Option<(
-    crate::mmr_client::sam_policy_cache::SamPolicyChannel,
-    u32,
-)> {
-    let cfg = s.config.read().await;
-    let channel = match cfg.sam_policy_channel() {
-        Ok(ch) => ch,
-        Err(e) => {
-            log::warn!("sam policy config: {e}");
-            return None;
-        }
-    };
-    drop(cfg);
+) -> (Result<crate::mmr_client::sam_policy_cache::SamPolicyChannel, String>, u32) {
+    let channel = s.config.read().await.sam_policy_channel();
+    if let Err(e) = &channel {
+        log::warn!("sam policy config: {e}");
+    }
     let trusted = {
         let client = s.client.read().await;
         escrow_api::trusted_beacon_epoch(&client)
     };
-    Some((channel, trusted))
+    (channel, trusted)
 }
 
 /// `GET /sam/policy` — POL-5 status for the Providers banner / open dialog.
@@ -5609,16 +5692,7 @@ async fn sam_policy_status(State(s): State<FilamentAppState>) -> impl IntoRespon
     let channel = match cfg.sam_policy_channel() {
         Ok(ch) => ch,
         Err(e) => {
-            return Json(json!({
-                "channel_active": false,
-                "urls_configured": false,
-                "issuer_key_count": 0,
-                "trusted_epoch": 0,
-                "have_epochs": [],
-                "issuer_ids": [],
-                "state": "inactive",
-                "error": e,
-            }));
+            return Json(crate::mmr_client::sam_policy_cache::policy_misconfigured_json(&e));
         }
     };
     drop(cfg);
@@ -5640,66 +5714,54 @@ async fn sam_slots_list(
     State(s): State<FilamentAppState>,
     WalletSel(sel_wallet): WalletSel,
 ) -> axum::response::Response {
-    #[cfg(feature = "full-node")]
-    {
-        use crate::mmr_client::thin_chain::ThinState;
-        use crate::mmr_client::thin_sam::list_provider_slots;
-        let (beacon, anchor, epoch_length, urls, http) = {
-            let client = s.client.read().await;
-            let wallet = sel_wallet.read().await;
-            let beacon = match client.thin_beacon_slot().and_then(|slot| slot.state().cloned()) {
-                Some(b) => b,
-                None => {
-                    return (
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        Json(json!({
-                            "error": "thin beacon sync is required to list SAM slots — wait for sync"
-                        })),
-                    )
-                        .into_response();
-                }
-            };
-            let anchor = match client.thin_bitcoin_anchor() {
-                Some(a) => a,
-                None => {
-                    return (
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        Json(json!({
-                            "error": "thin sync has not recorded the genesis bitcoin anchor yet"
-                        })),
-                    )
-                        .into_response();
-                }
-            };
-            let urls = wallet.keystone_endpoints().to_vec();
-            if urls.is_empty() {
+    use crate::mmr_client::thin_chain::ThinState;
+    use crate::mmr_client::thin_sam::list_provider_slots;
+    let (beacon, anchor, epoch_length, urls, http) = {
+        let client = s.client.read().await;
+        let wallet = sel_wallet.read().await;
+        let beacon = match client.thin_beacon_slot().and_then(|slot| slot.state().cloned()) {
+            Some(b) => b,
+            None => {
                 return (
                     StatusCode::SERVICE_UNAVAILABLE,
-                    Json(json!({ "error": "no Keystone endpoints configured — cannot list SAM slots" })),
+                    Json(json!({
+                        "error": "thin beacon sync is required to list SAM slots — wait for sync"
+                    })),
                 )
                     .into_response();
             }
-            (
-                beacon,
-                anchor,
-                client.epoch_length(),
-                urls,
-                wallet.http_client().clone(),
-            )
         };
-        match list_provider_slots(&http, &urls, &beacon, anchor, epoch_length).await {
-            Ok(body) => (StatusCode::OK, Json(body)).into_response(),
-            Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+        let anchor = match client.thin_bitcoin_anchor() {
+            Some(a) => a,
+            None => {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({
+                        "error": "thin sync has not recorded the genesis bitcoin anchor yet"
+                    })),
+                )
+                    .into_response();
+            }
+        };
+        let urls = wallet.keystone_endpoints().to_vec();
+        if urls.is_empty() {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "no Keystone endpoints configured — cannot list SAM slots" })),
+            )
+                .into_response();
         }
-    }
-    #[cfg(not(feature = "full-node"))]
-    {
-        let _ = (s, sel_wallet);
         (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": "SAM slot listing needs the full-node / thin-sync build" })),
+            beacon,
+            anchor,
+            client.epoch_length(),
+            urls,
+            wallet.http_client().clone(),
         )
-            .into_response()
+    };
+    match list_provider_slots(&http, &urls, &beacon, anchor, epoch_length).await {
+        Ok(body) => (StatusCode::OK, Json(body)).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
 }
 
@@ -6159,19 +6221,17 @@ async fn escrow_open(
     Json(req): Json<escrow_api::OpenEscrowRequest>,
 ) -> axum::response::Response {
     let store = match escrow_store(&a) { Ok(st) => st, Err(r) => return r };
-    let admit = policy_admit_ctx(&s).await;
+    let (channel, trusted_epoch) = policy_admit_ctx(&s).await;
     let r = {
         let wallet = a.wallet.read().await;
         let client = s.client.read().await;
         let policy_store = s.sam_policy.read().await;
-        let ctx = admit.as_ref().map(|(ch, e)| {
-            crate::mmr_client::sam_policy_cache::PolicyAdmitCtx {
-                store: &*policy_store,
-                channel: ch,
-                trusted_epoch: *e,
-            }
-        });
-        escrow_api::open(&store, &wallet, &client, &req, ctx.as_ref()).await
+        let ctx = crate::mmr_client::sam_policy_cache::PolicyAdmitCtx {
+            store: &*policy_store,
+            channel: channel.as_ref().map_err(String::as_str),
+            trusted_epoch,
+        };
+        escrow_api::open(&store, &wallet, &client, &req, Some(&ctx)).await
     };
     if let Ok(v) = &r {
         s.notify("INFO", "wallet", "Escrow policy stored",
@@ -6191,19 +6251,17 @@ async fn ipp_open(
     Json(req): Json<ipp_api::IppOpenRequest>,
 ) -> axum::response::Response {
     let store = match escrow_store(&a) { Ok(st) => st, Err(r) => return r };
-    let admit = policy_admit_ctx(&s).await;
+    let (channel, trusted_epoch) = policy_admit_ctx(&s).await;
     let r = {
         let wallet = a.wallet.read().await;
         let client = s.client.read().await;
         let policy_store = s.sam_policy.read().await;
-        let ctx = admit.as_ref().map(|(ch, e)| {
-            crate::mmr_client::sam_policy_cache::PolicyAdmitCtx {
-                store: &*policy_store,
-                channel: ch,
-                trusted_epoch: *e,
-            }
-        });
-        ipp_api::open(&store, &wallet, &client, &req, ctx.as_ref()).await
+        let ctx = crate::mmr_client::sam_policy_cache::PolicyAdmitCtx {
+            store: &*policy_store,
+            channel: channel.as_ref().map_err(String::as_str),
+            trusted_epoch,
+        };
+        ipp_api::open(&store, &wallet, &client, &req, Some(&ctx)).await
     };
     if let Ok(v) = &r {
         s.notify("INFO", "wallet", "Balance opened with provider",
@@ -7282,8 +7340,7 @@ pub async fn start_server(
         .route("/invoice/{id}",            get(invoice_get))
         .route("/invoice/{id}/cancel",     post(invoice_cancel))
         .route("/invoice/{id}/hints",      post(invoice_apply_hints))
-        .route("/contacts",                get(contacts_list).post(contacts_add))
-        .route("/contacts/{id}",           get(contacts_get).put(contacts_update).delete(contacts_delete))
+        .merge(contact_routes())
         .route("/escrow",                  get(escrow_list))
         .route("/escrow/open",             post(escrow_open))
         .route("/ipp/open",                post(ipp_open))
@@ -8048,6 +8105,67 @@ mod accounts_route_tests {
         wallet.set_indexer_endpoints(vec![ix]);
         let config = FilamentNodeConfig { data_dir: dir.to_string_lossy().into_owned(), dns_seeds: Vec::new(), ..FilamentNodeConfig::default() };
         FilamentAppState::new(client, wallet, config)
+    }
+
+    #[tokio::test]
+    async fn a_contact_card_is_imported_and_its_address_can_be_edited() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = app_state(dir.path(), "http://127.0.0.1:9".into(), "http://127.0.0.1:9".into()).await;
+        state.config.write().await.data_dir = dir.path().to_string_lossy().into_owned();
+        let base = serve(contact_routes().with_state(state)).await;
+        let http = reqwest::Client::new();
+
+        let bad = http.post(format!("{base}/contacts/import")).json(&json!({ "uri": "shisha:?addr=zz" })).send().await.unwrap();
+        assert_eq!(bad.status(), 400);
+        let uri = format!("shisha:?addr={}&name=Alice%20S&shard=2", "11".repeat(32));
+        let c: Value = http.post(format!("{base}/contacts/import")).json(&json!({ "uri": uri })).send().await.unwrap().json().await.unwrap();
+        assert_eq!((c["name"].as_str(), c["address_hex"].as_str()), (Some("Alice S"), Some("11".repeat(32).as_str())));
+
+        let one = format!("{base}/contacts/{}", c["id"].as_str().unwrap());
+        let bad = http.put(&one).json(&json!({ "address_hex": "22" })).send().await.unwrap();
+        assert_eq!(bad.status(), 400);
+        assert_eq!(http.put(&one).json(&json!({ "address_hex": "22".repeat(32) })).send().await.unwrap().status(), 200);
+        let saved: Value = http.get(&one).send().await.unwrap().json().await.unwrap();
+        assert_eq!((saved["name"].as_str(), saved["address_hex"].as_str()), (Some("Alice S"), Some("22".repeat(32).as_str())));
+    }
+
+    /// A mistyped issuer key must not switch the provider policy off: both opens refuse and name it.
+    #[tokio::test]
+    async fn opens_are_refused_while_the_policy_settings_are_invalid() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = app_state(dir.path(), "http://127.0.0.1:1".into(), "http://127.0.0.1:1".into()).await;
+        let base = serve(
+            Router::new()
+                .route("/escrow/open", post(escrow_open))
+                .route("/ipp/open", post(ipp_open))
+                .route("/sam/policy", get(sam_policy_status))
+                .with_state(state.clone()),
+        )
+        .await;
+        let http = reqwest::Client::new();
+        let provider = hex::encode(xonly(&SecretKey::from_slice(&[0x33; 32]).unwrap()));
+        let open = |path: &'static str, bypass: bool| {
+            let body = json!({
+                "provider_pk_hex": provider, "unlock_height": 100_000, "shard_id": null, "amount_atoms": 1_000,
+                "lock_blocks": 5_000, "provider_url": "http://127.0.0.1:1", "bypass_sam_policy": bypass,
+            });
+            let req = http.post(format!("{base}{path}")).json(&body);
+            async move { req.send().await.unwrap().text().await.unwrap() }
+        };
+        let refusal = "policy settings are invalid";
+        for path in ["/escrow/open", "/ipp/open"] {
+            state.config.write().await.sam_policy_issuer_pks = vec!["abcd".into()];
+            let r = open(path, false).await;
+            assert!(r.contains(refusal), "{path}: {r}");
+            let r = open(path, true).await;
+            assert!(!r.contains(refusal), "{path} with bypass: {r}");
+            state.config.write().await.sam_policy_issuer_pks = vec![];
+            let r = open(path, false).await;
+            assert!(!r.contains(refusal), "{path} without a policy: {r}");
+        }
+        state.config.write().await.sam_policy_issuer_pks = vec!["abcd".into()];
+        let st: Value = http.get(format!("{base}/sam/policy")).send().await.unwrap().json().await.unwrap();
+        assert_eq!(st["state"], "misconfigured", "{st}");
     }
 
     #[tokio::test]

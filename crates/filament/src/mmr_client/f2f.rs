@@ -407,6 +407,7 @@ mod tests {
             mmr_proof_bytes: None,
             assurance: None,
             created_tip: None,
+            created_tips: Default::default(),
             allowed_shards: Vec::new(),
             payment_refs: Vec::new(),
         };

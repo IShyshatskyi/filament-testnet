@@ -20,6 +20,13 @@ use crate::mmr_client::filament_wallet::{min_fee_atoms_for_size, SpentOutpoint, 
 use crate::mmr_client::keystone_submit::NodeResult;
 use crate::wallet::transaction_builder::SchnorrSigner;
 
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 /// Entries kept at most (newest first).
 pub const MAX_ENTRIES: usize = 500;
 /// Entries older than this are dropped.
@@ -245,7 +252,7 @@ impl SentStore {
         let path = data_dir.join("sent_txs.json");
         let items = match std::fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-                let aside = path.with_extension(format!("json.corrupt-{}", crate::mmr_client::sent_api::now_ms()));
+                let aside = path.with_extension(format!("json.corrupt-{}", now_ms()));
                 log::warn!("{path:?} is not a sent-transaction record ({e}); keeping it as {aside:?}");
                 let _ = std::fs::rename(&path, &aside);
                 Vec::new()
@@ -269,7 +276,7 @@ impl SentStore {
             Some(old) => old.submissions.extend(tx.submissions),
             None => self.items.insert(0, tx),
         }
-        self.trim(crate::mmr_client::sent_api::now_ms());
+        self.trim(now_ms());
         self.save();
     }
 
@@ -698,7 +705,7 @@ mod tests {
     fn the_record_survives_a_restart_and_a_bad_file_is_kept_aside() {
         let dir = tempfile::tempdir().unwrap();
         let (mut e, _) = sent(399_999_000);
-        e.created_at_ms = crate::mmr_client::sent_api::now_ms();
+        e.created_at_ms = now_ms();
         SentStore::open(dir.path()).record(e.clone());
         let reopened = SentStore::open(dir.path());
         assert_eq!(reopened.list(&e.owner).len(), 1);

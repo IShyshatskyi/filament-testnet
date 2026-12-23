@@ -243,6 +243,7 @@ impl ShishaUri {
             mmr_proof_bytes: None,
             assurance: None,
             created_tip: None,
+            created_tips: Default::default(),
             allowed_shards: if allowed.len() >= 2 { allowed } else { Vec::new() },
             payment_refs: Vec::new(),
         }

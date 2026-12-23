@@ -291,18 +291,12 @@ pub mod chain_views;
 pub mod light_client_config;
 pub mod mmr_light;
 pub mod weighted_mmr_light;
-#[cfg(feature = "full-node")]
 pub mod thin_chain;
-#[cfg(feature = "full-node")]
 pub mod thin_shard;
-#[cfg(feature = "full-node")]
 pub mod thin_epoch;
-#[cfg(feature = "full-node")]
 pub mod thin_sam;
-#[cfg(feature = "full-node")]
 pub mod thin_sync;
 /// OQ-16 P-2: build/sign beacon `SamOp::SetMeta` (Filament publish path).
-#[cfg(feature = "full-node")]
 pub mod sam_publish;
 
 /// SAM client policy blob schema + Ed25519 verify (POL-1).
@@ -310,7 +304,6 @@ pub mod sam_policy;
 /// SAM policy fetch, on-device cache, epoch gate (POL-2).
 pub mod sam_policy_cache;
 /// Tip-divergence escalation ladder (fork proof → weight/link by traffic cost).
-#[cfg(feature = "full-node")]
 pub mod divergence_escalation;
 // pub mod mmr;
 pub mod multi_chain_client;
@@ -318,40 +311,33 @@ pub mod multi_chain_client;
 pub mod filament_wallet;
 
 /// Who may call the local HTTP service (`Host` and `Origin` checks).
-#[cfg(feature = "full-node")]
+#[cfg(feature = "server")]
 pub mod local_access;
 
-#[cfg(feature = "full-node")]
+#[cfg(feature = "server")]
 pub mod filament_server;
 
-#[cfg(feature = "full-node")]
 pub mod escrow_api;
 
-#[cfg(feature = "full-node")]
 pub mod keystone_submit;
 
 /// The persisted record of what was sent, stuck rules and fee replacement.
-#[cfg(feature = "full-node")]
 pub mod sent_txs;
 
-#[cfg(feature = "full-node")]
+#[cfg(feature = "server")]
 pub mod sent_api;
 
-#[cfg(feature = "full-node")]
 pub mod ipp_client;
 
-#[cfg(feature = "full-node")]
 pub mod ipp_api;
 
 /// Merchant inbox (verified commitments) — Filament-local JSON v0.
-#[cfg(feature = "full-node")]
 pub mod merchant_inbox;
 
 /// Merchant Accept agreements — Filament-local JSON v0.
-#[cfg(feature = "full-node")]
 pub mod merchant_agreements;
 
-#[cfg(feature = "full-node")]
+#[cfg(feature = "server")]
 pub mod filament_p2p;
 
 /// Re-export of `common::proofs` for backward-compatible test imports.

@@ -40,7 +40,7 @@ rules, mine, or hold a UTXO set. It trusts the network's proof of work, like eve
 
 | Crate | Role |
 |---|---|
-| `filament` | The client: `MultiChainClient`, thin sync, HTTP server (`:7380`), wallet, invoices, escrow, address book, Path-2 P2P adapter. A library plus the `filament` binary (feature `full-node`). |
+| `filament` | The client: `MultiChainClient`, thin sync, HTTP server (`:7380`), wallet, invoices, escrow, address book, Path-2 P2P adapter. A library plus the `filament` binary (feature `server`; `full-node` adds the P2P adapter). |
 | `filament-types` | Clean-room types and verification: `WeightedHash`, MMR peak maths, proofs, genesis, shard header and body, merged-mining check, wire types. |
 | `filament-p2p` | node P2P codec and `PeerManager` for the light-client handshake (clean-room). |
 
@@ -218,8 +218,11 @@ rayon pool created once. Parallelism starts at 64 batch proofs or 16 range proof
 ## 7. The `filament` binary
 
 ```bash
-cargo build --release -p filament --features full-node --bin filament
+cargo build --release -p filament --features full-node --bin filament   # with the Path-2 P2P adapter
+cargo build --release -p filament --features server --bin filament      # light client only, no node-side crates
 ```
+
+Without the P2P adapter payments are found by the HTTP poll alone. The library needs no feature at all.
 
 | Flag | Meaning |
 |---|---|
@@ -328,13 +331,14 @@ Like the rest of the wallet routes, these are experimental on testnet.
 
 ## 9. Path-2 P2P
 
-`filament-p2p` speaks the node P2P wire protocol **v22** (the node's floor; an older node is refused at the handshake) and negotiates `min(ours, theirs)`. A Keystone pushes
+`filament-p2p` speaks the node P2P wire protocol **v25** (the node's floor; an older node is refused at the handshake) and negotiates `min(ours, theirs)`. A Keystone pushes
 `TxInclusionNotif`, `TxSpentNotif` and `TxRevertNotif` for the addresses Filament watches
 (`WatchAddress`). Identity is checked at the handshake: first the 4-byte network magic (for example
 `SHTS` for testnet-stress, `SHT2` for testnet2), then the genesis hash. When both sides send a
 non-zero hash and the hashes differ, the connection is refused. The client **derives** its hash from
-the network's preset; `devnet` sends zero (unpinned). A peer that never sends `version` or `verack`
-is dropped after 5 s, and a dial that does not connect within 10 s is abandoned.
+the network's preset; `devnet`, and a client given its own genesis file, send zero (unpinned). A peer that never sends `version` or `verack`
+is dropped after 5 s, and a dial that does not connect within 10 s is abandoned. A connection silent for
+2.5 minutes is pinged and, after 2.5 more, dropped and dialed again.
 
 Probe a node: `scripts/p2p_handshake_probe.sh HOST:18334 testnet2`.
 
@@ -389,5 +393,5 @@ Probe a node: `scripts/p2p_handshake_probe.sh HOST:18334 testnet2`.
   genesis hash), shard body leaves and proofs, shard headers, the merged-mining check, and the
   bincode and JSON wire formats of every thin-sync response. **Never edit the file by hand.** A failing
   case means the public code drifted from the node.
-* `scripts/sync_filament_public.sh` copies `crates/filament` from the node's repository and keeps one
-  overlay, `filament_p2p.rs`. `VERSION` records the commit it was synced from.
+* `scripts/sync_filament_public.sh` copies `crates/filament` and `crates/filament-p2p` from the node's
+  repository. `VERSION` records the commit it was synced from.

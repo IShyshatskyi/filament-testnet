@@ -423,7 +423,8 @@ impl SamPolicyStore {
 #[derive(Debug, Clone, Copy)]
 pub struct PolicyAdmitCtx<'a> {
     pub store: &'a SamPolicyStore,
-    pub channel: &'a SamPolicyChannel,
+    /// `Err` holds what is wrong with the policy settings: gated features then stay closed.
+    pub channel: Result<&'a SamPolicyChannel, &'a str>,
     pub trusted_epoch: u32,
 }
 
@@ -431,6 +432,8 @@ pub struct PolicyAdmitCtx<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PolicyAdmitError {
     StalePolicy(String),
+    /// The policy settings cannot be read (e.g. a mistyped issuer key).
+    Misconfigured(String),
     DeniedSlot(u16),
     DeniedAddress,
     DeniedMeta,
@@ -441,6 +444,10 @@ impl std::fmt::Display for PolicyAdmitError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::StalePolicy(s) => f.write_str(s),
+            Self::Misconfigured(s) => write!(
+                f,
+                "the SAM policy settings are invalid ({s}) — correct them in Settings or bypass (advanced)"
+            ),
             Self::DeniedSlot(id) => write!(
                 f,
                 "SAM slot {id} is denied by the adopted client policy — pick another provider or bypass (advanced)"
@@ -465,6 +472,8 @@ impl std::error::Error for PolicyAdmitError {}
 
 /// Check slot / address / meta against an adopted `Π(e)` for a gated feature (POL-3).
 ///
+/// - Policy settings that cannot be read → refuse: the user asked for a policy, so a typo in the
+///   issuer key must not switch it off.
 /// - Channel **inactive** or feature **ungated** → admit.
 /// - `bypass_sam_policy` → admit (advanced escape; caller must label UX as bypassing the issuer).
 /// - Otherwise require a ready policy, then apply deny sets and optional allow-slot filter.
@@ -485,9 +494,10 @@ pub fn admit_provider(
     let Some(ctx) = ctx else {
         return Ok(());
     };
+    let channel = ctx.channel.map_err(|e| PolicyAdmitError::Misconfigured(e.to_string()))?;
     let policy = match ctx
         .store
-        .require_for_feature(ctx.channel, ctx.trusted_epoch, feature)
+        .require_for_feature(channel, ctx.trusted_epoch, feature)
     {
         Ok(None) => return Ok(()),
         Ok(Some(p)) => p,
@@ -515,6 +525,20 @@ pub fn admit_provider(
         }
     }
     Ok(())
+}
+
+/// `GET /sam/policy` body when the policy settings cannot be read.
+pub fn policy_misconfigured_json(error: &str) -> serde_json::Value {
+    serde_json::json!({
+        "channel_active": false,
+        "urls_configured": false,
+        "issuer_key_count": 0,
+        "trusted_epoch": 0,
+        "have_epochs": [],
+        "issuer_ids": [],
+        "state": "misconfigured",
+        "error": error,
+    })
 }
 
 /// Discovery helper: true when a slot should be hidden/disabled under the active policy.
@@ -907,7 +931,6 @@ mod tests {
         ));
     }
 
-    #[cfg(feature = "full-node")]
     #[tokio::test]
     async fn fetch_and_adopt_from_local_mirror() {
         use axum::{routing::get, Router};
@@ -970,7 +993,7 @@ mod tests {
         store.adopt(b.sign(&sk).unwrap()).unwrap();
         let ctx = PolicyAdmitCtx {
             store: &store,
-            channel: &ch,
+            channel: Ok(&ch),
             trusted_epoch: 5,
         };
         assert!(matches!(
@@ -1018,6 +1041,25 @@ mod tests {
     }
 
     #[test]
+    fn a_mistyped_issuer_key_keeps_opens_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SamPolicyStore::open(dir.path()).unwrap();
+        let err = SamPolicyChannel::from_config(vec![], &["abcd".into()], String::new(), None).unwrap_err();
+        let ctx = PolicyAdmitCtx { store: &store, channel: Err(&err), trusted_epoch: 3 };
+        let admit = |bypass| {
+            admit_provider(Some(&ctx), SamPolicyFeature::ESCROW_OPEN, Some(1), &[1u8; 32], None, bypass)
+        };
+        assert!(matches!(admit(false), Err(PolicyAdmitError::Misconfigured(m)) if m.contains("must be 32 bytes")));
+        assert!(admit(true).is_ok(), "the advanced bypass still works");
+        let st = policy_misconfigured_json(&err);
+        assert_eq!((st["state"].as_str(), st["error"].as_str()), (Some("misconfigured"), Some(err.as_str())));
+        // No keys at all is a choice, not a mistake: the channel is simply off.
+        let off = SamPolicyChannel::from_config(vec![], &[], String::new(), None).unwrap();
+        let ctx = PolicyAdmitCtx { store: &store, channel: Ok(&off), trusted_epoch: 3 };
+        assert!(admit_provider(Some(&ctx), SamPolicyFeature::ESCROW_OPEN, Some(1), &[1u8; 32], None, false).is_ok());
+    }
+
+    #[test]
     fn admit_stale_without_policy_when_channel_on() {
         let dir = tempfile::tempdir().unwrap();
         let sk = sk(8);
@@ -1025,7 +1067,7 @@ mod tests {
         let store = SamPolicyStore::open(dir.path()).unwrap();
         let ctx = PolicyAdmitCtx {
             store: &store,
-            channel: &ch,
+            channel: Ok(&ch),
             trusted_epoch: 3,
         };
         assert!(matches!(
@@ -1042,7 +1084,6 @@ mod tests {
         assert!(admit_provider(None, SamPolicyFeature::DISCOVERY, Some(1), &[1u8; 32], None, false).is_ok());
     }
 
-    #[cfg(feature = "full-node")]
     #[tokio::test]
     async fn forged_mirror_blob_is_refused() {
         use axum::{routing::get, Router};

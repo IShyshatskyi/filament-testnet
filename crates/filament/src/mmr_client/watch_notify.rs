@@ -170,7 +170,7 @@ pub fn process_inclusion_notif(
         genesis_anchor,
     );
     if result == InclusionApplyResult::Accepted {
-        let id = store.on_watch_inclusion(shard_id, height, output_idx, address, mmr_proof_bytes)?;
+        let id = store.on_watch_inclusion(shard_id, height, output_idx, address, value_atoms, mmr_proof_bytes)?;
         return Ok((result, id));
     }
     Ok((result, None))
@@ -222,7 +222,7 @@ mod tests {
         let (_d, store) = temp_store();
         let addr = [0x55u8; 32];
         let id = store.create(addr, 100, 0, "", 0, 0).unwrap();
-        store.on_watch_inclusion(0, 100, 0, addr, vec![1]).unwrap();
+        store.on_watch_inclusion(0, 100, 0, addr, 100, vec![1]).unwrap();
 
         let reverted = store.on_watch_revert(0, 100, 0).unwrap();
         assert_eq!(reverted, vec![id]);
@@ -238,7 +238,7 @@ mod tests {
         let (_d, store) = temp_store();
         let addr = [0x66u8; 32];
         let id = store.create(addr, 100, 0, "", 0, 0).unwrap();
-        store.on_watch_inclusion(0, 100, 0, addr, vec![1]).unwrap();
+        store.on_watch_inclusion(0, 100, 0, addr, 100, vec![1]).unwrap();
         store
             .advance_pending_confirmations(0, 100 + MIN_CONFIRMATION_DEPTH, MIN_CONFIRMATION_DEPTH)
             .unwrap();
@@ -257,7 +257,7 @@ mod tests {
         let (_d, store) = temp_store();
         let addr = [0x77u8; 32];
         let id = store.create(addr, 100, 0, "", 0, 0).unwrap();
-        store.on_watch_inclusion(0, 1000, 0, addr, vec![9]).unwrap();
+        store.on_watch_inclusion(0, 1000, 0, addr, 100, vec![9]).unwrap();
 
         for tip in 1000..1000 + MIN_CONFIRMATION_DEPTH {
             let confirmed = store

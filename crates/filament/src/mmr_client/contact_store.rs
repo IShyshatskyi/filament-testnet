@@ -194,18 +194,21 @@ impl ContactStore {
     /// field unchanged.
     pub fn update(
         &self,
-        id:       &str,
-        name:     Option<String>,
-        shard_id: Option<u16>,
-        notes:    Option<String>,
+        id:          &str,
+        name:        Option<String>,
+        address_hex: Option<String>,
+        shard_id:    Option<u16>,
+        notes:       Option<String>,
     ) -> Result<Contact, ContactError> {
         if let Some(ref n) = name  { if n.len() > 64   { return Err(ContactError::NameTooLong); } }
         if let Some(ref n) = notes { if n.len() > 256  { return Err(ContactError::NotesTooLong); } }
+        if let Some(ref a) = address_hex { Self::validate_address(a)?; }
 
         let mut contacts = self.load_all()?;
         let idx = contacts.iter().position(|c| c.id == id).ok_or(ContactError::NotFound)?;
 
         if let Some(n) = name     { contacts[idx].name     = n; }
+        if let Some(a) = address_hex { contacts[idx].address_hex = a.to_lowercase(); }
         if let Some(s) = shard_id { contacts[idx].shard_id = s; }
         if let Some(n) = notes    { contacts[idx].notes    = n; }
         contacts[idx].updated_at_ms = Self::now_ms();
@@ -271,9 +274,19 @@ mod tests {
         let (_dir, store) = tmp_store();
         let c = store.add("Dave".into(), hex_addr(4), 0, String::new()).unwrap();
         let addr = c.address_hex.clone();
-        let updated = store.update(&c.id, Some("David".into()), None, None).unwrap();
+        let updated = store.update(&c.id, Some("David".into()), None, None, None).unwrap();
         assert_eq!(updated.name, "David");
         assert_eq!(updated.address_hex, addr);
+    }
+
+    #[test]
+    fn update_contact_address() {
+        let (_dir, store) = tmp_store();
+        let c = store.add("Dave".into(), hex_addr(4), 0, String::new()).unwrap();
+        store.update(&c.id, None, Some("AB".repeat(32)), None, None).unwrap();
+        assert_eq!(store.find_by_id(&c.id).unwrap().address_hex, "ab".repeat(32));
+        assert!(matches!(store.update(&c.id, None, Some("ab".into()), None, None), Err(ContactError::InvalidAddress)));
+        assert_eq!(store.find_by_id(&c.id).unwrap().address_hex, "ab".repeat(32));
     }
 
     // AB-T-4

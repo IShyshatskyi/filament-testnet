@@ -17,11 +17,9 @@ use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use p2p_proto::p2p::common::manager::PeerManager;
-use p2p_proto::p2p::common::traits::{
-    Capabilities, LightClientInboundNotif, NODE_LIGHT,
+use filament_p2p::{
+    shard_mask, Capabilities, LightClientInboundNotif, PeerManager, ShardMask, ShishaProtocol, NODE_LIGHT,
 };
-use p2p_proto::p2p::shishanet::ShishaProtocol;
 use tokio::sync::{watch, RwLock};
 
 use super::multi_chain_client::MultiChainClient;
@@ -74,21 +72,11 @@ impl FilamentP2p {
     }
 }
 
-/// Build the light-client protocol for `network`, attaching the embedded
-/// genesis hash derived from the network's preset.
-pub fn protocol_for_network(network: &str) -> ShishaProtocol {
-    let mut protocol = ShishaProtocol::new(network.to_string());
-    if let Some(hash) = genesis_hash_for_network(network) {
-        protocol = protocol.with_genesis_hash(hash);
-    }
-    protocol
-}
-
 /// The beacon genesis hash of a known network, derived from its preset (never from a stored
 /// copy of the hash: the copy this replaced had drifted from the real testnet-stress hash and
 /// would have refused every real peer). `None` for a network without a preset, and for `devnet`:
 /// many unrelated local chains run as `devnet`, so its name does not identify one genesis.
-fn genesis_hash_for_network(network: &str) -> Option<[u8; 32]> {
+pub fn genesis_hash_for_network(network: &str) -> Option<[u8; 32]> {
     use network_common::common::genesis::genesis::GenesisGenerator;
     use network_common::common::genesis::genesis_config::BeaconGenesisConfig;
     let cfg = match network {
@@ -162,21 +150,39 @@ pub fn collect_p2p_dial_addrs(
             push(&host, port);
         }
     }
-    for ep in rest_endpoints {
-        if let Some(host) = host_from_rest_endpoint(ep) {
-            push(&host, keystone_p2p_port);
+    // Port 0: do not invent a dial from the REST host. SC-4's Keystone HTTP
+    // is 127.0.0.1:18081 while ShishaNet listens on 127.0.0.21:18344; the
+    // default port (18334) on the HTTP host is a refused connection and
+    // hides real peer errors. Callers pass the real listen addresses as
+    // manual_peers and set keystone_p2p_port to 0.
+    if keystone_p2p_port != 0 {
+        for ep in rest_endpoints {
+            if let Some(host) = host_from_rest_endpoint(ep) {
+                push(&host, keystone_p2p_port);
+            }
         }
     }
     out
 }
 
+/// Mask of the shards this client tracks, including thin-sync shards, and of the beacon when `listen_beacon` is set.
+fn tracked_mask(client: &MultiChainClient, listen_beacon: bool) -> ShardMask {
+    let ids = client.shard_ids().into_iter().map(|id| id as u16).chain(client.thin_shard_ids());
+    shard_mask(ids, listen_beacon)
+}
+
 /// Start a light-client PeerManager, wire inbound notifs → `MultiChainClient`,
 /// dial `peers`, and spawn the event loop.
+///
+/// `genesis_hash` pins the chain: a node that announces another one is refused. `None` accepts any chain
+/// of `network`.
 pub async fn start_filament_p2p(
     network: &str,
     listen_addr: SocketAddr,
     dial_peers: Vec<SocketAddr>,
     client: Arc<RwLock<MultiChainClient>>,
+    listen_beacon: bool,
+    genesis_hash: Option<[u8; 32]>,
 ) -> Result<FilamentP2p, String> {
     let (shutdown_tx, shutdown_rx) = watch::channel(());
 
@@ -187,12 +193,13 @@ pub async fn start_filament_p2p(
         shard_heights: vec![],
         nonce: rand::random(),
         listen_addr,
+        subscription_mask: tracked_mask(&*client.read().await, listen_beacon),
     };
 
-    // Pin chain identity when the bootstrap config knows a non-zero genesis
-    // hash for this network (testnet-stress today; others stay "unknown" until
-    // mined). Unknown (= all-zero) is never compared by either side.
-    let protocol = protocol_for_network(network);
+    let mut protocol = ShishaProtocol::new(network.to_string());
+    if let Some(hash) = genesis_hash {
+        protocol = protocol.with_genesis_hash(hash);
+    }
     let mgr = PeerManager::new(protocol, caps, listen_addr, 32, shutdown_rx);
 
     let client_for_handler = Arc::clone(&client);
@@ -308,6 +315,8 @@ pub async fn start_filament_p2p(
             tokio::select! {
                 _ = shutdown_watch.changed() => break,
                 _ = ticker.tick() => {
+                    let next = tracked_mask(&*client_watch.read().await, listen_beacon);
+                    mgr_watch.set_subscription_mask(next);
                     let n = mgr_watch.peers().len();
                     let total = mgr_watch.connections_total();
                     if n > 0 && total != last_total {
@@ -327,9 +336,18 @@ pub async fn start_filament_p2p(
 
 #[cfg(test)]
 mod tests {
+    /// The protocol as `maybe_start_filament_p2p` sets it up for a built-in network.
+    fn protocol_for_network(network: &str) -> ShishaProtocol {
+        let p = ShishaProtocol::new(network.to_string());
+        match genesis_hash_for_network(network) {
+            Some(hash) => p.with_genesis_hash(hash),
+            None => p,
+        }
+    }
+
     use super::*;
     use super::super::storage::InMemoryStorage;
-    use p2p_proto::p2p::shishanet::ShishaMessage;
+    use filament_p2p::ShishaMessage;
     use tokio::sync::mpsc;
 
     #[test]
@@ -383,7 +401,7 @@ mod tests {
 
         let client = Arc::new(RwLock::new(client));
         let listen: SocketAddr = "127.0.0.1:0".parse().unwrap();
-        let p2p = start_filament_p2p("testnet1", listen, vec![], Arc::clone(&client))
+        let p2p = start_filament_p2p("testnet1", listen, vec![], Arc::clone(&client), true, None)
             .await
             .expect("start p2p");
 
@@ -461,12 +479,12 @@ mod tests {
     fn an_unconfigured_network_is_unpinned_but_still_has_its_own_magic() {
         let p = protocol_for_network("my-private-net");
         assert_eq!(p.genesis_hash(), [0u8; 32]);
-        assert_eq!(p.magic(), p2p_proto::magic_for_network("my-private-net"));
+        assert_eq!(p.magic(), filament_p2p::magic_for_network("my-private-net"));
     }
 
     #[test]
     fn a_node_on_another_testnet_stress_chain_is_refused_by_the_overlay_protocol() {
-        use p2p_proto::{NetAddr, VersionMessage, WIRE_VERSION};
+        use filament_p2p::{NetAddr, VersionMessage, WIRE_VERSION};
         let p = protocol_for_network("testnet-stress");
         let mut theirs = VersionMessage::new(
             WIRE_VERSION,
@@ -485,7 +503,7 @@ mod tests {
     /// closed. When the Keystone behind the target restarts on the same address, Filament must be connected again.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn filament_redials_a_keystone_that_restarted() {
-        use p2p_proto::p2p::common::traits::NODE_NETWORK;
+        use filament_p2p::NODE_NETWORK;
 
         // A free loopback port the stand-in Keystone can bind, close, and bind again.
         let port = {
@@ -503,6 +521,7 @@ mod tests {
                 shard_heights: vec![],
                 nonce: rand::random(),
                 listen_addr: keystone_addr,
+                subscription_mask: [0u8; 512],
             };
             let mgr = PeerManager::new(ShishaProtocol::new("testnet1".into()), caps, keystone_addr, 8, stop_rx);
             let run = Arc::clone(&mgr);
@@ -513,7 +532,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), keystone.listen_addr()).await.expect("keystone bound");
 
         let client = Arc::new(RwLock::new(MultiChainClient::new(Box::new(InMemoryStorage::new()))));
-        let p2p = start_filament_p2p("testnet1", "127.0.0.1:0".parse().unwrap(), vec![keystone_addr], Arc::clone(&client))
+        let p2p = start_filament_p2p("testnet1", "127.0.0.1:0".parse().unwrap(), vec![keystone_addr], Arc::clone(&client), true, None)
             .await
             .expect("start p2p");
 
@@ -536,5 +555,30 @@ mod tests {
         assert!(p2p.mgr.connections_total() > first_total, "a new connection means a new peer id");
 
         p2p.shutdown();
+    }
+
+    #[test]
+    fn collect_port_zero_skips_rest_keeps_manual() {
+        let addrs = collect_p2p_dial_addrs(
+            &[("127.0.0.21".into(), 18344), ("127.0.0.22".into(), 18346)],
+            None,
+            &["http://127.0.0.1:18081".into(), "http://127.0.0.1:18082".into()],
+            0,
+        );
+        assert_eq!(addrs, ["127.0.0.21:18344".parse().unwrap(), "127.0.0.22:18346".parse().unwrap()]);
+    }
+
+    #[tokio::test]
+    async fn listen_beacon_decides_the_beacon_bit() {
+        let client = Arc::new(RwLock::new(MultiChainClient::new(Box::new(InMemoryStorage::new()))));
+        for listen_beacon in [true, false] {
+            let p2p = start_filament_p2p("testnet1", "127.0.0.1:0".parse().unwrap(), vec![], Arc::clone(&client), listen_beacon, None)
+                .await
+                .unwrap();
+            assert_eq!(p2p.mgr.subscription_mask()[0] & 1, listen_beacon as u8);
+            // The 5-second refresh rebuilds the mask from the same flag.
+            assert_eq!(tracked_mask(&*client.read().await, listen_beacon)[0] & 1, listen_beacon as u8);
+            p2p.shutdown();
+        }
     }
 }

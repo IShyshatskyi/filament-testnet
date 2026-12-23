@@ -47,7 +47,6 @@ fn status_name(s: &ChainSyncStatus) -> (&'static str, u32, u32) {
 
 /// The beacon row.
 pub async fn beacon_view(client: &MultiChainClient, thin: bool) -> ChainView {
-    #[cfg(feature = "full-node")]
     if thin {
         let slot = client.thin_beacon_slot().unwrap_or_default();
         let (hash, root) = match slot.state() {
@@ -81,7 +80,6 @@ pub async fn beacon_view(client: &MultiChainClient, thin: bool) -> ChainView {
 }
 
 /// A followed shard from the thin state, `None` when thin sync does not follow it.
-#[cfg(feature = "full-node")]
 fn thin_shard_view(client: &MultiChainClient, shard_id: u16) -> Option<ChainView> {
     let t = client.thin_shard(shard_id)?;
     let (hash, root) = match t.slot.state() {
@@ -109,7 +107,6 @@ fn thin_shard_view(client: &MultiChainClient, shard_id: u16) -> Option<ChainView
 /// One shard row. With thin sync on, a followed shard is read from the thin state;
 /// any other shard falls back to the older handler.
 pub async fn shard_view(client: &MultiChainClient, shard_id: u32, thin: bool) -> ChainView {
-    #[cfg(feature = "full-node")]
     if thin {
         if let Some(v) = u16::try_from(shard_id).ok().and_then(|id| thin_shard_view(client, id)) {
             return v;
@@ -135,7 +132,6 @@ pub async fn shard_view(client: &MultiChainClient, shard_id: u32, thin: bool) ->
 pub async fn chain_views(client: &MultiChainClient, thin: bool) -> Vec<ChainView> {
     let mut rows = vec![beacon_view(client, thin).await];
     let mut ids: Vec<u32> = client.shard_ids();
-    #[cfg(feature = "full-node")]
     if thin {
         for id in client.thin_shard_ids() {
             if !ids.contains(&u32::from(id)) {
@@ -152,7 +148,6 @@ pub async fn chain_views(client: &MultiChainClient, thin: bool) -> Vec<ChainView
 
 /// The sync-status screen's view of the beacon.
 pub async fn sync_view(client: &MultiChainClient, thin: bool) -> SyncView {
-    #[cfg(feature = "full-node")]
     if thin {
         let slot = client.thin_beacon_slot().unwrap_or_default();
         let h = slot.tip_height();

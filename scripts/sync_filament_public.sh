@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
 # Sync Filament public packaging from a local upstream checkout.
 #
-# filament-sync (--apply): copy crates/filament only, remap Cargo deps to
-# filament-types / filament-p2p, restore clean-room overlays, scrub denylist
-# hits (e.g. WindowedWeightedMMR test helpers), boundary-check + cargo check,
-# then write VERSION. Does NOT touch filament-types / filament-p2p trees
-# (types-port / p2p-port remain manual).
+# filament-sync (--apply): copy crates/filament and crates/filament-p2p, remap
+# filament's Cargo deps to filament-types, scrub denylist hits (e.g.
+# WindowedWeightedMMR test helpers), boundary-check + cargo check, then write
+# VERSION. Does NOT touch the filament-types tree (types-port remains manual).
 #
 # Usage:
 #   ./scripts/sync_filament_public.sh [--check-only]
@@ -21,7 +20,6 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 ALLOW="$ROOT/scripts/public_allowlist.txt"
 DENY="$ROOT/scripts/public_denylist.txt"
 CHECK="$ROOT/scripts/check_public_boundary.sh"
-KEEP_PUBLIC="$ROOT/scripts/filament_sync_keep_public.txt"
 EXCLUDE_LIST="$ROOT/scripts/filament_sync_exclude.txt"
 LOCAL_DIR="$ROOT/scripts/local"
 LOCAL_ENV="$LOCAL_DIR/upstream.env"
@@ -31,6 +29,7 @@ LOCAL_TYPES_DENIED="$LOCAL_DIR/types_port_denied_siblings.txt"
 [[ -f "$LOCAL_DIR/lane_b_map.txt" && ! -f "$LOCAL_TYPES_MAP" ]] && LOCAL_TYPES_MAP="$LOCAL_DIR/lane_b_map.txt"
 [[ -f "$LOCAL_DIR/lane_b_denied_siblings.txt" && ! -f "$LOCAL_TYPES_DENIED" ]] && LOCAL_TYPES_DENIED="$LOCAL_DIR/lane_b_denied_siblings.txt"
 FILAMENT_DST="$ROOT/crates/filament"
+SYNCED_CRATES=(filament filament-p2p)
 
 mode="status"
 SHISHA=""
@@ -88,14 +87,17 @@ report_filament_sync_diff() {
   echo
   echo "== filament-sync — file diff vs upstream =="
   if command -v diff >/dev/null; then
-    diff -rq \
-      --exclude .DS_Store \
-      --exclude target \
-      "$SHISHA/crates/filament" \
-      "$FILAMENT_DST" \
-      2>/dev/null \
-      | sed 's/^/  /' \
-      || true
+    local crate
+    for crate in "${SYNCED_CRATES[@]}"; do
+      diff -rq \
+        --exclude .DS_Store \
+        --exclude target \
+        "$SHISHA/crates/$crate" \
+        "$ROOT/crates/$crate" \
+        2>/dev/null \
+        | sed 's/^/  /' \
+        || true
+    done
   else
     echo "  (diff not available)"
   fi
@@ -146,14 +148,6 @@ report_types_port() {
     done < "$LOCAL_TYPES_DENIED"
     echo "  blocked upstream siblings present: $blocked_n (names not printed)"
   fi
-}
-
-report_p2p_port() {
-  echo
-  echo "== p2p-port (filament-p2p) =="
-  echo "  clean-room only; no automatic upstream P2P mirror."
-  echo "  public files:"
-  find "$ROOT/crates/filament-p2p" -type f ! -name .DS_Store | sed "s|^$ROOT/|  |"
 }
 
 # Remap upstream filament Cargo.toml onto public clean-room crate names.
@@ -211,22 +205,6 @@ text = text.replace(
     'common-types = { path = "../common-types" }',
     'common_types = { package = "filament-types", path = "../filament-types" }',
 )
-text = text.replace(
-    'p2p-proto        = { path = "../p2p-proto", optional = true }',
-    'p2p_proto        = { package = "filament-p2p", path = "../filament-p2p", optional = true }',
-)
-text = text.replace(
-    'p2p-proto = { path = "../p2p-proto", optional = true }',
-    'p2p_proto = { package = "filament-p2p", path = "../filament-p2p", optional = true }',
-)
-
-text = text.replace('"dep:p2p-proto"', '"dep:p2p_proto"')
-text = re.sub(
-    r'\n\s*"p2p-proto/full-node",?\n',
-    '\n',
-    text,
-)
-
 if text == orig:
     print("warning: remap_filament_cargo: no substitutions applied — check Cargo.toml shape", file=sys.stderr)
     sys.exit(2)
@@ -249,31 +227,8 @@ if bad:
     sys.exit(1)
 
 path.write_text(text)
-print("remapped crates/filament/Cargo.toml → filament-types / filament-p2p")
+print("remapped crates/filament/Cargo.toml → filament-types")
 PY
-}
-
-restore_keep_public_overlays() {
-  local list="$1"
-  local backup_root="$2"
-  if [[ ! -f "$list" ]]; then
-    echo "warning: missing keep-public list: $list" >&2
-    return 0
-  fi
-  local rel
-  while IFS= read -r rel || [[ -n "${rel:-}" ]]; do
-    [[ -z "$rel" || "$rel" =~ ^[[:space:]]*# ]] && continue
-    rel="${rel#"${rel%%[![:space:]]*}"}"
-    rel="${rel%"${rel##*[![:space:]]}"}"
-    [[ -z "$rel" ]] && continue
-    if [[ ! -f "$backup_root/$rel" ]]; then
-      echo "error: keep-public overlay missing in backup: $rel" >&2
-      return 1
-    fi
-    mkdir -p "$(dirname "$ROOT/$rel")"
-    cp "$backup_root/$rel" "$ROOT/$rel"
-    echo "  restored overlay: $rel"
-  done < "$list"
 }
 
 # Strip denylist source hits from crates/filament (typically cfg(test) WMMR helpers).
@@ -423,13 +378,18 @@ apply_filament_sync() {
   echo "  backup: $backup"
 
   mkdir -p "$backup/crates"
-  rsync -a --exclude target --exclude .DS_Store \
-    "$FILAMENT_DST/" "$backup/crates/filament/"
+  local crate
+  for crate in "${SYNCED_CRATES[@]}"; do
+    rsync -a --exclude target --exclude .DS_Store \
+      "$ROOT/crates/$crate/" "$backup/crates/$crate/"
+  done
 
   cleanup_on_fail() {
-    echo "error: filament-sync apply failed — restoring filament from backup" >&2
-    rsync -a --delete --exclude target --exclude .DS_Store \
-      "$backup/crates/filament/" "$FILAMENT_DST/"
+    echo "error: filament-sync apply failed — restoring the crates from backup" >&2
+    for crate in "${SYNCED_CRATES[@]}"; do
+      rsync -a --delete --exclude target --exclude .DS_Store \
+        "$backup/crates/$crate/" "$ROOT/crates/$crate/"
+    done
     # restore VERSION if we wrote it
     if [[ -f "$backup/VERSION" ]]; then
       cp "$backup/VERSION" "$ROOT/VERSION"
@@ -445,20 +405,16 @@ apply_filament_sync() {
     return 1
   fi
 
-  echo "  rsync upstream/crates/filament → crates/filament"
-  rsync -a --delete \
-    --exclude target \
-    --exclude .DS_Store \
-    "$SHISHA/crates/filament/" "$FILAMENT_DST/"
+  for crate in "${SYNCED_CRATES[@]}"; do
+    echo "  rsync upstream/crates/$crate → crates/$crate"
+    rsync -a --delete \
+      --exclude target \
+      --exclude .DS_Store \
+      "$SHISHA/crates/$crate/" "$ROOT/crates/$crate/"
+  done
 
   echo "  remap Cargo.toml"
   if ! remap_filament_cargo; then
-    cleanup_on_fail
-    return 1
-  fi
-
-  echo "  restore keep-public overlays"
-  if ! restore_keep_public_overlays "$KEEP_PUBLIC" "$backup"; then
     cleanup_on_fail
     return 1
   fi
@@ -571,7 +527,6 @@ echo
 echo "== policy =="
 echo "  allow: $ALLOW"
 echo "  deny:  $DENY"
-echo "  keep-public overlays: $KEEP_PUBLIC"
 echo "  local maps: $LOCAL_DIR (gitignored; optional)"
 
 if [[ ! -d "$SHISHA" ]]; then
@@ -581,10 +536,12 @@ if [[ ! -d "$SHISHA" ]]; then
   exit 1
 fi
 
-if [[ ! -d "$SHISHA/crates/filament" ]]; then
-  echo "error: expected $SHISHA/crates/filament" >&2
-  exit 1
-fi
+for crate in "${SYNCED_CRATES[@]}"; do
+  if [[ ! -d "$SHISHA/crates/$crate" ]]; then
+    echo "error: expected $SHISHA/crates/$crate" >&2
+    exit 1
+  fi
+done
 
 sha="$(cd "$SHISHA" && git rev-parse HEAD)"
 echo
@@ -595,12 +552,11 @@ echo "  HEAD: $sha"
 report_filament_sync_diff
 report_types_port
 report_vectors
-report_p2p_port
 
 if [[ "$mode" == "dry-run" || "$mode" == "status" ]]; then
   echo
   echo "== status =="
-  echo "  No files modified. Pass --apply to run filament-sync (crates/filament) only."
+  echo "  No files modified. Pass --apply to run filament-sync (${SYNCED_CRATES[*]})."
   exit 0
 fi
 
@@ -610,7 +566,7 @@ if [[ "$mode" == "apply" ]]; then
   echo "== shared consensus vectors (apply) =="
   apply_vectors
   echo
-  echo "== post-apply filament-sync diff (overlays + remaps + scrub) =="
+  echo "== post-apply filament-sync diff (remaps + scrub) =="
   report_filament_sync_diff
   exit 0
 fi

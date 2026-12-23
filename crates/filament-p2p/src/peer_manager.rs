@@ -17,6 +17,7 @@ use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch, Mutex, Notify, RwLock};
 
 use crate::framing::{frame, magic_for_network, try_decode};
+use crate::shard_mask::{mask_has_shard, ShardMask, MAX_SHARD_ID};
 use crate::messages::{
     NetAddr, ShishaMessage, VersionMessage, GENESIS_HASH_LEN, MIN_ACCEPTED_VERSION, UNKNOWN_GENESIS_HASH,
     WIRE_VERSION,
@@ -25,6 +26,9 @@ use crate::messages::{
 /// A peer must finish the version/verack exchange within this long, or the
 /// connection is dropped (the full node uses the same 5 s).
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// A connection with no traffic for half this long is pinged, and dropped if it stays silent for the other half. A
+/// peer that vanishes without closing (sleep, lost network) is otherwise never noticed and never dialed again.
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 /// Dialing gives up after this long.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -39,6 +43,8 @@ pub struct Capabilities {
     pub shard_heights: Vec<(u16, u64)>,
     pub nonce: u64,
     pub listen_addr: SocketAddr,
+    /// The chains to hear about (see [`crate::shard_mask`]); changed later with `set_subscription_mask`.
+    pub subscription_mask: ShardMask,
 }
 
 /// Inbound full-node → light-client notification decoded from the wire.
@@ -131,6 +137,17 @@ impl ShishaProtocol {
     }
 }
 
+/// One `ShardSubscribeUpdate` per shard that differs between the two masks.
+fn shard_changes(prev: &ShardMask, next: &ShardMask) -> Vec<ShishaMessage> {
+    if prev == next {
+        return Vec::new();
+    }
+    (0..=MAX_SHARD_ID)
+        .filter(|id| mask_has_shard(prev, *id) != mask_has_shard(next, *id))
+        .map(|id| ShishaMessage::ShardSubscribeUpdate { shard_id: id, action: mask_has_shard(next, id) as u8 })
+        .collect()
+}
+
 fn hex8(bytes: &[u8; GENESIS_HASH_LEN]) -> String {
     bytes[..8].iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -147,6 +164,8 @@ pub struct PeerManager {
     listen_addr_notify: Notify,
     backlog: usize,
     handshake_timeout_ms: AtomicU64,
+    idle_timeout_ms: AtomicU64,
+    mask: StdRwLock<ShardMask>,
 }
 
 /// Read-only view of the connected-peer count and bookkeeping — mirrors the
@@ -171,6 +190,7 @@ impl PeerManager {
         backlog: usize,
         shutdown_rx: watch::Receiver<()>,
     ) -> Arc<Self> {
+        let mask = StdRwLock::new(caps.subscription_mask);
         Arc::new(Self {
             protocol,
             caps,
@@ -183,12 +203,32 @@ impl PeerManager {
             listen_addr_notify: Notify::new(),
             backlog,
             handshake_timeout_ms: AtomicU64::new(HANDSHAKE_TIMEOUT.as_millis() as u64),
+            idle_timeout_ms: AtomicU64::new(IDLE_TIMEOUT.as_millis() as u64),
+            mask,
         })
     }
 
     /// Override [`HANDSHAKE_TIMEOUT`] (tests, slow links).
     pub fn set_handshake_timeout(&self, timeout: Duration) {
         self.handshake_timeout_ms.store(timeout.as_millis() as u64, Ordering::Relaxed);
+    }
+
+    /// Override [`IDLE_TIMEOUT`] (tests).
+    pub fn set_idle_timeout(&self, timeout: Duration) {
+        self.idle_timeout_ms.store(timeout.as_millis() as u64, Ordering::Relaxed);
+    }
+
+    pub fn subscription_mask(&self) -> ShardMask {
+        *self.mask.read().unwrap()
+    }
+
+    /// Track exactly the chains in `next`: later handshakes carry it, and connected peers hear which shards
+    /// changed. (The beacon bit only travels in the handshake.)
+    pub fn set_subscription_mask(self: &Arc<Self>, next: ShardMask) {
+        let prev = std::mem::replace(&mut *self.mask.write().unwrap(), next);
+        for msg in shard_changes(&prev, &next) {
+            self.send_to_all_peers(msg);
+        }
     }
 
     pub fn protocol(&self) -> &ShishaProtocol {
@@ -310,9 +350,10 @@ impl PeerManager {
         inbound: bool,
     ) -> Result<(), String> {
         let magic = self.protocol.magic();
+        let advertised = self.subscription_mask();
 
         let limit = Duration::from_millis(self.handshake_timeout_ms.load(Ordering::Relaxed));
-        let buf = match tokio::time::timeout(limit, self.handshake(&mut stream, addr, inbound, magic)).await {
+        let buf = match tokio::time::timeout(limit, self.handshake(&mut stream, addr, inbound, magic, advertised)).await {
             Ok(r) => r?,
             Err(_) => return Err(format!("handshake timed out after {limit:?}")),
         };
@@ -320,9 +361,13 @@ impl PeerManager {
         // Handshake complete — register the peer and run the steady-state loop.
         let peer_id = self.next_peer_id.fetch_add(1, Ordering::Relaxed);
         let (tx, mut rx) = mpsc::unbounded_channel::<ShishaMessage>();
-        self.peers.write().await.insert(peer_id, PeerHandle { tx, addr });
+        self.peers.write().await.insert(peer_id, PeerHandle { tx: tx.clone(), addr });
+        // The mask may have changed while the handshake was under way, before this peer could be told.
+        for msg in shard_changes(&advertised, &self.subscription_mask()) {
+            let _ = tx.send(msg);
+        }
         self.peer_count.fetch_add(1, Ordering::Relaxed);
-        log::info!("filament-p2p: handshake complete with {addr} (peer_id={peer_id})");
+        log::info!("filament-p2p: Peer connected: {addr} (peer_id={peer_id})");
 
         let (mut read_half, mut write_half) = stream.into_split();
         let mut shutdown = self.shutdown_rx.clone();
@@ -340,9 +385,11 @@ impl PeerManager {
         let mut leftover = buf;
         // Shutdown ends the connection too: the read loop used to run to the end before shutdown was looked at,
         // so a stopped manager kept its sockets open until the other side closed them.
-        let _read_result: Result<(), String> = tokio::select! {
+        let half_idle = Duration::from_millis(self.idle_timeout_ms.load(Ordering::Relaxed)) / 2;
+        let read_result: Result<(), String> = tokio::select! {
             r = async {
             let mut rb = [0u8; 8192];
+            let mut pinged = false;
             loop {
                 // Frames already buffered (read together with the handshake)
                 // are delivered before blocking on the socket again.
@@ -351,7 +398,16 @@ impl PeerManager {
                     leftover.drain(..consumed);
                     this.dispatch_inbound(peer_id, msg).await;
                 }
-                let n = read_half.read(&mut rb).await.map_err(|e| e.to_string())?;
+                let n = match tokio::time::timeout(half_idle, read_half.read(&mut rb)).await {
+                    Ok(r) => r.map_err(|e| e.to_string())?,
+                    Err(_) if pinged => return Err(format!("no traffic for {:?}", half_idle * 2)),
+                    Err(_) => {
+                        let _ = tx.send(ShishaMessage::Ping { nonce: rand::random() });
+                        pinged = true;
+                        continue;
+                    }
+                };
+                pinged = false;
                 if n == 0 {
                     return Ok(());
                 }
@@ -364,7 +420,8 @@ impl PeerManager {
         self.peers.write().await.remove(&peer_id);
         self.peer_count.fetch_sub(1, Ordering::Relaxed);
         write_task.abort();
-        Ok(())
+        log::info!("filament-p2p: Peer disconnected: {addr} (peer_id={peer_id})");
+        read_result
     }
 
     async fn dispatch_inbound(&self, peer_id: PeerId, msg: ShishaMessage) {
@@ -402,12 +459,13 @@ impl PeerManager {
         addr: SocketAddr,
         inbound: bool,
         magic: u32,
+        mask: ShardMask,
     ) -> Result<Vec<u8>, String> {
         let our_nonce = self.caps.nonce;
 
         // Outbound: send Version first. Inbound: wait for theirs first.
         if !inbound {
-            let v = self.build_version_msg(addr);
+            let v = self.build_version_msg(addr, mask);
             self.write_frame(stream, &v).await?;
         }
 
@@ -444,7 +502,7 @@ impl PeerManager {
                         self.protocol.check_peer_version(&v)?;
                         got_version = true;
                         if inbound {
-                            let ours = self.build_version_msg(addr);
+                            let ours = self.build_version_msg(addr, mask);
                             self.write_frame(stream, &ours).await?;
                         }
                         if !sent_verack {
@@ -465,7 +523,7 @@ impl PeerManager {
         Ok(buf)
     }
 
-    fn build_version_msg(&self, their_addr: SocketAddr) -> ShishaMessage {
+    fn build_version_msg(&self, their_addr: SocketAddr, mask: ShardMask) -> ShishaMessage {
         let mut v = VersionMessage::new(
             WIRE_VERSION,
             self.caps.services,
@@ -481,6 +539,7 @@ impl PeerManager {
         v.beacon_height = self.caps.beacon_height;
         v.shard_heights = self.caps.shard_heights.clone();
         v.genesis_hash = self.protocol.genesis_hash();
+        v.subscription_mask = mask;
         ShishaMessage::Version(v)
     }
 

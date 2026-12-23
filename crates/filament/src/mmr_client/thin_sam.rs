@@ -28,16 +28,20 @@ pub struct ResolvedSamSlot {
 }
 
 /// `proof` places `slot_id → address` (+ `meta_hash`) under `root` (the SAM registry root from a
-/// verified epoch record). Refuses a mismatched epoch, a wrong root, or a path that does not
-/// recompute to `root`. When `meta_hex` is present it must match `proof.meta_hash`.
+/// verified epoch record). Refuses a mismatched epoch, a proof for another slot than the one asked,
+/// a wrong root, or a path that does not recompute to `root`. When `meta_hex` is present it must match `proof.meta_hash`.
 pub fn verify_sam_slot(
     epoch: u32,
+    slot_id: u16,
     root: &[u8; 32],
     resp: &ThinSamSlotResponse,
 ) -> Result<ResolvedSamSlot, ThinSyncError> {
     let bad = |m: &str| ThinSyncError::BadResponse(m.to_string());
     if resp.epoch != epoch {
         return Err(bad("the slot response is not for the epoch asked"));
+    }
+    if resp.proof.slot_id != slot_id {
+        return Err(bad("the slot response is not for the slot asked"));
     }
     if &resp.registry_root != root {
         return Err(bad("the slot response carries a different registry root than the verified epoch"));
@@ -81,7 +85,7 @@ pub async fn fetch_sam_slot(
             fetch_json(http, &format!("{url}/sam/slots/{slot_id}?epoch={epoch}"))
                 .await
                 .map_err(|e| e.to_string());
-        match resp.and_then(|r| verify_sam_slot(epoch, root, &r).map_err(|e| e.to_string())) {
+        match resp.and_then(|r| verify_sam_slot(epoch, slot_id, root, &r).map_err(|e| e.to_string())) {
             Ok(resolved) => return Ok(resolved),
             Err(e) => last = format!("{url}: {e}"),
         }
@@ -256,19 +260,34 @@ mod tests {
             proof: proof.clone(),
             meta_hex: None,
         };
-        assert_eq!(verify_sam_slot(3, &root, &resp).unwrap().proof, proof);
+        assert_eq!(verify_sam_slot(3, 2, &root, &resp).unwrap().proof, proof);
 
         let mut wrong_epoch = resp.clone();
         wrong_epoch.epoch = 4;
-        assert!(verify_sam_slot(3, &root, &wrong_epoch).is_err());
+        assert!(verify_sam_slot(3, 2, &root, &wrong_epoch).is_err());
 
         let mut wrong_root = resp.clone();
         wrong_root.registry_root = empty_registry_merkle_root();
-        assert!(verify_sam_slot(3, &root, &wrong_root).is_err());
+        assert!(verify_sam_slot(3, 2, &root, &wrong_root).is_err());
 
         let mut forged = resp;
         forged.proof.address = addr(9);
-        assert!(verify_sam_slot(3, &root, &forged).is_err());
+        assert!(verify_sam_slot(3, 2, &root, &forged).is_err());
+    }
+
+    #[test]
+    fn a_valid_proof_of_another_slot_is_refused() {
+        let table = SamSlotTable::from_entries([(2, addr(4)), (7, addr(9))]).unwrap();
+        let root = registry_merkle_root(&table);
+        let resp = ThinSamSlotResponse {
+            epoch: 3,
+            registry_root: root,
+            proof: prove_sam_slot(&table, 7).unwrap(),
+            meta_hex: None,
+        };
+        assert!(verify_sam_slot(3, 7, &root, &resp).is_ok());
+        let err = verify_sam_slot(3, 2, &root, &resp).unwrap_err().to_string();
+        assert!(err.contains("not for the slot asked"), "{err}");
     }
 
     #[test]
@@ -309,16 +328,16 @@ mod tests {
             proof: proof.clone(),
             meta_hex: Some(hex::encode(&enc)),
         };
-        let resolved = verify_sam_slot(1, &root, &resp).unwrap();
+        let resolved = verify_sam_slot(1, 2, &root, &resp).unwrap();
         assert_eq!(resolved.proof, proof);
         assert_eq!(resolved.meta.as_ref().unwrap().endpoint, "https://p.example");
 
         let mut missing = resp.clone();
         missing.meta_hex = None;
-        assert!(verify_sam_slot(1, &root, &missing).is_err());
+        assert!(verify_sam_slot(1, 2, &root, &missing).is_err());
 
         let mut bad = resp;
         bad.meta_hex = Some(hex::encode(b"not-a-meta-record"));
-        assert!(verify_sam_slot(1, &root, &bad).is_err());
+        assert!(verify_sam_slot(1, 2, &root, &bad).is_err());
     }
 }

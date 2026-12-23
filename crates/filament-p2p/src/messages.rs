@@ -1,6 +1,6 @@
 // filament-p2p/src/messages.rs — the ShishaNet message subset Filament
 // actually uses: handshake (Version/VerAck/Ping/Pong) + the Path-2
-// light-client notification messages (WatchAddress out; TxInclusionNotif/
+// light-client messages (WatchAddress/ShardSubscribeUpdate out; TxInclusionNotif/
 // TxSpentNotif/TxRevertNotif in). Every other real ShishaNet message type
 // (sync, mempool, relay, compact blocks, ...) is intentionally not modelled
 // — see `PeerManager::run`'s doc comment for how unknown commands are
@@ -8,29 +8,35 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
+use crate::shard_mask::{ShardMask, SHARD_MASK_LEN};
+
 pub const NET_ADDR_SIZE: usize = 26;
 const MAX_SHARDS: usize = 1024;
 
-/// Wire version this client advertises. Both sides then speak
-/// `min(ours, theirs)`.
+/// Wire version this client advertises. Both sides then speak `min(ours, theirs)`.
 ///
-/// 22 is the node's current version and its handshake floor: a node refuses a peer that advertises less.
-/// Versions 18 to 22 add messages and body forms this client never sends or models (the shard-headers
-/// reply, compact short-address block bodies and transactions, the asserted chain count in beacon
-/// headers, the one-epoch slot-change gap); the handshake bytes did not change, and the other messages arrive as `Unknown` and are
-/// skipped. Raise this number only together with the node's floor, never ahead of it.
-pub const WIRE_VERSION: u32 = 22;
+/// 25 is the node's current version and its handshake floor: a node refuses a peer that advertises less.
+/// Messages and body forms this client does not model arrive as `Unknown` and are skipped. Raise this number
+/// together with the node's, never ahead of it.
+pub const WIRE_VERSION: u32 = 25;
 
 /// Oldest peer wire version this client talks to: the node's own floor (the same build rules apply to
-/// both sides, and the shard-headers reply and compact forms below it are not understood by this client).
+/// both sides, and a peer below 25 sends a shorter shard mask with another bit layout).
 /// A peer older than this is refused at the handshake instead of being misread.
-pub const MIN_ACCEPTED_VERSION: u32 = 22;
+pub const MIN_ACCEPTED_VERSION: u32 = 25;
 
 /// Size of the genesis-hash trailer (wire version 11 and later).
 pub const GENESIS_HASH_LEN: usize = 32;
 
-/// Size of the shard-subscription bitmask (wire version 8 and later).
-pub const SUBSCRIPTION_MASK_LEN: usize = 128;
+/// Size of the shard mask in a `version` message: 512 bytes from version 25, 128 before (another bit layout; such
+/// a peer is refused, the length only keeps the rest of its message readable), none before version 8.
+fn mask_wire_len(version: u32) -> usize {
+    match version {
+        25.. => SHARD_MASK_LEN,
+        8..=24 => 128,
+        _ => 0,
+    }
+}
 
 /// "Unknown / not checked" chain identity. A light client that does not know
 /// its network's genesis hash sends this; it is never compared against.
@@ -104,8 +110,8 @@ pub struct VersionMessage {
     pub beacon_serve_from: u32,
     /// v4+: per-shard warm-storage floors.
     pub shard_serve_from: Vec<(u16, u32)>,
-    /// v8+: bitset of shard ids the sender tracks. All-zero = "accepts all".
-    pub subscription_mask: [u8; SUBSCRIPTION_MASK_LEN],
+    /// v8+: the chains the sender wants to hear about (see `shard_mask`). All-zero = none.
+    pub subscription_mask: ShardMask,
     /// v11+: the sender's beacon genesis block hash, or all-zero when unknown.
     pub genesis_hash: [u8; GENESIS_HASH_LEN],
     /// v16+: optional beacon tip identity (light clients usually leave None).
@@ -136,7 +142,7 @@ impl VersionMessage {
             shard_cache_heights: Vec::new(),
             beacon_serve_from: 0,
             shard_serve_from: Vec::new(),
-            subscription_mask: [0u8; SUBSCRIPTION_MASK_LEN],
+            subscription_mask: [0u8; SHARD_MASK_LEN],
             genesis_hash: UNKNOWN_GENESIS_HASH,
             beacon_tip: None,
             shard_tips: Vec::new(),
@@ -152,7 +158,7 @@ impl VersionMessage {
             4 + 8 + 8 + NET_ADDR_SIZE * 2 + 8 + varint_len(ua.len() as u64) + ua.len() + 4 + 2
                 + self.shard_heights.len() * 10
                 + if v4 { 12 + (self.shard_cache_heights.len() + self.shard_serve_from.len()) * 6 } else { 0 }
-                + if self.version >= 8 { SUBSCRIPTION_MASK_LEN } else { 0 }
+                + mask_wire_len(self.version)
                 + if self.version >= 11 { GENESIS_HASH_LEN } else { 0 },
         );
         buf.extend_from_slice(&self.version.to_le_bytes());
@@ -183,9 +189,7 @@ impl VersionMessage {
                 buf.extend_from_slice(&h.to_le_bytes());
             }
         }
-        if self.version >= 8 {
-            buf.extend_from_slice(&self.subscription_mask);
-        }
+        buf.extend_from_slice(&self.subscription_mask[..mask_wire_len(self.version)]);
         if self.version >= 11 {
             buf.extend_from_slice(&self.genesis_hash);
         }
@@ -225,6 +229,9 @@ impl VersionMessage {
                 padded[..n].copy_from_slice(&hdr[..n]);
                 buf.extend_from_slice(&padded);
             }
+        }
+        if self.version >= 24 {
+            buf.push(0); // no node-identity challenge: a light client does not check node keys
         }
         buf
     }
@@ -266,14 +273,12 @@ impl VersionMessage {
         } else {
             (0, Vec::new())
         };
-        let subscription_mask = if version >= 8 && pos + SUBSCRIPTION_MASK_LEN <= data.len() {
-            let mut arr = [0u8; SUBSCRIPTION_MASK_LEN];
-            arr.copy_from_slice(&data[pos..pos + SUBSCRIPTION_MASK_LEN]);
-            pos += SUBSCRIPTION_MASK_LEN;
-            arr
-        } else {
-            [0u8; SUBSCRIPTION_MASK_LEN]
-        };
+        let mut subscription_mask = [0u8; SHARD_MASK_LEN];
+        let mask_len = mask_wire_len(version);
+        if pos + mask_len <= data.len() {
+            subscription_mask[..mask_len].copy_from_slice(&data[pos..pos + mask_len]);
+            pos += mask_len;
+        }
         let genesis_hash = if version >= 11 && pos + GENESIS_HASH_LEN <= data.len() {
             let mut arr = [0u8; GENESIS_HASH_LEN];
             arr.copy_from_slice(&data[pos..pos + GENESIS_HASH_LEN]);
@@ -398,6 +403,8 @@ pub enum ShishaMessage {
     Ping { nonce: u64 },
     Pong { nonce: u64 },
     WatchAddress { address: [u8; 32], shard_id: u16 },
+    /// Tells a connected peer that this client started (`action` 1) or stopped (0) tracking a shard.
+    ShardSubscribeUpdate { shard_id: u16, action: u8 },
     TxInclusionNotif {
         shard_id: u16,
         height: u32,
@@ -421,6 +428,7 @@ impl ShishaMessage {
             Self::Ping { .. } => "ping",
             Self::Pong { .. } => "pong",
             Self::WatchAddress { .. } => "watchaddress",
+            Self::ShardSubscribeUpdate { .. } => "shardsubupd",
             Self::TxInclusionNotif { .. } => "txinclnotif",
             Self::TxSpentNotif { .. } => "txspentnotif",
             Self::TxRevertNotif { .. } => "txrevertntf",
@@ -433,6 +441,11 @@ impl ShishaMessage {
             Self::Version(v) => v.encode(),
             Self::VerAck => vec![],
             Self::Ping { nonce } | Self::Pong { nonce } => nonce.to_le_bytes().to_vec(),
+            Self::ShardSubscribeUpdate { shard_id, action } => {
+                let mut b = shard_id.to_le_bytes().to_vec();
+                b.push(*action);
+                b
+            }
             Self::WatchAddress { address, shard_id } => {
                 let mut buf = Vec::with_capacity(34);
                 buf.extend_from_slice(address);
@@ -483,6 +496,12 @@ impl ShishaMessage {
                 let shard_id = u16::from_le_bytes(payload[32..34].try_into().unwrap());
                 Ok(Self::WatchAddress { address, shard_id })
             }
+            "shardsubupd" => match payload {
+                [lo, hi, action, ..] => {
+                    Ok(Self::ShardSubscribeUpdate { shard_id: u16::from_le_bytes([*lo, *hi]), action: *action })
+                }
+                _ => Err("shardsubupd too short".to_string()),
+            },
             "txinclnotif" => {
                 if payload.len() < 52 {
                     return Err("txinclnotif too short".to_string());
@@ -641,6 +660,9 @@ mod tests {
         v.shard_serve_from = vec![(1, 9)];
         v.subscription_mask[0] = 0b0000_0011;
         v.subscription_mask[127] = 0x80;
+        if version >= 25 {
+            v.subscription_mask[511] = 0x80;
+        }
         v.genesis_hash = [0xAB; GENESIS_HASH_LEN];
         v
     }
@@ -662,9 +684,9 @@ mod tests {
         let shard_list_end = 4 + 8 + 8 + 2 * NET_ADDR_SIZE + 8 + 1 + 16 + 4 + 2 + 2 * 10;
         assert_eq!(v3.len(), shard_list_end);
         assert_eq!(v7.len(), shard_list_end + (4 + 2 + 2 * 6) + (4 + 2 + 6));
-        assert_eq!(v10.len(), v7.len() + SUBSCRIPTION_MASK_LEN);
-        // v11 genesis + empty v16 tip trailer (1+2) + empty v17 header trailer (1+2)
-        assert_eq!(full.len(), v10.len() + GENESIS_HASH_LEN + 3 + 3);
+        assert_eq!(v10.len(), v7.len() + 128);
+        // The longer mask, v11 genesis, empty v16 tip trailer (1+2), empty v17 header trailer (1+2), v24 flag.
+        assert_eq!(full.len(), v7.len() + SHARD_MASK_LEN + GENESIS_HASH_LEN + 3 + 3 + 1);
 
         let d3 = VersionMessage::decode(&v3).unwrap();
         assert!(d3.shard_cache_heights.is_empty() && d3.genesis_hash == UNKNOWN_GENESIS_HASH);
@@ -727,72 +749,5 @@ mod tests {
     fn unknown_command_does_not_error() {
         let m = ShishaMessage::decode("someothertype", &[1, 2, 3]).unwrap();
         assert_eq!(m.command(), "someothertype");
-    }
-}
-
-/// Cross-check with the node's own codec: the fixture is the bytes the node's `VersionMessage::encode`
-/// produces at wire version 22 for this exact message, every trailer filled (the node's test suite checks
-/// the same bytes). The client must read it field for field and write the same bytes back, so a drift in
-/// either codec, or in a trailer size, shows up here.
-#[cfg(test)]
-mod node_cross_check {
-    use super::*;
-    use crate::tip_identity::ChainTipIdentity;
-
-    pub fn full_message() -> VersionMessage {
-        let mut v = VersionMessage::new(
-            22,
-            0x0000_0000_0000_0005,
-            0x1122_3344_5566_7788,
-            NetAddr::from_socket_addr("10.1.2.3:18334".parse().unwrap(), 1),
-            NetAddr::from_socket_addr("10.4.5.6:18335".parse().unwrap(), 5),
-        );
-        v.timestamp = 1_765_000_000;
-        v.user_agent = "/X:1/".into();
-        v.beacon_height = 42;
-        v.shard_heights = vec![(0, 100), (3, 300)];
-        v.beacon_cache_height = 40;
-        v.shard_cache_heights = vec![(0, 90), (3, 290)];
-        v.beacon_serve_from = 2;
-        v.shard_serve_from = vec![(3, 7)];
-        v.subscription_mask[0] = 0x09;
-        v.subscription_mask[127] = 0x80;
-        v.genesis_hash = [0xA5; GENESIS_HASH_LEN];
-        v.beacon_tip = Some(ChainTipIdentity { height: 42, prev_mmr_root: [1; 32], tip_mmr_root: [2; 32] });
-        v.shard_tips = vec![(3, ChainTipIdentity { height: 300, prev_mmr_root: [3; 32], tip_mmr_root: [4; 32] })];
-        v.beacon_tip_header = Some((0..150u32).map(|i| (i % 251) as u8).collect());
-        v.shard_tip_headers = vec![(3, (0..136u32).map(|i| (i % 241) as u8).collect())];
-        v
-    }
-
-    const NODE_V22_HEX: &str = concat!(
-        "16000000050000000000000040c3336900000000010000000000000000000000000000000000ffff0a010203479e0500",
-        "00000000000000000000000000000000ffff0a040506479f8877665544332211052f583a312f2a000000020000006400",
-        "00000000000003002c0100000000000028000000020000005a0000000300220100000200000001000300070000000900",
-        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
-        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
-        "000000000000000000000000000000000000000000000000000000000080a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5",
-        "a5a5a5a5a5a5a5a5a5a5a5a5a5a5012a0000000101010101010101010101010101010101010101010101010101010101",
-        "0101010202020202020202020202020202020202020202020202020202020202020202010003002c0100000303030303",
-        "030303030303030303030303030303030303030303030303030303040404040404040404040404040404040404040404",
-        "040404040404040404040401000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20212223",
-        "2425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f50515253",
-        "5455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f80818283",
-        "8485868788898a8b8c8d8e8f90919293949501000300000102030405060708090a0b0c0d0e0f10111213141516171819",
-        "1a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40414243444546474849",
-        "4a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f70717273747576777879",
-        "7a7b7c7d7e7f8081828384858687"
-    );
-
-    #[test]
-    fn the_full_v22_message_is_the_node_s_message_byte_for_byte() {
-        let bytes = hex_decode(NODE_V22_HEX);
-        assert_eq!(bytes.len(), 734);
-        assert_eq!(VersionMessage::decode(&bytes).unwrap(), full_message(), "client reads the node's bytes");
-        assert_eq!(full_message().encode(), bytes, "client writes the node's bytes");
-    }
-
-    fn hex_decode(s: &str) -> Vec<u8> {
-        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
     }
 }

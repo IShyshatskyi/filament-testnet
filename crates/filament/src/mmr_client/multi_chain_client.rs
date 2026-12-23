@@ -97,26 +97,21 @@ pub struct MultiChainClient {
 
     /// Thin beacon state (`Filament_Thin_Sync_Design.md`); `Some` once the thin
     /// sync loop has run (config `thin_sync`).
-    #[cfg(feature = "full-node")]
     thin_beacon: Option<super::thin_sync::ThinBeaconSlot>,
 
     /// Bitcoin-anchor hash the thin beacon state was built with (genesis parameter).
     /// Needed to re-verify epoch records / SAM slot proofs without re-reading the genesis file.
-    #[cfg(feature = "full-node")]
     thin_bitcoin_anchor: Option<[u8; 32]>,
 
     /// Thin shard states by shard id, for the shards the thin sync loop follows.
-    #[cfg(feature = "full-node")]
     thin_shards: HashMap<u16, super::thin_sync::ShardThin>,
 
     /// Newest beacon epoch record verified against the thin beacon's chain (the tip's epoch, via
     /// `GET /chain/epoch-record`; R-39 Option 2). Not from `GET /chain/summary/v2`, whose boundary
     /// blocks are not bound to Filament's chain.
-    #[cfg(feature = "full-node")]
     adopted_beacon_epoch: Option<network_common::transaction::BeaconEpochRecord>,
 
     /// Tip-divergence escalation ladder (warn → fork proof → weight/link).
-    #[cfg(feature = "full-node")]
     divergence_escalation: super::divergence_escalation::EscalationRegistry,
     
     /// Notification channels (tokio mpsc for async notifications)
@@ -557,7 +552,6 @@ pub enum ClientEvent {
 
     /// Divergence escalation progressed (soft UI: “still checking…”).
     /// Outcome language is pow-/weight-checked, not “verified”.
-    #[cfg(feature = "full-node")]
     DivergenceEscalation {
         chain_label: String,
         phase: String,
@@ -567,7 +561,6 @@ pub enum ClientEvent {
     },
 
     /// Hard disagreement may clear: heaviest tip is now pow-checked.
-    #[cfg(feature = "full-node")]
     DivergencePowChecked {
         chain_label: String,
         reason: String,
@@ -692,15 +685,10 @@ impl MultiChainClient {
             metrics: Arc::new(RwLock::new(ClientMetrics::default())),
             proof_cache: Arc::new(RwLock::new(ProofCache::new(1000))),
             event_subscribers: Arc::new(RwLock::new(Vec::new())),
-            #[cfg(feature = "full-node")]
             thin_beacon: None,
-            #[cfg(feature = "full-node")]
             thin_bitcoin_anchor: None,
-            #[cfg(feature = "full-node")]
             thin_shards: HashMap::new(),
-            #[cfg(feature = "full-node")]
             adopted_beacon_epoch: None,
-            #[cfg(feature = "full-node")]
             divergence_escalation: super::divergence_escalation::EscalationRegistry::default(),
             notification_tx: Some(notification_tx),
             cross_chain_tracker: CrossChainTracker {
@@ -957,53 +945,44 @@ impl MultiChainClient {
     }
 
     /// Thin beacon slot (a copy), `None` until the thin sync loop has run.
-    #[cfg(feature = "full-node")]
     pub fn thin_beacon_slot(&self) -> Option<super::thin_sync::ThinBeaconSlot> {
         self.thin_beacon.clone()
     }
 
     /// Store the thin beacon slot after a sync round.
-    #[cfg(feature = "full-node")]
     pub fn set_thin_beacon_slot(&mut self, slot: super::thin_sync::ThinBeaconSlot) {
         self.thin_beacon = Some(slot);
     }
 
     /// Genesis bitcoin-anchor hash used by thin sync (set with the first thin beacon round).
-    #[cfg(feature = "full-node")]
     pub fn thin_bitcoin_anchor(&self) -> Option<[u8; 32]> {
         self.thin_bitcoin_anchor
     }
 
-    #[cfg(feature = "full-node")]
     pub fn set_thin_bitcoin_anchor(&mut self, hash: [u8; 32]) {
         self.thin_bitcoin_anchor = Some(hash);
     }
 
     /// What thin sync holds for `shard_id` (a copy), `None` if it never followed that shard.
-    #[cfg(feature = "full-node")]
     pub fn thin_shard(&self, shard_id: u16) -> Option<super::thin_sync::ShardThin> {
         self.thin_shards.get(&shard_id).cloned()
     }
 
     /// Newest epoch record the thin beacon verified this session, if any.
-    #[cfg(feature = "full-node")]
     pub fn adopted_beacon_epoch(&self) -> Option<&network_common::transaction::BeaconEpochRecord> {
         self.adopted_beacon_epoch.as_ref()
     }
 
-    #[cfg(feature = "full-node")]
     pub fn set_adopted_beacon_epoch(&mut self, rec: network_common::transaction::BeaconEpochRecord) {
         self.adopted_beacon_epoch = Some(rec);
     }
 
     /// Store a shard's thin state after a sync round.
-    #[cfg(feature = "full-node")]
     pub fn set_thin_shard(&mut self, shard_id: u16, entry: super::thin_sync::ShardThin) {
         self.thin_shards.insert(shard_id, entry);
     }
 
     /// Shard ids thin sync follows, ascending.
-    #[cfg(feature = "full-node")]
     pub fn thin_shard_ids(&self) -> Vec<u16> {
         let mut ids: Vec<u16> = self.thin_shards.keys().copied().collect();
         ids.sort_unstable();
@@ -1011,19 +990,16 @@ impl MultiChainClient {
     }
 
     /// The shard's genesis anchor as derived from verified beacon data (never from a Keystone's word).
-    #[cfg(feature = "full-node")]
     pub fn thin_shard_anchor(&self, shard_id: u16) -> Option<[u8; 32]> {
         self.thin_shards.get(&shard_id)?.anchor.map(|a| <[u8; 32]>::from(a.root))
     }
 
     /// Thin sync saw two Keystones on different chains for a shard.
-    #[cfg(feature = "full-node")]
     pub async fn report_shard_disagreement(&self, verified_peers: Vec<(String, u128, u32)>) {
         self.emit_event(ClientEvent::PeerDisagreement { chain_type: ChainType::Shard, verified_peers }).await;
     }
 
     /// Access the tip-divergence escalation registry (tests / sync loop).
-    #[cfg(feature = "full-node")]
     pub fn divergence_escalation_mut(
         &mut self,
     ) -> &mut super::divergence_escalation::EscalationRegistry {
@@ -1031,7 +1007,6 @@ impl MultiChainClient {
     }
 
     /// Begin escalation after a disagreement warn (idempotent for same heaviest tip).
-    #[cfg(feature = "full-node")]
     pub async fn begin_divergence_escalation(
         &mut self,
         chain: super::divergence_escalation::EscalationChain,
@@ -1070,7 +1045,6 @@ impl MultiChainClient {
     }
 
     /// Mark the chain pow-checked and emit clear signal for the disagreement UI.
-    #[cfg(feature = "full-node")]
     pub async fn mark_divergence_pow_checked(
         &mut self,
         chain: super::divergence_escalation::EscalationChain,
@@ -1097,7 +1071,6 @@ impl MultiChainClient {
     /// Beacon tip height: the thin state when thin sync is running, else the
     /// old full-summary handler's tip.
     pub async fn beacon_tip_height(&self) -> u32 {
-        #[cfg(feature = "full-node")]
         if let Some(slot) = &self.thin_beacon {
             return slot.tip_height();
         }
@@ -1786,20 +1759,17 @@ impl MultiChainClient {
                 verified_peers: outcome.verified_peers.clone(),
             })
             .await;
-            #[cfg(feature = "full-node")]
-            {
-                let local_h = self
-                    .beacon
-                    .as_ref()
-                    .map(|b| b.state().height())
-                    .unwrap_or(0);
-                self.begin_divergence_escalation(
-                    super::divergence_escalation::EscalationChain::Beacon,
-                    &outcome.verified_peers,
-                    local_h,
-                )
-                .await;
-            }
+            let local_h = self
+                .beacon
+                .as_ref()
+                .map(|b| b.state().height())
+                .unwrap_or(0);
+            self.begin_divergence_escalation(
+                super::divergence_escalation::EscalationChain::Beacon,
+                &outcome.verified_peers,
+                local_h,
+            )
+            .await;
         }
 
         Ok(outcome)
@@ -1868,21 +1838,18 @@ impl MultiChainClient {
                 verified_peers: outcome.verified_peers.clone(),
             })
             .await;
-            #[cfg(feature = "full-node")]
-            {
-                let local_h = self
-                    .shards
-                    .get(&shard_id)
-                    .map(|h| h.state().height())
-                    .unwrap_or(0);
-                let sid = u16::try_from(shard_id).unwrap_or(u16::MAX);
-                self.begin_divergence_escalation(
-                    super::divergence_escalation::EscalationChain::Shard(sid),
-                    &outcome.verified_peers,
-                    local_h,
-                )
-                .await;
-            }
+            let local_h = self
+                .shards
+                .get(&shard_id)
+                .map(|h| h.state().height())
+                .unwrap_or(0);
+            let sid = u16::try_from(shard_id).unwrap_or(u16::MAX);
+            self.begin_divergence_escalation(
+                super::divergence_escalation::EscalationChain::Shard(sid),
+                &outcome.verified_peers,
+                local_h,
+            )
+            .await;
         }
 
         Ok(outcome)

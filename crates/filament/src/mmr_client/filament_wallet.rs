@@ -5,16 +5,11 @@
 
 use serde::{Deserialize, Serialize};
 
-#[cfg(feature = "full-node")]
-#[cfg(feature = "full-node")]
 use bitcoin::secp256k1::SecretKey;
-#[cfg(feature = "full-node")]
 use network_common::transaction::invoice_commitment::{
     build_invoice_commitment_extension, InvoiceCommitmentInput,
 };
-#[cfg(feature = "full-node")]
 use network_common::transaction::types::{Transaction, TxInput, TxOutput};
-#[cfg(feature = "full-node")]
 use crate::wallet::transaction_builder::{with_short_recipient, SchnorrSigner};
 
 pub const ATOMS_PER_COIN: f64 = 100_000_000.0;
@@ -24,11 +19,9 @@ pub const ATOMS_PER_COIN: f64 = 100_000_000.0;
 /// `auth::auth_digest`: the portal API verifies the returned signature against
 /// exactly `BLAKE3(this || x_only_pubkey(32) || nonce(32))`. The trailing
 /// newline is part of the domain.
-#[cfg(feature = "full-node")]
 pub(crate) const PORTAL_AUTH_DOMAIN: &[u8] = b"shisha:testnet-portal:auth:v1\n";
 
 /// Result of [`FilamentWallet::sign_portal_auth`].
-#[cfg(feature = "full-node")]
 pub struct PortalAuthSignature {
     /// 64-byte BIP-340 Schnorr signature, hex (128 chars).
     pub signature: String,
@@ -218,7 +211,6 @@ pub struct SendResponse {
 }
 
 /// A send that is signed and not yet submitted.
-#[cfg(feature = "full-node")]
 pub struct SignedSend {
     pub txid: String,
     pub tx: Transaction,
@@ -228,7 +220,6 @@ pub struct SignedSend {
     pub input_atoms: Vec<u64>,
 }
 
-#[cfg(feature = "full-node")]
 impl SignedSend {
     /// The reply to `/wallet/send` once a node accepted it with `answer`.
     pub fn response(&self, req: &SendRequest, answer: &serde_json::Value) -> SendResponse {
@@ -282,7 +273,6 @@ pub struct FilamentWallet {
     indexer_endpoints: Vec<String>,
     /// Balance as the adopted indexer reported it on the last refresh (FIL-BALANCE-1).
     indexer_balance: Option<IndexerBalance>,
-    #[cfg(feature = "full-node")]
     http: reqwest::Client,
     /// Session F2F identity keypair (F2F-3).  Generated fresh on wallet
     /// creation; the public half is shared with correspondents so they can
@@ -293,13 +283,11 @@ pub struct FilamentWallet {
     /// `--signing-key-file` / `FILAMENT_SIGNING_KEY`), the local HTTP API can
     /// sign a domain-separated Testnet Portal auth challenge without the key
     /// ever leaving this process. Watch-only when `None`.
-    #[cfg(feature = "full-node")]
     signing_key: Option<SecretKey>,
 }
 
 /// One indexer's view of `addr`: all unspent shard outputs (cursor-paged) and recent history,
 /// mapped to the wallet's types. `None` when the indexer does not answer the UTXO route.
-#[cfg(feature = "full-node")]
 async fn fetch_indexer_wallet(
     http: &reqwest::Client,
     ep: &str,
@@ -427,14 +415,12 @@ impl FilamentWallet {
             unreached_endpoints: Vec::new(),
             indexer_endpoints: Vec::new(),
             indexer_balance: None,
-            #[cfg(feature = "full-node")]
             http: reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(10))
                 .build()
                 .unwrap_or_else(|_| reqwest::Client::new()),
             f2f_seckey,
             f2f_pubkey,
-            #[cfg(feature = "full-node")]
             signing_key: None,
         }
     }
@@ -534,7 +520,6 @@ impl FilamentWallet {
     pub fn keystone_endpoints(&self) -> &[String] { &self.keystone_endpoints }
 
     /// Shared HTTP client (Keystone / SAM slot fetches).
-    #[cfg(feature = "full-node")]
     pub fn http_client(&self) -> &reqwest::Client {
         &self.http
     }
@@ -550,13 +535,11 @@ impl FilamentWallet {
     /// TS-PORTAL-2f: attach the wallet's spending secret key so the local HTTP
     /// API's `/wallet/sign-message` can sign a Testnet Portal auth challenge.
     /// The key is never returned by any route or accepted in any request body.
-    #[cfg(feature = "full-node")]
     pub fn set_signing_key(&mut self, key: SecretKey) {
         self.signing_key = Some(key);
     }
 
     /// True when a signing key is attached (see [`set_signing_key`]).
-    #[cfg(feature = "full-node")]
     pub fn has_signing_key(&self) -> bool {
         self.signing_key.is_some()
     }
@@ -564,7 +547,6 @@ impl FilamentWallet {
     /// Attach an unlocked hot key (desktop app, `wallet::hot_key`). The wallet address becomes
     /// the key's x-only public key when no address is set; a wallet already watching a
     /// different address refuses the key instead of silently switching addresses.
-    #[cfg(feature = "full-node")]
     pub fn attach_hot_key(&mut self, key: SecretKey) -> Result<(), String> {
         use bitcoin::secp256k1::{Keypair, Secp256k1};
         let pubkey = hex::encode(Keypair::from_secret_key(&Secp256k1::new(), &key).x_only_public_key().0.serialize());
@@ -577,14 +559,12 @@ impl FilamentWallet {
     }
 
     /// Drop the spending key from memory (lock). The address stays.
-    #[cfg(feature = "full-node")]
     pub fn detach_signing_key(&mut self) {
         self.signing_key = None;
     }
 
     /// Run `f` with the wallet's spending key (escrow signing, IPP D10 hot key).
     /// The key stays inside the wallet; only `f`'s result leaves.
-    #[cfg(feature = "full-node")]
     pub fn with_signing_key<R>(&self, f: impl FnOnce(&SecretKey) -> R) -> Result<R, String> {
         let sk = self
             .signing_key
@@ -604,7 +584,6 @@ impl FilamentWallet {
     /// `tools/testnet-portal-api` `auth::auth_digest` byte-for-byte — the
     /// portal verifies against exactly this. `PORTAL_AUTH_DOMAIN`'s trailing
     /// newline is deliberate and part of the preimage.
-    #[cfg(feature = "full-node")]
     pub fn sign_portal_auth(&self, nonce: &[u8; 32]) -> Result<PortalAuthSignature, String> {
         use bitcoin::secp256k1::{Keypair, Message, Secp256k1};
 
@@ -650,7 +629,6 @@ impl FilamentWallet {
     ///
     /// If every configured endpoint fails, existing local state is left
     /// untouched rather than being cleared on a transient outage.
-    #[cfg(feature = "full-node")]
     pub async fn refresh_from_keystone(&mut self) -> Result<RefreshOutcome, String> {
         let endpoints = self.indexer_endpoints.clone();
         if endpoints.is_empty() || self.address.is_empty() {
@@ -717,14 +695,8 @@ impl FilamentWallet {
         Ok(RefreshOutcome { responded, failed, disagreement })
     }
 
-    #[cfg(not(feature = "full-node"))]
-    pub async fn refresh_from_keystone(&mut self) -> Result<RefreshOutcome, String> {
-        Ok(RefreshOutcome::default())
-    }
-
     /// Estimate fee from Keystone's `/chain/fee_filter`, falling back to TX-12
     /// (`ceil(size/4) × 16` atoms). FA-5.
-    #[cfg(feature = "full-node")]
     pub async fn estimate_fee(&self, tx_size_bytes: u64) -> FeeEstimate {
         let floor = min_fee_atoms_for_size(tx_size_bytes);
         let fallback = FeeEstimate {
@@ -761,17 +733,6 @@ impl FilamentWallet {
             }
         }
         fallback
-    }
-
-    #[cfg(not(feature = "full-node"))]
-    pub async fn estimate_fee(&self, tx_size_bytes: u64) -> FeeEstimate {
-        let floor = min_fee_atoms_for_size(tx_size_bytes.max(1));
-        FeeEstimate {
-            atoms: floor,
-            coins: floor as f64 / ATOMS_PER_COIN,
-            source: "fallback_tx12".into(),
-            atoms_per_byte: MIN_FEE_PER_4_BYTES.div_ceil(4),
-        }
     }
 
     /// Select UTXOs for a given spend amount (FA-6). With `Some(shard)` only that shard's
@@ -950,13 +911,11 @@ impl FilamentWallet {
     /// Keystone's `/wallet/send`, which this used to call, is a stub that answers a zero txid
     /// and sends nothing. `current_height` is the shard's verified tip (TE-1 locktime, TE-2
     /// expiry); the txid returned is the one the node reports.
-    #[cfg(feature = "full-node")]
     pub async fn submit_transaction(&self, req: &SendRequest, current_height: u32) -> Result<SendResponse, String> {
         self.submit_transaction_capped(req, current_height, None).await
     }
 
     /// [`Self::submit_transaction`] with an upper bound on the expiry (SAM-12c, see `prepare_hinted_send`).
-    #[cfg(feature = "full-node")]
     pub async fn submit_transaction_capped(
         &self,
         req: &SendRequest,
@@ -978,7 +937,6 @@ impl FilamentWallet {
     ///
     /// When `invoice_commitment` is set, `APPLICATION_EXT_INVOICE_COMMITMENT` (`0x1002`) is
     /// attached before signing so the digest is in the txid / sighash.
-    #[cfg(feature = "full-node")]
     pub fn sign_send(
         &self,
         req: &SendRequest,
@@ -1022,18 +980,12 @@ impl FilamentWallet {
         Ok(SignedSend { txid, tx, bytes, spent_outpoints, input_atoms })
     }
 
-    #[cfg(not(feature = "full-node"))]
-    pub async fn submit_transaction(&self, req: &SendRequest, _current_height: u32) -> Result<SendResponse, String> {
-        Err("Wallet submission requires full-node feature".to_string())
-    }
-
     /// FA-13: Build and Schnorr-sign a send transaction from the caller-supplied UTXOs and key.
     ///
     /// Returns `(tx, witnesses)` ready for broadcast.  The caller is responsible for
     /// persisting/broadcasting the transaction; this method does NOT submit it.
     ///
     /// Signing uses `SchnorrSigner` (BIP-340 Schnorr, BLAKE3 sighash, chain-ID replay protection).
-    #[cfg(feature = "full-node")]
     pub fn build_signed_transaction(
         &self,
         req: &SendRequest,
@@ -1055,7 +1007,6 @@ impl FilamentWallet {
     /// [`Self::build_signed_transaction`] with the key itself (the wallet's held key).
     ///
     /// When `invoice_commitment` is set, attach `0x1002` before Schnorr signing.
-    #[cfg(feature = "full-node")]
     pub fn build_signed_transaction_with_key(
         &self,
         req: &SendRequest,
@@ -1068,7 +1019,6 @@ impl FilamentWallet {
     }
 
     /// [`Self::build_signed_transaction_with_key`] with an upper bound on `expiration_height` (SAM-12c).
-    #[cfg(feature = "full-node")]
     pub fn build_signed_transaction_with_key_capped(
         &self,
         req: &SendRequest,
@@ -1165,19 +1115,9 @@ impl FilamentWallet {
         Ok((tx, witnesses))
     }
 
-    #[cfg(not(feature = "full-node"))]
-    pub fn build_signed_transaction(
-        &self,
-        _req: &SendRequest,
-        _utxos: &[&UtxoEntry],
-        _secret_key_hex: &str,
-        _current_height: u32,
-    ) -> Result<((), Vec<()>), String> {
-        Err("Schnorr signing requires full-node feature".to_string())
-    }
 }
 
-#[cfg(all(test, feature = "full-node"))]
+#[cfg(test)]
 mod invoice_commitment_sign_tests {
     use super::*;
     use network_common::transaction::invoice_commitment::{
@@ -1397,7 +1337,7 @@ mod invoice_commitment_sign_tests {
     }
 }
 
-#[cfg(all(test, feature = "full-node"))]
+#[cfg(test)]
 mod portal_auth_tests {
     use super::*;
     use bitcoin::secp256k1::{Keypair, Message, Secp256k1, XOnlyPublicKey};
@@ -1449,7 +1389,7 @@ mod portal_auth_tests {
     }
 }
 
-#[cfg(all(test, feature = "full-node"))]
+#[cfg(test)]
 mod indexer_refresh_tests {
     use super::*;
     use axum::{extract::Query, routing::get, Json, Router};
@@ -1561,7 +1501,7 @@ mod indexer_refresh_tests {
     }
 }
 
-#[cfg(all(test, feature = "full-node"))]
+#[cfg(test)]
 mod endpoint_gate_tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};

@@ -150,8 +150,10 @@ pub struct PaymentRef {
 }
 
 impl PaymentRef {
+    /// Seen in a block. `height` and `output_idx` alone are only what the sender predicted (a hint);
+    /// the proof bytes are stored when an inclusion claims the leg, and never by a hint.
     pub fn is_included(&self) -> bool {
-        self.height.is_some() && self.output_idx.is_some()
+        self.height.is_some() && self.output_idx.is_some() && self.mmr_proof_bytes.is_some()
     }
 
     pub fn has_hints(&self) -> bool {
@@ -215,6 +217,10 @@ pub struct Invoice {
     /// a small slack). `None` (older invoices, tip unknown): no backfill. Not part of the wire codec.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_tip: Option<u32>,
+    /// `created_tip` for the other allowed shards of a multi-leg invoice (each shard has its own heights).
+    /// A shard missing here is left out of the backfill. Read through [`Self::created_tip_on`].
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub created_tips: std::collections::BTreeMap<u16, u32>,
     /// Multi-leg allowed shards (Wave C). Empty ⇒ legacy single `[shard_id]`.
     /// JSON / URI only — not part of the binary wire codec.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -366,6 +372,7 @@ impl Invoice {
             mmr_proof_bytes: None,
             assurance: None,
             created_tip: None,
+            created_tips: Default::default(),
             allowed_shards: Vec::new(),
             payment_refs: Vec::new(),
         })
@@ -397,6 +404,50 @@ impl Invoice {
             .sum()
     }
 
+    /// The Funded rule (Invoice Commitment Extension spec §5): the included legs cover the total and every
+    /// submitted leg is included. For a donation (total 0) any included leg covers it.
+    ///
+    /// A leg with no amount is not a submitted leg: it comes from a payer's `PaymentProof`, which names neither
+    /// shard nor amount and which anyone can send, so it must not hold the invoice back.
+    fn legs_cover_total(&self) -> bool {
+        self.payment_refs.iter().any(|r| r.is_included())
+            && self.payment_refs.iter().all(|r| r.is_included() || r.amount_atoms == 0)
+            && self.included_atoms() >= self.amount_atoms
+    }
+
+    /// The tip of `shard_id` when this invoice was created, when known.
+    pub fn created_tip_on(&self, shard_id: u16) -> Option<u32> {
+        self.created_tips.get(&shard_id).copied().or(self.created_tip.filter(|_| shard_id == self.shard_id))
+    }
+
+    /// Outpoints `(shard, height, output index)` already counted as payments of this invoice.
+    pub fn claimed_outpoints(&self) -> Vec<(u16, u32, u16)> {
+        if self.is_multi_leg() {
+            return self
+                .payment_refs
+                .iter()
+                .filter(|r| r.is_included())
+                .filter_map(|r| Some((r.shard_id, r.height?, r.output_idx?)))
+                .collect();
+        }
+        match (self.height_hint, self.idx_hint, &self.mmr_proof_bytes) {
+            (Some(h), Some(i), Some(_)) => vec![(self.shard_id, h, i)],
+            _ => Vec::new(),
+        }
+    }
+
+    /// Whether a multi-leg invoice takes a payment of `amount_atoms` on `shard_id`: it has none there yet, or the
+    /// total is not covered and this one is larger.
+    pub fn takes_leg(&self, shard_id: u16, amount_atoms: u64) -> bool {
+        self.is_multi_leg()
+            && self.rematch_eligible()
+            && (self.multi_needs_shard(shard_id)
+                || (self.state == InvoiceState::Partial
+                    && self.payment_refs.iter().any(|r| {
+                        r.shard_id == shard_id && r.is_included() && r.amount_atoms < amount_atoms
+                    })))
+    }
+
     /// Recompute aggregate multi-leg state from `payment_refs` (does not persist).
     pub fn recompute_multi_state(&mut self) {
         if !self.is_multi_leg() {
@@ -408,8 +459,7 @@ impl Invoice {
         ) {
             return;
         }
-        let included: Vec<&PaymentRef> = self.payment_refs.iter().filter(|r| r.is_included()).collect();
-        if included.is_empty() {
+        if !self.payment_refs.iter().any(|r| r.is_included()) {
             // Keep Open-class states; after a full reorg clear may land here.
             if matches!(
                 self.state,
@@ -419,14 +469,7 @@ impl Invoice {
             }
             return;
         }
-        let sum: u64 = included.iter().map(|r| r.amount_atoms).sum();
-        // Funded when sum covers the total (donation amount_atoms==0: any included leg funds).
-        let funded = if self.amount_atoms == 0 {
-            !included.is_empty()
-        } else {
-            sum >= self.amount_atoms
-        };
-        self.state = if funded {
+        self.state = if self.legs_cover_total() {
             InvoiceState::Funded
         } else {
             InvoiceState::Partial
@@ -473,6 +516,18 @@ impl Invoice {
                     | InvoiceState::PaymentSent
                     | InvoiceState::ReorgReverted
             )
+        }
+    }
+
+    /// Shards whose tip this invoice's confirmation waits on: the shard of a `Pending` single-shard
+    /// invoice, or of every included leg of a `Partial`/`Funded` multi-leg one.
+    pub fn confirming_shards(&self) -> Vec<u16> {
+        match self.state {
+            InvoiceState::Pending(_) => vec![self.shard_id],
+            InvoiceState::Partial | InvoiceState::Funded => {
+                self.payment_refs.iter().filter(|r| r.is_included()).map(|r| r.shard_id).collect()
+            }
+            _ => Vec::new(),
         }
     }
 
@@ -669,6 +724,7 @@ impl InvoiceStore {
             mmr_proof_bytes: None,
             assurance: None,
             created_tip: None,
+            created_tips: Default::default(),
             allowed_shards: if allowed.len() >= 2 { allowed } else { Vec::new() },
             payment_refs: Vec::new(),
         };
@@ -711,11 +767,16 @@ impl InvoiceStore {
                 .payment_refs
                 .iter()
                 .find(|r| r.txid == Some(txid))
+                // A hint that arrives after its payment was seen belongs to that leg.
+                .or_else(|| inv.payment_refs.iter().find(|r| {
+                    r.is_included() && (r.height, r.output_idx) == (Some(height_hint), Some(idx_hint))
+                }))
                 .map(|r| r.shard_id)
                 .or_else(|| {
-                    inv.effective_allowed_shards()
-                        .into_iter()
-                        .find(|s| inv.multi_needs_shard(*s))
+                    // The hint names no shard: take one that has no leg yet, else one not included yet.
+                    let shards = inv.effective_allowed_shards();
+                    let free = shards.iter().find(|s| !inv.payment_refs.iter().any(|r| r.shard_id == **s));
+                    free.or_else(|| shards.iter().find(|s| inv.multi_needs_shard(**s))).copied()
                 })
                 .unwrap_or(inv.shard_id);
             return self.apply_leg_hints(invoice_id, shard, 0, height_hint, idx_hint, txid);
@@ -764,8 +825,9 @@ impl InvoiceStore {
                 assurance: None,
             });
         }
-        // Top-level hints mirror the first/primary leg for URI/back-compat.
-        if inv.shard_id == shard_id || inv.height_hint.is_none() {
+        // Top-level hints mirror the first/primary leg for URI/back-compat. A late hint does not
+        // replace the outpoint of a leg already included.
+        if inv.multi_needs_shard(shard_id) && (inv.shard_id == shard_id || inv.height_hint.is_none()) {
             inv.height_hint = Some(height_hint);
             inv.idx_hint = Some(idx_hint);
             inv.txid = Some(txid);
@@ -798,7 +860,8 @@ impl InvoiceStore {
             if r.txid.is_none() {
                 r.txid = Some(txid);
             }
-            if amount_atoms > 0 {
+            // Once included, the leg holds the amount received, not the amount planned.
+            if amount_atoms > 0 && !r.is_included() {
                 r.amount_atoms = amount_atoms;
             }
         } else {
@@ -819,6 +882,8 @@ impl InvoiceStore {
         ) {
             inv.state = InvoiceState::PaymentSent;
         }
+        // A Funded invoice waits for the leg just submitted.
+        inv.recompute_multi_state();
         self.write(&inv)
     }
 
@@ -839,6 +904,17 @@ impl InvoiceStore {
     pub fn set_created_tip(&self, invoice_id: &[u8; 16], tip: u32) -> Result<(), InvoiceError> {
         let mut inv = self.load(invoice_id)?;
         inv.created_tip = Some(tip);
+        self.write(&inv)
+    }
+
+    /// Like [`Self::set_created_tip`], for one allowed shard.
+    pub fn set_created_tip_on(&self, invoice_id: &[u8; 16], shard_id: u16, tip: u32) -> Result<(), InvoiceError> {
+        let mut inv = self.load(invoice_id)?;
+        if shard_id == inv.shard_id {
+            inv.created_tip = Some(tip);
+        } else {
+            inv.created_tips.insert(shard_id, tip);
+        }
         self.write(&inv)
     }
 
@@ -912,19 +988,12 @@ impl InvoiceStore {
     /// own outpoint; otherwise the newest unhinted rematch-eligible invoice
     /// for `(shard_id, address)` claims the inclusion. `Pending` is never
     /// rematched on single-shard (NC-86 coinbase-reuse clobber).
+    ///
+    /// `amount_atoms` is what the output pays. A single-shard invoice is claimed only by a payment of at
+    /// least its amount: a smaller one would hold the invoice, so the real payment could not match it.
+    /// A multi-leg invoice takes one payment per shard, with the amount received; until it is funded, a
+    /// larger payment on the same shard replaces a smaller one, so a tiny payment cannot block a leg.
     pub fn on_watch_inclusion(
-        &self,
-        shard_id: u16,
-        height: u32,
-        output_idx: u16,
-        address: [u8; 32],
-        mmr_proof_bytes: Vec<u8>,
-    ) -> Result<Option<[u8; 16]>, InvoiceError> {
-        self.on_watch_inclusion_with_amount(shard_id, height, output_idx, address, 0, mmr_proof_bytes)
-    }
-
-    /// Like [`Self::on_watch_inclusion`], with optional `amount_atoms` for the multi-leg ref.
-    pub fn on_watch_inclusion_with_amount(
         &self,
         shard_id: u16,
         height: u32,
@@ -955,6 +1024,7 @@ impl InvoiceStore {
                 && inv.shard_id == shard_id
                 && inv.recipient == address
                 && inv.rematch_eligible()
+                && amount_atoms >= inv.amount_atoms
                 && inv.has_outpoint_hints()
                 && inv.height_hint == Some(height)
                 && inv.idx_hint == Some(output_idx)
@@ -976,11 +1046,36 @@ impl InvoiceStore {
                 && inv.shard_id == shard_id
                 && inv.recipient == address
                 && inv.rematch_eligible()
+                && amount_atoms >= inv.amount_atoms
                 && !inv.has_outpoint_hints()
         }) {
             return self.claim_inclusion(inv, height, output_idx, mmr_proof_bytes);
         }
+        // Multi: a larger payment replaces a smaller one on the same shard while the total is not covered.
+        if let Some(inv) = invoices.iter().find(|inv| {
+            inv.recipient == address && inv.takes_leg(shard_id, amount_atoms)
+        }) {
+            return self.claim_multi_inclusion(inv, shard_id, height, output_idx, amount_atoms, mmr_proof_bytes);
+        }
         Ok(None)
+    }
+
+    /// Claim a proved payment for one shard of a given multi-leg invoice (late-payment backfill). `None` when the
+    /// invoice no longer takes it, see [`Invoice::takes_leg`]; otherwise its state afterwards.
+    pub fn claim_leg(
+        &self,
+        invoice_id: &[u8; 16],
+        shard_id: u16,
+        height: u32,
+        output_idx: u16,
+        amount_atoms: u64,
+    ) -> Result<Option<InvoiceState>, InvoiceError> {
+        let inv = self.load(invoice_id)?;
+        if !inv.takes_leg(shard_id, amount_atoms) {
+            return Ok(None);
+        }
+        self.claim_multi_inclusion(&inv, shard_id, height, output_idx, amount_atoms, Vec::new())?;
+        Ok(Some(self.load(invoice_id)?.state))
     }
 
     fn claim_inclusion(
@@ -1010,27 +1105,21 @@ impl InvoiceStore {
         mmr_proof_bytes: Vec<u8>,
     ) -> Result<Option<[u8; 16]>, InvoiceError> {
         let mut updated = inv.clone();
-        let atoms = if amount_atoms > 0 {
-            amount_atoms
-        } else if let Some(r) = updated.payment_refs.iter().find(|r| r.shard_id == shard_id) {
-            r.amount_atoms
-        } else {
-            // Attribute remaining total across unpaid shards as a fallback.
-            let paid = updated.included_atoms();
-            updated.amount_atoms.saturating_sub(paid).max(1)
-        };
         if let Some(r) = updated.payment_refs.iter_mut().find(|r| r.shard_id == shard_id) {
+            // A txid that came with another outpoint (a wrong hint, or a replaced payment) is not this one's.
+            if r.height.is_some() && (r.height, r.output_idx) != (Some(height), Some(output_idx)) {
+                r.txid = None;
+            }
             r.height = Some(height);
             r.output_idx = Some(output_idx);
             r.mmr_proof_bytes = Some(mmr_proof_bytes);
             r.depth = 0;
-            if atoms > 0 {
-                r.amount_atoms = atoms;
-            }
+            r.assurance = None;
+            r.amount_atoms = amount_atoms;
         } else {
             updated.payment_refs.push(PaymentRef {
                 shard_id,
-                amount_atoms: atoms,
+                amount_atoms,
                 height: Some(height),
                 output_idx: Some(output_idx),
                 txid: None,
@@ -1068,6 +1157,7 @@ impl InvoiceStore {
             if inv.is_multi_leg() {
                 let Some(pos) = inv.payment_refs.iter().position(|r| {
                     r.shard_id == shard_id
+                        && r.is_included()
                         && r.height == Some(height)
                         && r.output_idx == Some(output_idx)
                 }) else {
@@ -1088,6 +1178,10 @@ impl InvoiceStore {
                     updated.mmr_proof_bytes = None;
                 }
                 if updated.payment_refs.iter().any(|r| r.is_included()) {
+                    // Confirmed no longer holds without this leg; recompute leaves Confirmed alone.
+                    if updated.state == InvoiceState::Confirmed {
+                        updated.state = InvoiceState::Funded;
+                    }
                     updated.recompute_multi_state();
                 } else {
                     updated.state = InvoiceState::ReorgReverted;
@@ -1168,12 +1262,7 @@ impl InvoiceStore {
                 let included_legs: Vec<_> = updated.payment_refs.iter().filter(|r| r.is_included()).collect();
                 let all_deep = !included_legs.is_empty()
                     && included_legs.iter().all(|r| u32::from(r.depth) >= min_depth);
-                // Require Funded semantics: sum covers total.
-                let funded = if updated.amount_atoms == 0 {
-                    !included_legs.is_empty()
-                } else {
-                    updated.included_atoms() >= updated.amount_atoms
-                };
+                let funded = updated.legs_cover_total();
                 // Gated path: every included leg must have been bind-checked (assurance stamped).
                 let legs_bound = allowed.map_or(true, |_| {
                     included_legs.iter().all(|r| r.assurance.is_some())
@@ -1447,6 +1536,7 @@ mod tests {
             mmr_proof_bytes: None,
             assurance: None,
             created_tip: None,
+            created_tips: Default::default(),
             allowed_shards: Vec::new(),
             payment_refs: Vec::new(),
         }
@@ -1680,14 +1770,14 @@ mod tests {
         let id2 = store.create(addr, 2, 0, "", 0, 2).unwrap();
 
         let claimed_unrelated = store
-            .on_watch_inclusion(0, 99, 0, addr, vec![9])
+            .on_watch_inclusion(0, 99, 0, addr, 100, vec![9])
             .unwrap();
         assert_eq!(claimed_unrelated, Some(id2));
         assert_eq!(store.load(&id1).unwrap().state, InvoiceState::PaymentSent);
         assert_eq!(store.load(&id2).unwrap().state, InvoiceState::Pending(0));
 
         let claimed_hinted = store
-            .on_watch_inclusion(0, 50, 1, addr, vec![8])
+            .on_watch_inclusion(0, 50, 1, addr, 100, vec![8])
             .unwrap();
         assert_eq!(claimed_hinted, Some(id1));
         assert_eq!(store.load(&id1).unwrap().state, InvoiceState::Pending(0));
@@ -1700,7 +1790,7 @@ mod tests {
         let addr = [0x15u8; 32];
         let id = store.create(addr, 1, 0, "", 0, 1).unwrap();
         let claimed = store
-            .on_watch_inclusion(0, 7, 3, addr, vec![1])
+            .on_watch_inclusion(0, 7, 3, addr, 100, vec![1])
             .unwrap();
         assert_eq!(claimed, Some(id));
         let inv = store.load(&id).unwrap();
@@ -1714,7 +1804,7 @@ mod tests {
         let (_d, store) = temp_store();
         let addr = [0x16u8; 32];
         let id = store.create(addr, 1, 0, "", 0, 1).unwrap();
-        store.on_watch_inclusion(0, 100, 0, addr, vec![1]).unwrap();
+        store.on_watch_inclusion(0, 100, 0, addr, 100, vec![1]).unwrap();
         store.mark_confirmed(&id, vec![1, 2, 3]).unwrap();
         let reverted = store.on_watch_revert(0, 100, 0).unwrap();
         assert_eq!(reverted, vec![id]);
@@ -1731,10 +1821,10 @@ mod tests {
         let (_d, store) = temp_store();
         let addr = [0x17u8; 32];
         let id = store.create(addr, 1, 0, "", 0, 1).unwrap();
-        store.on_watch_inclusion(0, 100, 0, addr, vec![1]).unwrap();
+        store.on_watch_inclusion(0, 100, 0, addr, 100, vec![1]).unwrap();
         store.on_watch_revert(0, 100, 0).unwrap();
         let rematched = store
-            .on_watch_inclusion(0, 200, 1, addr, vec![2])
+            .on_watch_inclusion(0, 200, 1, addr, 100, vec![2])
             .unwrap();
         assert_eq!(rematched, Some(id));
         let inv = store.load(&id).unwrap();
@@ -1758,14 +1848,14 @@ mod tests {
         assert!(targets.contains(&(addr, 1)));
 
         store
-            .on_watch_inclusion_with_amount(0, 10, 0, addr, 40, vec![1])
+            .on_watch_inclusion(0, 10, 0, addr, 40, vec![1])
             .unwrap();
         let inv = store.load(&id).unwrap();
         assert_eq!(inv.state, InvoiceState::Partial);
         assert_eq!(inv.included_atoms(), 40);
 
         store
-            .on_watch_inclusion_with_amount(1, 11, 0, addr, 60, vec![2])
+            .on_watch_inclusion(1, 11, 0, addr, 60, vec![2])
             .unwrap();
         let inv = store.load(&id).unwrap();
         assert_eq!(inv.state, InvoiceState::Funded);
@@ -1797,10 +1887,10 @@ mod tests {
             .apply_leg_hints(&id, 2, 30, 6, 0, [0xBBu8; 32])
             .unwrap();
         store
-            .on_watch_inclusion_with_amount(0, 5, 1, addr, 20, vec![1])
+            .on_watch_inclusion(0, 5, 1, addr, 20, vec![1])
             .unwrap();
         store
-            .on_watch_inclusion_with_amount(2, 6, 0, addr, 30, vec![2])
+            .on_watch_inclusion(2, 6, 0, addr, 30, vec![2])
             .unwrap();
         assert_eq!(store.load(&id).unwrap().state, InvoiceState::Funded);
 
@@ -1810,5 +1900,125 @@ mod tests {
         assert_eq!(inv.state, InvoiceState::Partial);
         assert_eq!(inv.included_atoms(), 20);
         assert!(inv.multi_needs_shard(2));
+    }
+
+    fn multi(store: &InvoiceStore, amount: u64) -> ([u8; 16], [u8; 32]) {
+        let addr = [0x31u8; 32];
+        (store.create_with_shards(addr, amount, 0, &[0, 1], "", 0, 1).unwrap(), addr)
+    }
+
+    #[test]
+    fn multi_leg_counts_the_amount_received() {
+        let (_d, store) = temp_store();
+        let (id, addr) = multi(&store, 1_000_000);
+        store.on_watch_inclusion(0, 100, 0, addr, 1, vec![1]).unwrap();
+        assert!(store.advance_pending_confirmations(0, 200, 6).unwrap().is_empty());
+        let inv = store.load(&id).unwrap();
+        assert_eq!((inv.state.clone(), inv.included_atoms()), (InvoiceState::Partial, 1));
+
+        // The real leg on that shard replaces the tiny one; the same or a smaller payment does not.
+        assert_eq!(store.on_watch_inclusion(0, 101, 2, addr, 600_000, vec![1]).unwrap(), Some(id));
+        assert_eq!(store.on_watch_inclusion(0, 102, 0, addr, 600_000, vec![1]).unwrap(), None);
+        assert_eq!(store.load(&id).unwrap().included_atoms(), 600_000);
+        store.on_watch_inclusion(1, 103, 0, addr, 400_000, vec![1]).unwrap();
+        let inv = store.load(&id).unwrap();
+        assert_eq!((inv.state.clone(), inv.included_atoms()), (InvoiceState::Funded, 1_000_000));
+        assert_eq!(inv.confirming_shards(), vec![0, 1]);
+        // Funded: nothing replaces a leg any more.
+        assert_eq!(store.on_watch_inclusion(0, 104, 0, addr, 900_000, vec![1]).unwrap(), None);
+    }
+
+    #[test]
+    fn multi_leg_hint_is_not_an_inclusion() {
+        let (_d, store) = temp_store();
+        let (id, addr) = multi(&store, 100);
+        store.apply_hints(&id, 50, 0, [0xAA; 32]).unwrap();
+        store.apply_hints(&id, 50, 0, [0xBB; 32]).unwrap();
+        let inv = store.load(&id).unwrap();
+        assert_eq!(inv.state, InvoiceState::PaymentSent);
+        assert_eq!(inv.payment_refs.len(), 2, "each hint gets its own leg");
+        assert!(inv.confirming_shards().is_empty());
+        assert!(store.on_watch_revert(0, 50, 0).unwrap().is_empty());
+
+        // Both payments land elsewhere than predicted and are still matched.
+        store.on_watch_inclusion(0, 53, 2, addr, 60, vec![1]).unwrap();
+        store.on_watch_inclusion(1, 54, 1, addr, 40, vec![1]).unwrap();
+        assert_eq!(store.load(&id).unwrap().state, InvoiceState::Funded);
+        // A late hint changes nothing.
+        store.apply_hints(&id, 9, 9, [0xCC; 32]).unwrap();
+        let inv = store.load(&id).unwrap();
+        assert_eq!((inv.state.clone(), inv.height_hint), (InvoiceState::Funded, Some(53)));
+        store.advance_pending_confirmations(0, 80, 6).unwrap();
+        assert_eq!(store.advance_pending_confirmations(1, 80, 6).unwrap(), vec![id]);
+
+        // A donation invoice is not confirmed by a hint alone.
+        let d = store.create_with_shards([0x32; 32], 0, 0, &[0, 1], "", 0, 2).unwrap();
+        store.apply_hints(&d, 1, 0, [0xDD; 32]).unwrap();
+        assert!(store.advance_pending_confirmations(0, 500, 6).unwrap().is_empty());
+        assert_eq!(store.load(&d).unwrap().state, InvoiceState::PaymentSent);
+    }
+
+    #[test]
+    fn multi_leg_confirmed_reopens_when_a_leg_is_reverted_and_confirms_again() {
+        let (_d, store) = temp_store();
+        let (id, addr) = multi(&store, 100);
+        store.on_watch_inclusion(0, 10, 0, addr, 40, vec![1]).unwrap();
+        store.on_watch_inclusion(1, 11, 0, addr, 60, vec![1]).unwrap();
+        store.advance_pending_confirmations(0, 30, 6).unwrap();
+        assert_eq!(store.advance_pending_confirmations(1, 30, 6).unwrap(), vec![id]);
+        assert_eq!(store.on_watch_revert(1, 11, 0).unwrap(), vec![id]);
+        let inv = store.load(&id).unwrap();
+        assert_eq!((inv.state.clone(), inv.included_atoms()), (InvoiceState::Partial, 40));
+        store.on_watch_inclusion(1, 31, 0, addr, 60, vec![1]).unwrap();
+        assert_eq!(store.advance_pending_confirmations(1, 40, 6).unwrap(), vec![id]);
+    }
+
+    #[test]
+    fn multi_leg_is_funded_only_when_every_submitted_leg_is_included() {
+        let (_d, store) = temp_store();
+        let (id, addr) = multi(&store, 100);
+        store.record_leg_submission(&id, 0, 100, [1; 32]).unwrap();
+        store.record_leg_submission(&id, 1, 50, [2; 32]).unwrap();
+        // The first leg covers the total, but the second one was submitted too.
+        store.on_watch_inclusion(0, 10, 0, addr, 100, vec![1]).unwrap();
+        assert!(store.advance_pending_confirmations(0, 50, 6).unwrap().is_empty());
+        assert_eq!(store.load(&id).unwrap().state, InvoiceState::Partial);
+        store.on_watch_inclusion(1, 60, 0, addr, 50, vec![1]).unwrap();
+        assert_eq!(store.load(&id).unwrap().state, InvoiceState::Funded);
+        assert_eq!(store.advance_pending_confirmations(1, 70, 6).unwrap(), vec![id]);
+
+        // A leg submitted after the invoice was funded is waited for as well.
+        let addr2 = [0x34u8; 32];
+        let id2 = store.create_with_shards(addr2, 100, 0, &[0, 1], "", 0, 2).unwrap();
+        store.on_watch_inclusion(0, 10, 0, addr2, 100, vec![1]).unwrap();
+        assert_eq!(store.load(&id2).unwrap().state, InvoiceState::Funded);
+        store.record_leg_submission(&id2, 1, 50, [3; 32]).unwrap();
+        assert_eq!(store.load(&id2).unwrap().state, InvoiceState::Partial);
+    }
+
+    #[test]
+    fn a_payment_proof_without_a_shard_never_holds_a_paid_invoice_back() {
+        let (_d, store) = temp_store();
+        let (id, addr) = multi(&store, 100);
+        // The hint is filed under shard 0; the whole payment arrives on shard 1.
+        store.apply_hints(&id, 9, 0, [0xAA; 32]).unwrap();
+        store.on_watch_inclusion(1, 12, 0, addr, 100, vec![1]).unwrap();
+        assert_eq!(store.load(&id).unwrap().state, InvoiceState::Funded);
+        // A hint for the payment already seen adds no leg.
+        let before = store.load(&id).unwrap().payment_refs.len();
+        store.apply_hints(&id, 12, 0, [0xBB; 32]).unwrap();
+        assert_eq!(store.load(&id).unwrap().payment_refs.len(), before);
+        assert_eq!(store.advance_pending_confirmations(1, 30, 6).unwrap(), vec![id]);
+    }
+
+    #[test]
+    fn single_shard_underpayment_does_not_claim_the_invoice() {
+        let (_d, store) = temp_store();
+        let addr = [0x33u8; 32];
+        let id = store.create(addr, 1_000, 0, "", 0, 1).unwrap();
+        assert_eq!(store.on_watch_inclusion(0, 10, 0, addr, 999, vec![1]).unwrap(), None);
+        assert_eq!(store.load(&id).unwrap().state, InvoiceState::Created);
+        assert_eq!(store.on_watch_inclusion(0, 11, 0, addr, 1_000, vec![1]).unwrap(), Some(id));
+        assert_eq!(store.load(&id).unwrap().state, InvoiceState::Pending(0));
     }
 }

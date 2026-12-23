@@ -72,18 +72,11 @@ pub fn open_store(data_dir: &str) -> Result<EscrowStore> {
 /// or checks one against H must go through `beacon_tip_height`, never `get_beacon_state()`.
 /// Found live Nov 29, 2026 (F-TIP-1): a beacon send under `--thin-sync` got expiry 144 and
 /// was refused with `TransactionExpired`.
-#[cfg(feature = "full-node")]
 pub async fn verified_beacon_tip(client: &MultiChainClient) -> Option<u32> {
     if client.thin_beacon_slot().is_none() && client.get_beacon_state().await.is_err() {
         return None;
     }
     Some(client.beacon_tip_height().await)
-}
-
-/// Verified beacon tip height (no thin sync in this build: the light client's own tip).
-#[cfg(not(feature = "full-node"))]
-pub async fn verified_beacon_tip(client: &MultiChainClient) -> Option<u32> {
-    client.get_beacon_state().await.ok().map(|st| st.tip.height())
 }
 
 /// Verified tip height of the escrow's chain (`None` = beacon), from the light client.
@@ -96,15 +89,8 @@ pub async fn local_tip(client: &MultiChainClient, shard_id: Option<u16>) -> Opti
             }
             // Thin sync keeps a followed shard in its own slot, not in the shard map: use its verified
             // height, otherwise a thin-sync Filament can never send or open an escrow (devnet run, Nov 13).
-            #[cfg(feature = "full-node")]
-            {
-                use crate::mmr_client::thin_chain::ThinState;
-                return client.thin_shard(s).and_then(|t| t.slot.state().and_then(|st| st.height()));
-            }
-            #[cfg(not(feature = "full-node"))]
-            {
-                None
-            }
+            use crate::mmr_client::thin_chain::ThinState;
+            return client.thin_shard(s).and_then(|t| t.slot.state().and_then(|st| st.height()));
         }
     }
 }
@@ -611,20 +597,12 @@ pub fn persist_resolved_provenance(
 
 /// Newest trusted beacon governance epoch from thin sync (0 if not ready).
 pub fn trusted_beacon_epoch(client: &MultiChainClient) -> u32 {
-    #[cfg(feature = "full-node")]
-    {
-        use crate::mmr_client::thin_chain::ThinState;
-        use crate::mmr_client::thin_epoch::newest_trusted_epoch;
-        client
-            .thin_beacon_slot()
-            .and_then(|s| s.state().map(|st| newest_trusted_epoch(st, client.epoch_length())))
-            .unwrap_or(0)
-    }
-    #[cfg(not(feature = "full-node"))]
-    {
-        let _ = client;
-        0
-    }
+    use crate::mmr_client::thin_chain::ThinState;
+    use crate::mmr_client::thin_epoch::newest_trusted_epoch;
+    client
+        .thin_beacon_slot()
+        .and_then(|s| s.state().map(|st| newest_trusted_epoch(st, client.epoch_length())))
+        .unwrap_or(0)
 }
 
 /// Resolve the provider's x-only key: SAM slot proof when `slot_id` is set, else a pasted hex key.
@@ -638,72 +616,62 @@ pub async fn resolve_provider_pk(
 ) -> Result<ResolvedProvider> {
     let pasted = provider_pk_hex.trim();
     if let Some(slot) = slot_id {
-        #[cfg(feature = "full-node")]
-        {
-            use crate::mmr_client::thin_chain::ThinState;
-            use crate::mmr_client::thin_sam::resolve_provider_slot;
-            let beacon = client
-                .thin_beacon_slot()
-                .and_then(|s| s.state().cloned())
-                .ok_or_else(|| {
-                    EscrowApiError::Unavailable(
-                        "thin beacon sync is required to resolve a SAM slot — wait for sync or paste the provider key"
-                            .into(),
-                    )
-                })?;
-            let anchor = client.thin_bitcoin_anchor().ok_or_else(|| {
+        use crate::mmr_client::thin_chain::ThinState;
+        use crate::mmr_client::thin_sam::resolve_provider_slot;
+        let beacon = client
+            .thin_beacon_slot()
+            .and_then(|s| s.state().cloned())
+            .ok_or_else(|| {
                 EscrowApiError::Unavailable(
-                    "thin sync has not recorded the genesis bitcoin anchor yet".into(),
+                    "thin beacon sync is required to resolve a SAM slot — wait for sync or paste the provider key"
+                        .into(),
                 )
             })?;
-            let urls = wallet.keystone_endpoints();
-            if urls.is_empty() {
-                return Err(EscrowApiError::Unavailable(
-                    "no Keystone endpoints configured — cannot fetch a SAM slot proof".into(),
-                ));
-            }
-            let resolved = resolve_provider_slot(
-                wallet.http_client(),
-                urls,
-                &beacon,
-                anchor,
-                client.epoch_length(),
-                slot,
+        let anchor = client.thin_bitcoin_anchor().ok_or_else(|| {
+            EscrowApiError::Unavailable(
+                "thin sync has not recorded the genesis bitcoin anchor yet".into(),
             )
-            .await
-            .map_err(EscrowApiError::BadRequest)?;
-            if !pasted.is_empty() {
-                let pasted_pk = hex32(pasted, "provider_pk_hex")?;
-                if pasted_pk != resolved.proof.address {
-                    return Err(EscrowApiError::BadRequest(format!(
-                        "pasted provider key does not match SAM slot {slot}'s proven address"
-                    )));
-                }
-            }
-            let (endpoint, meta_label, terms_hash, schemes) = match resolved.meta {
-                Some(m) => {
-                    let label = if m.label.is_empty() { None } else { Some(m.label) };
-                    (Some(m.endpoint), label, Some(m.terms_hash), m.schemes)
-                }
-                None => (None, None, None, Vec::new()),
-            };
-            return Ok(ResolvedProvider {
-                provider_pk: resolved.proof.address,
-                slot_id: Some(slot),
-                meta_hash: resolved.proof.meta_hash,
-                endpoint,
-                meta_label,
-                terms_hash,
-                schemes,
-            });
-        }
-        #[cfg(not(feature = "full-node"))]
-        {
-            let _ = (wallet, client, slot);
+        })?;
+        let urls = wallet.keystone_endpoints();
+        if urls.is_empty() {
             return Err(EscrowApiError::Unavailable(
-                "SAM slot resolution needs the full-node / thin-sync build".into(),
+                "no Keystone endpoints configured — cannot fetch a SAM slot proof".into(),
             ));
         }
+        let resolved = resolve_provider_slot(
+            wallet.http_client(),
+            urls,
+            &beacon,
+            anchor,
+            client.epoch_length(),
+            slot,
+        )
+        .await
+        .map_err(EscrowApiError::BadRequest)?;
+        if !pasted.is_empty() {
+            let pasted_pk = hex32(pasted, "provider_pk_hex")?;
+            if pasted_pk != resolved.proof.address {
+                return Err(EscrowApiError::BadRequest(format!(
+                    "pasted provider key does not match SAM slot {slot}'s proven address"
+                )));
+            }
+        }
+        let (endpoint, meta_label, terms_hash, schemes) = match resolved.meta {
+            Some(m) => {
+                let label = if m.label.is_empty() { None } else { Some(m.label) };
+                (Some(m.endpoint), label, Some(m.terms_hash), m.schemes)
+            }
+            None => (None, None, None, Vec::new()),
+        };
+        return Ok(ResolvedProvider {
+            provider_pk: resolved.proof.address,
+            slot_id: Some(slot),
+            meta_hash: resolved.proof.meta_hash,
+            endpoint,
+            meta_label,
+            terms_hash,
+            schemes,
+        });
     }
     if pasted.is_empty() {
         return Err(EscrowApiError::BadRequest(

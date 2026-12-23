@@ -42,14 +42,16 @@
 //!
 //! | Feature    | What it enables |
 //! |------------|-----------------|
-//! | `full-node` | axum HTTP server (`filament_server`) + Schnorr signing (`filament_wallet`) |
-//! | `server`   | alias for `full-node` |
+//! | none       | the whole light client: thin sync, proofs, wallet and signing, escrow, IPP, SAM |
+//! | `server`   | the HTTP server (`filament_server`) and the `filament` binary |
+//! | `p2p`      | the Path-2 P2P transport, the only part that needs node-side crates |
+//! | `full-node` | `server` + `p2p` |
 //!
 //! ## Usage
 //!
 //! ```toml
 //! [dependencies]
-//! filament = { path = "../../crates/filament", features = ["full-node"] }
+//! filament = { path = "../../crates/filament" }
 //! ```
 
 // ── Peer discovery (PD-1..PD-4) — native modules in this crate ───────────────
@@ -66,7 +68,7 @@ pub use peer_discovery::{
     PeerDiscovery,
 };
 pub use dns_seeds::{DEFAULT_DNS_SEED_PORT, parse_port_from_txt, port_from_txt_strings};
-#[cfg(feature = "full-node")]
+#[cfg(feature = "server")]
 pub use dns_seeds::{refresh_dns_seeds_into_cache, resolve_dns_seed};
 
 // ── Gap 8 Phase 2 — physically extracted module trees ────────────────────────
@@ -95,9 +97,9 @@ pub use mmr_client::filament_wallet::{
     MIN_FEE_PER_4_BYTES,
 };
 
-// ── Server / config (filament_server.rs itself is fully full-node-gated) ─────
+// ── Server / config (filament_server.rs needs the `server` feature) ─────
 
-#[cfg(feature = "full-node")]
+#[cfg(feature = "server")]
 pub use mmr_client::filament_server::{
     apply_startup_peer_discovery,
     load_config_from_disk,
@@ -171,13 +173,11 @@ pub use mmr_client::contact_store::{
     ContactError,
 };
 
-#[cfg(feature = "full-node")]
 pub use mmr_client::merchant_inbox::{
     MerchantDeliveryRecord, MerchantInboxError, MerchantInboxRow, MerchantInboxStore,
     MerchantLocalStatus,
 };
 
-#[cfg(feature = "full-node")]
 pub use mmr_client::merchant_agreements::{
     MerchantAgreement, MerchantAgreementError, MerchantAgreementStore, MerchantAgreementUpsert,
     MerchantSettlement,

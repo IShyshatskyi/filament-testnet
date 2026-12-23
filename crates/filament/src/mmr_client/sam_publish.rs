@@ -290,7 +290,6 @@ impl FilamentWallet {
     ///
     /// The wallet's hot key must be the slot's **owner** (SAR-8); the ledger refuses otherwise.
     /// Change returns to the wallet address. Nothing is submitted.
-    #[cfg(feature = "full-node")]
     pub fn sign_sam_set_meta(
         &self,
         req: &SamSetMetaRequest,
@@ -313,7 +312,6 @@ impl FilamentWallet {
 
     /// Build and Schnorr-sign a beacon `Reassess`: restate the slot's value and optionally point it
     /// at a new address. The wallet's hot key must be the slot's owner (SAR-8). Nothing is submitted.
-    #[cfg(feature = "full-node")]
     pub fn sign_sam_reassess(
         &self,
         req: &SamReassessRequest,
@@ -344,7 +342,6 @@ impl FilamentWallet {
     /// via [`crate::mmr_client::thin_sam::resolve_release_refund`] first — this signer only checks
     /// `refund > 0`. The refund enters the transaction's value and returns to the wallet with the
     /// change. Nothing is submitted.
-    #[cfg(feature = "full-node")]
     pub fn sign_sam_release(
         &self,
         req: &SamReleaseRequest,
@@ -373,7 +370,6 @@ impl FilamentWallet {
     /// Sign a beacon transaction that carries one owner-only `SamOp` (`SetMeta`, `Reassess`,
     /// `Release`). Every input pays this wallet, so the owner input of SAR-8 is present; one change
     /// output returns `inputs + refund − fee` to the wallet.
-    #[cfg(feature = "full-node")]
     fn sign_owner_op(
         &self,
         op: &SamOp,
@@ -478,7 +474,6 @@ impl FilamentWallet {
     /// The wallet's hot key becomes the slot **owner**. `address_hex` may point elsewhere;
     /// when empty it defaults to this wallet. The deposit leaves the transaction's value
     /// (`inputs = outputs + fee + deposit`). Nothing is submitted.
-    #[cfg(feature = "full-node")]
     pub fn sign_sam_rent(
         &self,
         req: &SamRentRequest,
@@ -628,7 +623,7 @@ impl FilamentWallet {
 }
 
 /// Helper for unit tests: one confirmed beacon coin.
-#[cfg(all(test, feature = "full-node"))]
+#[cfg(test)]
 pub fn test_beacon_utxo(height: u32, coins: f64) -> UtxoEntry {
     UtxoEntry {
         height,
@@ -641,7 +636,7 @@ pub fn test_beacon_utxo(height: u32, coins: f64) -> UtxoEntry {
     }
 }
 
-#[cfg(all(test, feature = "full-node"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use network_common::transaction::{find_sam_op, SamOp};

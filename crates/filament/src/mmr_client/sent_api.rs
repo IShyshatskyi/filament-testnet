@@ -37,12 +37,7 @@ const REPLACE_WARNING: &str = "Only one of the two can ever be included. A node 
 will refuse the replacement (a node keeps the first spend), so send it to a different node, or wait until the \
 original is dropped.";
 
-pub fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
+pub use crate::mmr_client::sent_txs::now_ms;
 
 pub fn sent_routes() -> Router<FilamentAppState> {
     Router::new()

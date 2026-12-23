@@ -39,7 +39,7 @@ pub fn port_from_txt_strings(records: &[String]) -> Option<u16> {
     None
 }
 
-#[cfg(feature = "full-node")]
+#[cfg(feature = "server")]
 fn collect_txt_strings(response: &hickory_resolver::lookup::TxtLookup) -> Vec<String> {
     let mut records = Vec::new();
     for txt in response.iter() {
@@ -62,7 +62,7 @@ fn collect_txt_strings(response: &hickory_resolver::lookup::TxtLookup) -> Vec<St
     records
 }
 
-#[cfg(feature = "full-node")]
+#[cfg(feature = "server")]
 async fn dns_seed_port(
     resolver: &hickory_resolver::TokioAsyncResolver,
     hostname: &str,
@@ -75,7 +75,7 @@ async fn dns_seed_port(
     }
 }
 
-#[cfg(feature = "full-node")]
+#[cfg(feature = "server")]
 /// Resolve a DNS seed hostname to live `(host, port)` peers.
 pub async fn resolve_dns_seed(
     seed: &str,
@@ -110,7 +110,7 @@ pub async fn resolve_dns_seed(
     Ok(peers)
 }
 
-#[cfg(feature = "full-node")]
+#[cfg(feature = "server")]
 /// Resolve every configured DNS seed and write results into `PeerCache`.
 /// Returns the number of `(host, port)` entries written.
 pub async fn refresh_dns_seeds_into_cache(

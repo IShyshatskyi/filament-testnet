@@ -413,7 +413,7 @@ impl AccountBook {
     }
 }
 
-#[cfg(all(test, feature = "full-node"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 

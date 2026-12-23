@@ -37,6 +37,7 @@ async fn main() {
         shard_heights: vec![],
         nonce: rand::random(),
         listen_addr: "127.0.0.1:0".parse().unwrap(),
+        subscription_mask: [0u8; 512],
     };
     let mut protocol = ShishaProtocol::new(network.clone());
     if let Some(g) = genesis {

@@ -39,16 +39,8 @@ crates/filament-types/src/sam_provider_meta.rs
 crates/filament-types/src/invoice_commitment.rs
 scripts/filament_sync_exclude.txt
 
-# ── p2p-port ──────────────────────────────────────────────────────────────────
-crates/filament-p2p/Cargo.toml
-crates/filament-p2p/src/lib.rs
-crates/filament-p2p/src/framing.rs
-crates/filament-p2p/src/messages.rs
-crates/filament-p2p/src/tip_identity.rs
-crates/filament-p2p/src/pow_validator.rs
-crates/filament-p2p/src/peer_manager.rs
-crates/filament-p2p/tests/loopback.rs
-crates/filament-p2p/examples/handshake_probe.rs
+# ── filament-sync: P2P client ──────────────────────────────────────────────────
+crates/filament-p2p/
 scripts/p2p_handshake_probe.sh
 
 # ── Public meta ───────────────────────────────────────────────────────────────
@@ -59,7 +51,6 @@ README.md
 DISCLAIMER.md
 scripts/public_allowlist.txt
 scripts/public_denylist.txt
-scripts/filament_sync_keep_public.txt
 scripts/check_public_boundary.sh
 scripts/sync_filament_public.sh
 .github/workflows/public-boundary.yml

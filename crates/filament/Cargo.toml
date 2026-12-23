@@ -5,24 +5,25 @@ edition = "2021"
 description = "Filament — HCRN MMR light-client library"
 
 # ── Features ──────────────────────────────────────────────────────────────────
-# `full-node` / `server` — axum HTTP server (filament_server.rs, port 7380) +
-# Schnorr signing (filament_wallet.rs) + Path-2 P2P. Prefer `server` in public
-# docs; `full-node` remains for monolith feature-name parity.
+# none        — the whole light client: thin sync, proofs, wallet and signing, escrow, IPP, SAM, invoices.
+# `server`    — plus the axum HTTP server (filament_server.rs, port 7380), the P2P client and the `filament` binary.
+# `full-node` — the same as `server`; the name build scripts use. No node-side crate is linked by either.
+# Client code belongs in the first group: gate a module only when it needs an optional dependency.
 [features]
 default   = []
-full-node = [
+server    = [
     "dep:axum",
     "dep:tower-http",
     "dep:hickory-resolver",
-    "dep:p2p_proto",
     "dep:env_logger",
+    "dep:filament-p2p",
 ]
-server    = ["full-node"]
+full-node = ["server"]
 
 [[bin]]
 name              = "filament"
 path              = "src/bin/filament.rs"
-required-features = ["full-node"]
+required-features = ["server"]
 
 # ── Dependencies ───────────────────────────────────────────────────────────────
 # This crate has NO dependency on `shisha-core` — the physical move
@@ -58,17 +59,19 @@ sha2         = "0.10"
 tokio        = { version = "1", features = ["full"] }
 toml         = "0.8"
 
-# Optional, gated by `full-node`/`server`
+# Optional, gated by `server`
 axum             = { version = "0.8", optional = true }
 tower-http       = { version = "0.6", features = ["cors", "fs"], optional = true }
 hickory-resolver = { version = "0.24", optional = true, default-features = false, features = ["tokio-runtime", "system-config"] }
 env_logger       = { version = "0.11", optional = true }
-# Path-2 P2P inbound (WatchAddress / TxInclusionNotif) — PeerManager dialer
-p2p_proto        = { package = "filament-p2p", path = "../filament-p2p", optional = true }
+# Path-2 P2P (WatchAddress / TxInclusionNotif)
+filament-p2p     = { path = "../filament-p2p", optional = true }
 
 # Unix advisory flock for InvoiceStore::create TOCTOU guard (Path-2 item 12).
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [dev-dependencies]
+# Fake Keystones in the tests of modules that are built without `server`.
+axum     = "0.8"
 tempfile = "3.8"
