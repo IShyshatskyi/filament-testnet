@@ -163,8 +163,7 @@ Against two Keystones that run the stock preset, using the HTTP port each operat
   --network testnet2 \
   --keystone 'http://KEYSTONE_A:PORT' \
   --keystone-extra 'http://KEYSTONE_B:PORT' \
-  --thin-sync \
-  --disable-p2p
+  --thin-sync
 ```
 
 Filament polls each Keystone on the port in its URL, where Keystone serves the light-client API.
@@ -194,8 +193,7 @@ curl -s http://KEYSTONE_A:PORT/health
   --keystone 'http://KEYSTONE_A:PORT' \
   --keystone-extra 'http://KEYSTONE_B:PORT' \
   --keystone-summary-port PORT \
-  --thin-sync \
-  --disable-p2p
+  --thin-sync
 ```
 
 A wrong or missing genesis file shows as `Invalid chain summary proof`, or as a sync that stays at
@@ -225,9 +223,9 @@ Notes:
   call it is in [docs/reference.md](docs/reference.md), section 7. **Builds from before this check answered any
   website, so rebuild before running with a signing key.** Keep a Keystone's wallet port off the public
   internet.
-* Path-2 P2P (push notifications of payments) is on unless you pass `--disable-p2p`. The Keystone's
-  node P2P port is usually 18334 (`--keystone-p2p-port`). Check a node with
-  `./scripts/p2p_handshake_probe.sh HOST:18334 testnet2`.
+* P2P (payment notifications and wallet-to-wallet relay) is on unless you pass `--disable-p2p`. Add that flag
+  only when the handshake is refused. The Keystone's node P2P port is usually 18334
+  (`--keystone-p2p-port`). Check a node with `./scripts/p2p_handshake_probe.sh HOST:18334 testnet2`.
 * The test-network hub signs you in with your Filament address. The local API lets the hub's origin call
   `GET /wallet/address` and `POST /wallet/sign-message` only; everything else stays closed to it. The hub is
   `https://portal.hcrn.net`. Builds up to `testnet-2026-12-04` still expect the hub's old address: start them with
