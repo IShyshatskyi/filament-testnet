@@ -341,10 +341,22 @@ impl ThinBeaconState {
                 hex::encode(bitcoin_anchor_hash),
             )));
         }
-        if first > proof.start {
-            return Err(bad("headers do not cover the proof range"));
+        // Every header is kept and later trusted, so each one must be proved to be in this chain. Range
+        // proofs leave genesis out: a session from height 0 is replayed from the anchor instead.
+        if first == 0 {
+            let mut replay = Self::new(bitcoin_anchor_hash, initial_target, genesis_asserted_s_bits).with_schedule(schedule);
+            for h in &headers {
+                replay.apply_header(h)?;
+            }
+            if replay.root != proof.root {
+                return Err(bad("the replayed headers do not end at the proof root"));
+            }
+            return Ok(replay);
         }
-        for h in headers.iter().filter(|h| h.height >= proof.start.max(1)) {
+        if first != proof.start {
+            return Err(bad("the proof does not cover exactly the headers sent"));
+        }
+        for h in &headers {
             st.check_pow(h)?;
             let idx = (h.height - proof.start) as usize;
             let leaf = WeightedHash::from_leaf_rbits(&h.pow_hash(), h.bits);

@@ -369,8 +369,8 @@ impl ThinShardState {
 
     /// Build the state from a session response. A session that starts at height 0 is replayed
     /// from the anchor, block by block. Otherwise the range proof's peaks must bag to its root and
-    /// chain back to the anchor, and every record's PoW-valid leaf must equal the proof's leaf at
-    /// that index. The records must link (`next.prev_mmr_root == this.current_mmr_root`) and the
+    /// chain back to the anchor, it must start at the first record, and every record's PoW-valid leaf
+    /// must equal the proof's leaf at that index. The records must link (`next.prev_mmr_root == this.current_mmr_root`) and the
     /// last one must end at the proof root: `current_mmr_root` is not part of a block's hash, so
     /// the links are what pin it. The weight comes from the proven peaks, not from the wire.
     pub fn from_session(
@@ -412,10 +412,11 @@ impl ThinShardState {
         if !proof.verify_with_anchor(<[u8; 32]>::from(anchor.root)) {
             return Err(bad("range proof does not verify against the anchor"));
         }
-        if first > proof.start {
-            return Err(bad("blocks do not cover the proof range"));
+        // Every record is kept and later trusted (`leaf_at`), so the proof must cover every one of them.
+        if first != proof.start {
+            return Err(bad("the proof does not cover exactly the blocks sent"));
         }
-        for b in blocks.iter().filter(|b| b.height >= proof.start) {
+        for b in &blocks {
             let hash = st.check_work(b)?;
             let idx = (b.height - proof.start) as usize;
             let leaf = WeightedHash::from_leaf_rbits(&hash, b.difficulty);

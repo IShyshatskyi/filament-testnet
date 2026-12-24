@@ -1,11 +1,11 @@
 //! Filament outbound ShishaNet client — dials Keystones, receives Path-2 notifs.
 //!
 //! Full nodes push `TxInclusionNotif` / `TxSpentNotif` / `TxRevertNotif` over
-//! P2P to light-client peers. Until this module, Filament had no PeerManager,
-//! so those messages never arrived (HTTP `/light/notifications` poll was the
-//! only Path-2 path). This dials configured P2P peers, installs a notif
-//! handler that forwards into [`MultiChainClient`], and sends `WatchAddress`
-//! over the same connections.
+//! P2P to light-client peers, and a `newblock` tip header after apply. The
+//! payment notices go into [`MultiChainClient`]. A tip header is handed to the
+//! wake installed by the server: it can start the HTTP sync round, and it does
+//! not itself become the verified tip. This dials configured P2P peers and
+//! sends `WatchAddress` over the same connections.
 //!
 //! Dial sources (deduped):
 //! 1. Explicit `manual_peers` / `shishanet://` / `--manual-peer` (ShishaNet ports)
@@ -14,7 +14,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{SocketAddr, ToSocketAddrs};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
 
 use filament_p2p::{
@@ -64,12 +64,54 @@ pub struct FilamentP2p {
     shutdown_tx: watch::Sender<()>,
     /// Dial targets kept connected: a target that drops is dialed again with backoff.
     targets: Arc<Mutex<Vec<SocketAddr>>>,
+    /// Set by the server after startup. A pushed tip header is passed here.
+    tip_wake: Arc<StdRwLock<Option<TipWakeFn>>>,
+}
+
+type TipWakeFn = Arc<dyn Fn(u8, u16, Vec<u8>) + Send + Sync>;
+
+/// Whether a pushed tip header should start an HTTP sync round.
+///
+/// `tip_height` is the verified tip, or `None` before the first verified state.
+/// `tip_parent` is that tip header's `prev_mmr_root` when Filament still holds it.
+/// A header at the verified height whose parent matches is the tip already held.
+pub fn tip_push_needs_round(
+    tip_height: Option<u32>,
+    tip_parent: Option<[u8; 32]>,
+    announced_height: u32,
+    announced_parent: [u8; 32],
+) -> bool {
+    let Some(tip_height) = tip_height else { return true };
+    if announced_height != tip_height {
+        return true;
+    }
+    tip_parent != Some(announced_parent)
+}
+
+/// Height and `prev_mmr_root` of a packed tip header. `None` when the length is wrong.
+pub fn announced_tip(chain_type: u8, header: &[u8]) -> Option<(u32, [u8; 32])> {
+    let (height_at, prev_at, want) = match chain_type {
+        0x00 => (48usize, 4usize, 150usize),
+        0x01 => (0usize, 8usize, 136usize),
+        _ => return None,
+    };
+    if header.len() != want {
+        return None;
+    }
+    let height = u32::from_le_bytes(header[height_at..height_at + 4].try_into().ok()?);
+    let prev = header[prev_at..prev_at + 32].try_into().ok()?;
+    Some((height, prev))
 }
 
 impl FilamentP2p {
     /// Signal the PeerManager event loop to exit (best-effort).
     pub fn shutdown(&self) {
         let _ = self.shutdown_tx.send(());
+    }
+
+    /// Install the handler that receives a well-formed pushed tip header.
+    pub fn set_tip_wake(&self, wake: TipWakeFn) {
+        *self.tip_wake.write().expect("tip wake lock") = Some(wake);
     }
 
     /// Send `WatchAddress` to every connected Keystone.
@@ -246,14 +288,23 @@ pub async fn start_filament_p2p(
     let mgr = PeerManager::new(protocol, caps, listen_addr, 32, shutdown_rx);
 
     let client_for_handler = Arc::clone(&client);
+    let tip_wake: Arc<StdRwLock<Option<TipWakeFn>>> = Arc::new(StdRwLock::new(None));
+    let tip_wake_for_handler = Arc::clone(&tip_wake);
     let relay_seen = Arc::new(Mutex::new(RelaySeen::default()));
     mgr.set_light_client_notif_handler(Arc::new(move |notif| {
+        if let LightClientInboundNotif::TipHeader { chain_type, shard_id, header_bytes } = notif {
+            if let Some(wake) = tip_wake_for_handler.read().expect("tip wake lock").clone() {
+                wake(chain_type, shard_id, header_bytes);
+            }
+            return;
+        }
         let client = Arc::clone(&client_for_handler);
         let relay_seen = Arc::clone(&relay_seen);
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
                 let c = client.read().await;
                 match notif {
+                    LightClientInboundNotif::TipHeader { .. } => {}
                     LightClientInboundNotif::Inclusion {
                         shard_id,
                         height,
@@ -397,7 +448,7 @@ pub async fn start_filament_p2p(
         }
     });
 
-    Ok(FilamentP2p { mgr, shutdown_tx, targets })
+    Ok(FilamentP2p { mgr, shutdown_tx, targets, tip_wake })
 }
 
 #[cfg(test)]
@@ -415,6 +466,30 @@ mod tests {
     use super::super::storage::InMemoryStorage;
     use filament_p2p::ShishaMessage;
     use tokio::sync::mpsc;
+
+    #[test]
+    fn a_pushed_tip_asks_for_a_round_unless_it_is_the_tip_already_held() {
+        let parent = [3u8; 32];
+        assert!(tip_push_needs_round(None, None, 4, parent));
+        assert!(tip_push_needs_round(Some(4), Some(parent), 5, [9u8; 32]));
+        assert!(tip_push_needs_round(Some(4), Some(parent), 3, parent));
+        assert!(tip_push_needs_round(Some(4), Some(parent), 4, [8u8; 32]));
+        assert!(tip_push_needs_round(Some(4), None, 4, parent));
+        assert!(!tip_push_needs_round(Some(4), Some(parent), 4, parent));
+    }
+
+    #[test]
+    fn announced_tip_reads_the_packed_height_and_parent() {
+        let mut beacon = vec![0u8; 150];
+        beacon[4..36].copy_from_slice(&[1u8; 32]);
+        beacon[48..52].copy_from_slice(&9u32.to_le_bytes());
+        assert_eq!(announced_tip(0x00, &beacon), Some((9, [1u8; 32])));
+        let mut shard = vec![0u8; 136];
+        shard[0..4].copy_from_slice(&6u32.to_le_bytes());
+        shard[8..40].copy_from_slice(&[2u8; 32]);
+        assert_eq!(announced_tip(0x01, &shard), Some((6, [2u8; 32])));
+        assert_eq!(announced_tip(0x00, &beacon[..20]), None);
+    }
 
     #[test]
     fn host_from_rest_strips_scheme_port_and_path() {

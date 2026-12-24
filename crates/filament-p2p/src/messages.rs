@@ -1,7 +1,7 @@
 // filament-p2p/src/messages.rs — the ShishaNet message subset Filament
 // actually uses: handshake (Version/VerAck/Ping/Pong) + the Path-2
 // light-client messages (WatchAddress/ShardSubscribeUpdate out; TxInclusionNotif/
-// TxSpentNotif/TxRevertNotif in) + the Filament-to-Filament relay (RelayMessage/
+// TxSpentNotif/TxRevertNotif/newblock in) + the Filament-to-Filament relay (RelayMessage/
 // GetRelayMessages out; RelayMessageBundle in). Every other real ShishaNet message
 // type (sync, mempool, compact blocks, ...) is intentionally not modelled
 // — see `PeerManager::run`'s doc comment for how unknown commands are
@@ -421,6 +421,9 @@ pub enum ShishaMessage {
     },
     TxSpentNotif { shard_id: u16, spend_height: u32, output_height: u32, output_idx: u16 },
     TxRevertNotif { shard_id: u16, height: u32, output_idx: u16 },
+    /// Tip header a full node pushes after apply. Beacon headers are 150 bytes;
+    /// shard headers are 136 bytes. The payload is `chain_type`, `shard_id`, then the header.
+    NewBlock { chain_type: u8, shard_id: u16, header_bytes: Vec<u8> },
     /// Asks a node to hold an encrypted message for `recipient` for `ttl_blocks` beacon blocks. The node keeps at
     /// most [`MAX_RELAY_PAYLOAD`] bytes and does not answer.
     RelayMessage { recipient: [u8; 32], ttl_blocks: u16, payload: Vec<u8> },
@@ -432,6 +435,20 @@ pub enum ShishaMessage {
     /// Any message type this client doesn't model — carried through so the
     /// read loop can log/ignore it instead of erroring the connection.
     Unknown { command: String },
+}
+
+/// Packed beacon tip header a full node sends in `newblock`.
+pub const BEACON_TIP_HEADER_LEN: usize = 150;
+/// Packed shard tip header a full node sends in `newblock`.
+pub const SHARD_TIP_HEADER_LEN: usize = 136;
+
+/// Expected `newblock` header length for `chain_type`, or `None` when the type is not a chain this client follows.
+pub fn tip_header_len(chain_type: u8) -> Option<usize> {
+    match chain_type {
+        0x00 => Some(BEACON_TIP_HEADER_LEN),
+        0x01 => Some(SHARD_TIP_HEADER_LEN),
+        _ => None,
+    }
 }
 
 impl ShishaMessage {
@@ -446,6 +463,7 @@ impl ShishaMessage {
             Self::TxInclusionNotif { .. } => "txinclnotif",
             Self::TxSpentNotif { .. } => "txspentnotif",
             Self::TxRevertNotif { .. } => "txrevertntf",
+            Self::NewBlock { .. } => "newblock",
             Self::RelayMessage { .. } => "relaymessage",
             Self::GetRelayMessages { .. } => "getrelaymsgs",
             Self::RelayMessageBundle { .. } => "relaymsgbndl",
@@ -493,6 +511,13 @@ impl ShishaMessage {
                 buf.extend_from_slice(&shard_id.to_le_bytes());
                 buf.extend_from_slice(&height.to_le_bytes());
                 buf.extend_from_slice(&output_idx.to_le_bytes());
+                buf
+            }
+            Self::NewBlock { chain_type, shard_id, header_bytes } => {
+                let mut buf = Vec::with_capacity(3 + header_bytes.len());
+                buf.push(*chain_type);
+                buf.extend_from_slice(&shard_id.to_le_bytes());
+                buf.extend_from_slice(header_bytes);
                 buf
             }
             Self::GetRelayMessages { recipient, since_relay_id } => [&recipient[..], &since_relay_id[..]].concat(),
@@ -572,6 +597,21 @@ impl ShishaMessage {
                 let height = u32::from_le_bytes(payload[2..6].try_into().unwrap());
                 let output_idx = u16::from_le_bytes(payload[6..8].try_into().unwrap());
                 Ok(Self::TxRevertNotif { shard_id, height, output_idx })
+            }
+            "newblock" => {
+                // A short or wrong-length header is dropped. It must not close the connection.
+                if payload.len() < 3 {
+                    return Ok(Self::Unknown { command: "newblock".into() });
+                }
+                let chain_type = payload[0];
+                let shard_id = u16::from_le_bytes([payload[1], payload[2]]);
+                let header_bytes = payload[3..].to_vec();
+                match tip_header_len(chain_type) {
+                    Some(want) if header_bytes.len() == want => {
+                        Ok(Self::NewBlock { chain_type, shard_id, header_bytes })
+                    }
+                    _ => Ok(Self::Unknown { command: "newblock".into() }),
+                }
             }
             "getrelaymsgs" => {
                 if payload.len() < 40 {
@@ -854,5 +894,43 @@ mod tests {
     fn unknown_command_does_not_error() {
         let m = ShishaMessage::decode("someothertype", &[1, 2, 3]).unwrap();
         assert_eq!(m.command(), "someothertype");
+    }
+
+    #[test]
+    fn newblock_roundtrips_the_two_header_sizes() {
+        for (chain_type, len) in [(0x00, BEACON_TIP_HEADER_LEN), (0x01, SHARD_TIP_HEADER_LEN)] {
+            let msg = ShishaMessage::NewBlock {
+                chain_type,
+                shard_id: 4,
+                header_bytes: vec![0xAB; len],
+            };
+            match ShishaMessage::decode("newblock", &msg.encode()).unwrap() {
+                ShishaMessage::NewBlock { chain_type: got, shard_id, header_bytes } => {
+                    assert_eq!((got, shard_id, header_bytes.len()), (chain_type, 4, len));
+                }
+                other => panic!("expected newblock, got {}", other.command()),
+            }
+        }
+    }
+
+    #[test]
+    fn newblock_wrong_length_is_dropped() {
+        let mut short = vec![0x00, 0, 0];
+        short.extend_from_slice(&[1u8; 10]);
+        assert_eq!(ShishaMessage::decode("newblock", &short).unwrap().command(), "newblock");
+        assert!(matches!(
+            ShishaMessage::decode("newblock", &short).unwrap(),
+            ShishaMessage::Unknown { .. }
+        ));
+        let mut long = vec![0x01, 1, 0];
+        long.extend_from_slice(&[2u8; SHARD_TIP_HEADER_LEN + 1]);
+        assert!(matches!(
+            ShishaMessage::decode("newblock", &long).unwrap(),
+            ShishaMessage::Unknown { .. }
+        ));
+        assert!(matches!(
+            ShishaMessage::decode("newblock", &[0x00, 1]).unwrap(),
+            ShishaMessage::Unknown { .. }
+        ));
     }
 }

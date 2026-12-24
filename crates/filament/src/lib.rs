@@ -40,12 +40,11 @@
 //!
 //! ## Feature flags
 //!
-//! | Feature    | What it enables |
-//! |------------|-----------------|
-//! | none       | the whole light client: thin sync, proofs, wallet and signing, escrow, IPP, SAM |
-//! | `server`   | the HTTP server (`filament_server`) and the `filament` binary |
-//! | `p2p`      | the Path-2 P2P transport, the only part that needs node-side crates |
-//! | `full-node` | `server` + `p2p` |
+//! | Feature     | What it enables |
+//! |-------------|-----------------|
+//! | none        | the whole light client: thin sync, proofs, wallet and signing, escrow, IPP, SAM, invoices |
+//! | `server`    | the HTTP server (`filament_server.rs`, port 7380), the P2P client (`filament-p2p`), and the `filament` binary |
+//! | `full-node` | the same as `server`; the name build scripts use. Neither feature links a node-side crate |
 //!
 //! ## Usage
 //!
@@ -113,6 +112,7 @@ pub use mmr_client::filament_server::{
     wire_http_watch_sender,
     wire_watch_sender,
     maybe_start_filament_p2p,
+    wire_tip_header_wake,
     restore_invoice_watch_registrations,
     watch_client_token,
 };

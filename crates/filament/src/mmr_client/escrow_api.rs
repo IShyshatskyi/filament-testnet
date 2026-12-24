@@ -417,24 +417,86 @@ pub async fn sync_outpoints(store: &EscrowStore, http: &reqwest::Client, endpoin
                 continue;
             }
         };
-        for o in &found {
-            if !rec.outpoints.iter().any(|x| x.height == o.height && x.output_idx == o.output_idx) {
-                if let Err(e) = store.add_outpoint(&rec.id, *o) {
-                    warnings.push(e.to_string());
-                }
+        warnings.extend(apply_indexer_outputs(store, &rec, &found, indexed));
+    }
+    warnings
+}
+
+/// Write one indexer answer into the stored escrow (the rules of [`sync_outpoints`]).
+fn apply_indexer_outputs(
+    store: &EscrowStore,
+    rec: &EscrowRecord,
+    found: &[EscrowOutpoint],
+    indexed: Option<u32>,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for o in found {
+        if !rec.outpoints.iter().any(|x| x.height == o.height && x.output_idx == o.output_idx) {
+            if let Err(e) = store.add_outpoint(&rec.id, *o) {
+                warnings.push(e.to_string());
             }
         }
-        for o in &rec.outpoints {
-            let covered = indexed.is_some_and(|h| o.height <= h);
-            let listed = found.iter().any(|x| x.height == o.height && x.output_idx == o.output_idx);
-            if covered && !listed {
-                if let Err(e) = store.remove_outpoint(&rec.id, o.height, o.output_idx) {
-                    warnings.push(e.to_string());
-                }
+    }
+    for o in &rec.outpoints {
+        let covered = indexed.is_some_and(|h| o.height <= h);
+        let listed = found.iter().any(|x| x.height == o.height && x.output_idx == o.output_idx);
+        if covered && !listed {
+            if let Err(e) = store.remove_outpoint(&rec.id, o.height, o.output_idx) {
+                warnings.push(e.to_string());
             }
         }
     }
     warnings
+}
+
+/// Before account `id` is removed and its key deleted: ask the indexer about every escrow of the account, so
+/// that a funding output this Filament never recorded blocks the removal (`AccountBook::remove` judges the
+/// stored records). `Err` when that cannot be established (no indexer answers, or it is behind the verified
+/// tip): the key may then be the only one that can recover the funds. An escrow file that cannot be read is
+/// left to `AccountBook::remove`, which refuses it.
+pub async fn refresh_before_removal(
+    accounts: &tokio::sync::RwLock<crate::wallet::accounts::AccountBook>,
+    id: &str,
+    endpoints: &[String],
+    client: &tokio::sync::RwLock<MultiChainClient>,
+) -> std::result::Result<(), String> {
+    let Some(data_dir) = accounts.read().await.data_dir().map(|d| d.to_path_buf()) else { return Ok(()) };
+    let dir = crate::wallet::accounts::account_data_dir(&data_dir, Some(id))?;
+    if !dir.join("escrows.json").exists() {
+        return Ok(());
+    }
+    let Ok(store) = EscrowStore::open(&dir) else { return Ok(()) };
+    let Ok(records) = store.list() else { return Ok(()) };
+    let http = reqwest::Client::new();
+    for rec in records {
+        refresh_escrow(&store, &rec, &http, endpoints, client).await.map_err(|e| {
+            format!(
+                "this account cannot be removed yet: whether its escrow {} still holds funds could not be checked \
+                 ({e}). Removing it deletes the only key that can recover them. Set a working indexer and try again.",
+                rec.id
+            )
+        })?;
+    }
+    Ok(())
+}
+
+async fn refresh_escrow(
+    store: &EscrowStore,
+    rec: &EscrowRecord,
+    http: &reqwest::Client,
+    endpoints: &[String],
+    client: &tokio::sync::RwLock<MultiChainClient>,
+) -> std::result::Result<(), String> {
+    let (found, indexed) = indexer_outputs(http, endpoints, &rec.policy_hash_hex, rec.shard_id).await?;
+    let indexed = indexed.ok_or("the indexer does not follow its chain")?;
+    let tip = local_tip(&*client.read().await, rec.shard_id).await;
+    if tip.is_some_and(|t| t > indexed.saturating_add(crate::mmr_client::watch_notify::MIN_CONFIRMATION_DEPTH)) {
+        return Err("the indexer is behind the chain".into());
+    }
+    match apply_indexer_outputs(store, rec, &found, Some(indexed)).pop() {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }
 
 // ─── Funding-output watch (Path-2 `WatchAddress`) ─────────────────────────────

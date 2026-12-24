@@ -4,7 +4,7 @@
 // real PeerManager — no inbound listener sync engine, no mempool/DoS/addr
 // book machinery, no reorg/orphan handling. It exists to let Filament dial
 // out to Keystones, register WatchAddress, and receive
-// TxInclusionNotif/TxSpentNotif/TxRevertNotif.
+// TxInclusionNotif/TxSpentNotif/TxRevertNotif, and a pushed `newblock` tip header.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -60,6 +60,8 @@ pub enum LightClientInboundNotif {
     },
     Spent { shard_id: u16, spend_height: u32, output_height: u32, output_idx: u16 },
     Revert { shard_id: u16, height: u32, output_idx: u16 },
+    /// A full node pushed this chain's tip header. The bytes are the packed header only.
+    TipHeader { chain_type: u8, shard_id: u16, header_bytes: Vec<u8> },
     /// Encrypted messages a node holds for `recipient`, repeated on every request until they expire there.
     Relayed { recipient: [u8; 32], payloads: Vec<Vec<u8>> },
 }
@@ -447,6 +449,9 @@ impl PeerManager {
             }
             ShishaMessage::TxRevertNotif { shard_id, height, output_idx } => {
                 LightClientInboundNotif::Revert { shard_id, height, output_idx }
+            }
+            ShishaMessage::NewBlock { chain_type, shard_id, header_bytes } => {
+                LightClientInboundNotif::TipHeader { chain_type, shard_id, header_bytes }
             }
             ShishaMessage::RelayMessageBundle { recipient, messages } => LightClientInboundNotif::Relayed {
                 recipient,

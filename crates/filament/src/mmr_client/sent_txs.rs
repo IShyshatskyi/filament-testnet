@@ -128,7 +128,8 @@ pub fn claim_bundle(entries: &[SentTx], invoice_id_hex: &str) -> Option<serde_js
         .collect();
     let invoice = legs.first()?.invoice_leg.clone()?;
     // A leg that lost its inputs to another spend cannot be included; leaving it in would only make the claim fail.
-    legs.retain(|t| t.replaced_by.is_none() && t.conflicted_by.is_none());
+    // A fee-bumped original is represented by its replacement, unless the original was mined after all.
+    legs.retain(|t| t.conflicted_by.is_none() && (t.replaced_by.is_none() || t.stage.as_deref() == Some("included")));
     // Newest first so the first win per shard is the latest attempt; included still beats a newer pending.
     legs.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms));
     let mut by_shard: std::collections::BTreeMap<u16, &SentTx> = std::collections::BTreeMap::new();

@@ -40,7 +40,7 @@ rules, mine, or hold a UTXO set. It trusts the network's proof of work, like eve
 
 | Crate | Role |
 |---|---|
-| `filament` | The client: `MultiChainClient`, thin sync, HTTP server (`:7380`), wallet, invoices, escrow, address book, Path-2 P2P adapter. A library plus the `filament` binary (feature `server`; `full-node` adds the P2P adapter). |
+| `filament` | The client: `MultiChainClient`, thin sync, HTTP server (`:7380`), wallet, invoices, escrow, address book, Path-2 P2P adapter. A library plus the `filament` binary. Features `server` and `full-node` are the same: both turn on the HTTP server, the P2P adapter and the binary. |
 | `filament-types` | Clean-room types and verification: `WeightedHash`, MMR peak maths, proofs, genesis, shard header and body, merged-mining check, wire types. |
 | `filament-p2p` | node P2P codec and `PeerManager` for the light-client handshake (clean-room). |
 
@@ -218,11 +218,11 @@ rayon pool created once. Parallelism starts at 64 batch proofs or 16 range proof
 ## 7. The `filament` binary
 
 ```bash
-cargo build --release -p filament --features full-node --bin filament   # with the Path-2 P2P adapter
-cargo build --release -p filament --features server --bin filament      # light client only, no node-side crates
+cargo build --release -p filament --features server --bin filament
+cargo build --release -p filament --features full-node --bin filament   # same build; `full-node` is an alias of `server`
 ```
 
-Without the P2P adapter payments are found by the HTTP poll alone. The library needs no feature at all.
+Both builds include the Path-2 P2P adapter and link no node-side crate. Without the `server` feature the library has no P2P adapter, and payments are found by the HTTP poll alone. The library needs no feature at all.
 
 | Flag | Meaning |
 |---|---|

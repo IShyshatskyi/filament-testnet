@@ -79,6 +79,63 @@ async fn two_peers_handshake_and_exchange_notif() {
     let _ = b_shutdown_tx.send(());
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn light_client_receives_a_pushed_tip_header_and_drops_a_short_one() {
+    let (a_shutdown_tx, a_shutdown_rx) = watch::channel(());
+    let (b_shutdown_tx, b_shutdown_rx) = watch::channel(());
+
+    let b_mgr = PeerManager::new(
+        ShishaProtocol::new("test".into()),
+        caps(NODE_NETWORK, 0),
+        "127.0.0.1:0".parse().unwrap(),
+        8,
+        b_shutdown_rx,
+    );
+    let b_run = Arc::clone(&b_mgr);
+    tokio::spawn(async move { b_run.run().await; });
+    let b_addr: SocketAddr = tokio::time::timeout(Duration::from_secs(2), b_mgr.listen_addr())
+        .await
+        .expect("B listener bind timed out");
+
+    let a_mgr = PeerManager::new(
+        ShishaProtocol::new("test".into()),
+        caps(NODE_LIGHT, 0),
+        "127.0.0.1:0".parse().unwrap(),
+        8,
+        a_shutdown_rx,
+    );
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
+    let seen_clone = Arc::clone(&seen);
+    a_mgr.set_light_client_notif_handler(Arc::new(move |notif| {
+        if let LightClientInboundNotif::TipHeader { header_bytes, .. } = notif {
+            seen_clone.lock().unwrap().push(header_bytes.len());
+        }
+    }));
+    let a_run = Arc::clone(&a_mgr);
+    tokio::spawn(async move { a_run.run().await; });
+    a_mgr.connect(b_addr).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    b_mgr.send_to_all_peers(filament_p2p::ShishaMessage::NewBlock {
+        chain_type: 0x00,
+        shard_id: 0,
+        header_bytes: vec![7u8; filament_p2p::BEACON_TIP_HEADER_LEN],
+    });
+    // A short header decodes as unknown and must not reach the handler.
+    let mut short = vec![0x00, 0, 0];
+    short.extend_from_slice(&[1u8; 8]);
+    let decoded = filament_p2p::ShishaMessage::decode("newblock", &short).unwrap();
+    assert!(matches!(decoded, filament_p2p::ShishaMessage::Unknown { .. }));
+    b_mgr.send_to_all_peers(decoded);
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(*seen.lock().unwrap(), vec![filament_p2p::BEACON_TIP_HEADER_LEN]);
+    assert_eq!(a_mgr.peers().len(), 1, "a dropped header must leave the connection up");
+
+    let _ = a_shutdown_tx.send(());
+    let _ = b_shutdown_tx.send(());
+}
+
 // ── Wire v15: network magic, version floor, chain identity ──────────────────
 
 use filament_p2p::framing::{frame, magic_for_network, try_decode};

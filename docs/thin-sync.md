@@ -34,7 +34,8 @@ Every sync tick, for each configured Keystone, concurrently:
 * `prev_mmr_root` equals the root Filament computed itself;
 * appending the leaf to the held peaks yields the `current_mmr_root` the header claims;
 * for a session: the range proof verifies against the genesis anchor, its root and leaf count equal the
-  response's, every header's leaf equals the proof's leaf, and only then are the peaks taken.
+  response's, it starts at the first header sent, every header's leaf equals the proof's leaf, and only
+  then are the peaks taken. A session that starts at height 0 is replayed header by header instead.
 
 The genesis facts (Bitcoin anchor, initial target, frozen hash-sorting width) come from the same
 trusted source as block 0: a preset, or the genesis file passed with `--genesis-file`. They are never
@@ -126,5 +127,6 @@ responses; they have not been re-measured on a live fleet.
 * **Dynamic shards** are not verified (the true active chain count cannot be derived from verified
   headers alone). Two fixes are under consideration, neither implemented: replay the expand votes in
   the client, or commit the exact count in the header. Until then they carry the lower assurance above.
-* The beacon and shard states have not run against a live fleet yet, and the push model (new headers
-  pushed over P2P, the 30 s loop only a keep-alive) is not built.
+* The beacon and shard states have not run against a live fleet yet.
+* With P2P on, a new tip header pushed by a node starts a round at once (at most one every 2 seconds);
+  the header itself is not trusted, and the 30 s loop keeps running.

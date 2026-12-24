@@ -1332,6 +1332,190 @@ pub async fn maybe_start_filament_p2p(
     }
 }
 
+/// A pushed tip header starts the HTTP sync for that chain. The header itself is not the verified tip.
+pub fn wire_tip_header_wake(
+    p2p: &crate::mmr_client::filament_p2p::FilamentP2p,
+    runtime: FilamentRuntime,
+) {
+    let wake = TipWake::new(runtime);
+    p2p.set_tip_wake(Arc::new(move |chain_type, shard_id, header_bytes| {
+        wake.on_header(chain_type, shard_id, header_bytes);
+    }));
+}
+
+#[derive(Clone, Copy)]
+struct AnnouncedTip {
+    height: u32,
+    parent: [u8; 32],
+}
+
+/// Shortest pause between two rounds started by pushed headers. A header is not verified before the round, so
+/// without it one peer sending changing headers would keep this node polling every Keystone without a break.
+/// Headers that arrive meanwhile are kept (the newest per chain) and served by the next round.
+const TIP_WAKE_MIN_PAUSE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Coalesces tip-header pushes into HTTP rounds. One worker runs at a time.
+struct TipWake {
+    runtime: FilamentRuntime,
+    beacon: Mutex<Option<AnnouncedTip>>,
+    shards: Mutex<HashMap<u16, AnnouncedTip>>,
+    running: std::sync::atomic::AtomicBool,
+}
+
+impl TipWake {
+    fn new(runtime: FilamentRuntime) -> Arc<Self> {
+        Arc::new(Self {
+            runtime,
+            beacon: Mutex::new(None),
+            shards: Mutex::new(HashMap::new()),
+            running: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    fn on_header(self: &Arc<Self>, chain_type: u8, shard_id: u16, header_bytes: Vec<u8>) {
+        let Some((height, parent)) = crate::mmr_client::filament_p2p::announced_tip(chain_type, &header_bytes) else {
+            return;
+        };
+        let this = Arc::clone(self);
+        let Ok(handle) = tokio::runtime::Handle::try_current() else { return };
+        handle.spawn(async move {
+            if !this.needs_round(chain_type, shard_id, height, parent).await {
+                return;
+            }
+            let announced = AnnouncedTip { height, parent };
+            if chain_type == 0x00 {
+                *this.beacon.lock().expect("tip wake beacon") = Some(announced);
+            } else if chain_type == 0x01 {
+                this.shards.lock().expect("tip wake shards").insert(shard_id, announced);
+            } else {
+                return;
+            }
+            this.kick();
+        });
+    }
+
+    fn kick(self: &Arc<Self>) {
+        use std::sync::atomic::Ordering;
+        if self.running.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+            return;
+        }
+        let this = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                let beacon = this.beacon.lock().expect("tip wake beacon").take();
+                let shards: Vec<(u16, AnnouncedTip)> = this.shards.lock().expect("tip wake shards").drain().collect();
+                if beacon.is_none() && shards.is_empty() {
+                    this.running.store(false, Ordering::SeqCst);
+                    let again = this.beacon.lock().expect("tip wake beacon").is_some()
+                        || !this.shards.lock().expect("tip wake shards").is_empty();
+                    if again
+                        && this.running.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+                    {
+                        continue;
+                    }
+                    return;
+                }
+                this.run_pending(beacon, shards).await;
+                tokio::time::sleep(TIP_WAKE_MIN_PAUSE).await;
+            }
+        });
+    }
+
+    async fn needs_round(&self, chain_type: u8, shard_id: u16, height: u32, parent: [u8; 32]) -> bool {
+        use crate::mmr_client::filament_p2p::tip_push_needs_round;
+
+        let thin = self.runtime.config.read().await.thin_sync;
+        if chain_type == 0x01 && thin {
+            let targets = self.runtime.thin_shard_targets().await;
+            if !targets.contains(&shard_id) {
+                return false;
+            }
+        }
+        let client = self.runtime.client.read().await;
+        if thin {
+            let (tip_height, tip_parent) = if chain_type == 0x00 {
+                held_thin_tip(client.thin_beacon_slot().as_ref().and_then(|slot| slot.state()))
+            } else {
+                held_thin_tip(client.thin_shard(shard_id).as_ref().and_then(|shard| shard.slot.state()))
+            };
+            return tip_push_needs_round(tip_height, tip_parent, height, parent);
+        }
+        // The summary path does not keep the tip header's parent. A re-announce of the height already held starts nothing.
+        let tip = if chain_type == 0x00 {
+            Some(client.beacon_tip_height().await)
+        } else {
+            client.get_shard_state(u32::from(shard_id)).await.ok().map(|state| state.height())
+        };
+        match tip {
+            Some(held) if held == height => false,
+            _ => true,
+        }
+    }
+
+    async fn run_pending(&self, beacon: Option<AnnouncedTip>, shards: Vec<(u16, AnnouncedTip)>) {
+        let _round = self.runtime.sync_round.lock().await;
+        let (thin, data_dir, thin_args) = {
+            let cfg = self.runtime.config.read().await;
+            (
+                cfg.thin_sync,
+                cfg.data_dir.clone(),
+                (cfg.network.clone(), cfg.genesis_file.clone(), cfg.required_keystones()),
+            )
+        };
+        let cache = crate::peer_cache::PeerCache::open(std::path::Path::new(&data_dir)).ok();
+        let urls = self
+            .runtime
+            .config
+            .read()
+            .await
+            .effective_light_client_summary_urls(cache.as_ref());
+        if urls.is_empty() {
+            return;
+        }
+        if !thin {
+            let still = match beacon {
+                Some(ann) => self.needs_round(0x00, 0, ann.height, ann.parent).await,
+                None => false,
+            } || {
+                let mut any = false;
+                for (shard_id, ann) in &shards {
+                    if self.needs_round(0x01, *shard_id, ann.height, ann.parent).await {
+                        any = true;
+                        break;
+                    }
+                }
+                any
+            };
+            if still {
+                let _ = self.runtime.sync_peer_chain_summaries_round(cache.as_ref()).await;
+            }
+            return;
+        }
+        let http = reqwest::Client::new();
+        if let Some(ann) = beacon {
+            if self.needs_round(0x00, 0, ann.height, ann.parent).await {
+                self.runtime.thin_beacon_round(&http, &urls, thin_args.clone()).await;
+            }
+        }
+        for (shard_id, ann) in shards {
+            if self.needs_round(0x01, shard_id, ann.height, ann.parent).await {
+                self.runtime
+                    .thin_shard_rounds(&http, &urls, thin_args.clone(), Some(shard_id))
+                    .await;
+            }
+        }
+    }
+}
+
+fn held_thin_tip<S: crate::mmr_client::thin_chain::ThinState>(state: Option<&S>) -> (Option<u32>, Option<[u8; 32]>) {
+    let Some(state) = state else { return (None, None) };
+    let height = state.height();
+    let parent = height
+        .and_then(|height| state.prev_root_at(height))
+        .map(<[u8; 32]>::from);
+    (height, parent)
+}
+
 /// Re-register open invoices with Keystone after restart.
 pub async fn restore_invoice_watch_registrations(
     client: &mut MultiChainClient,
@@ -2291,6 +2475,8 @@ pub struct FilamentAppState {
     pub sent: Arc<Mutex<crate::mmr_client::sent_txs::SentStore>>,
     /// Optional ShishaNet PeerManager for Path-2 P2P inbound notifs.
     pub p2p: Arc<RwLock<Option<Arc<crate::mmr_client::filament_p2p::FilamentP2p>>>>,
+    /// Serializes HTTP sync rounds so a tip-header wake and the 30 s poll do not write the thin state together.
+    pub sync_round: Arc<tokio::sync::Mutex<()>>,
     /// FIL-ACCOUNTS-1: the extra accounts of this process (`main` is `wallet`).
     pub accounts: Arc<RwLock<crate::wallet::accounts::AccountBook>>,
     /// POL-2: adopted SAM client policies (`<data_dir>/sam_policies.json`).
@@ -2356,6 +2542,7 @@ impl FilamentAppState {
             sent: Arc::new(Mutex::new(crate::mmr_client::sent_txs::SentStore::open(&sent_dir))),
             pending_txids: Arc::new(Mutex::new(HashMap::new())),
             p2p: Arc::new(RwLock::new(None)),
+            sync_round: Arc::new(tokio::sync::Mutex::new(())),
             accounts: Arc::new(RwLock::new(accounts)),
             sam_policy: Arc::new(RwLock::new(sam_policy)),
         }
@@ -2418,6 +2605,7 @@ impl FilamentAppState {
             config: Arc::clone(&self.config),
             accounts: Some(Arc::clone(&self.accounts)),
             sam_policy: Arc::clone(&self.sam_policy),
+            sync_round: Arc::clone(&self.sync_round),
         }
     }
 }
@@ -2432,6 +2620,8 @@ pub struct FilamentRuntime {
     pub accounts: Option<Arc<RwLock<crate::wallet::accounts::AccountBook>>>,
     /// POL-2 adopted SAM client policies.
     pub sam_policy: Arc<RwLock<crate::mmr_client::sam_policy_cache::SamPolicyStore>>,
+    /// Shared with [`FilamentAppState::sync_round`].
+    pub sync_round: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl FilamentRuntime {
@@ -2752,11 +2942,13 @@ impl FilamentRuntime {
 
     /// One thin sync round for each followed shard: derive the anchor from the verified
     /// beacon state when it is missing, then tip poll / blocks / session against every Keystone.
+    /// `only_shard` limits the round to one shard after a tip-header push.
     async fn thin_shard_rounds(
         &self,
         http: &reqwest::Client,
         urls: &[String],
         (network, genesis_file, required): (String, Option<String>, usize),
+        only_shard: Option<u16>,
     ) {
         use crate::mmr_client::thin_epoch::{discover_dynamic_activation, ensure_epoch_counts};
         use crate::mmr_client::thin_shard::{anchor_from_header_proof, discover_anchor, ThinShardParams};
@@ -2780,6 +2972,9 @@ impl FilamentRuntime {
         let beacon = self.client.read().await.thin_beacon_slot().and_then(|s| s.state().cloned());
         let mut shared: Vec<(u32, u16)> = beacon.as_ref().map(|b| b.verified_epoch_counts()).unwrap_or_default();
         for shard_id in targets {
+            if only_shard.is_some_and(|only| only != shard_id) {
+                continue;
+            }
             let mut params = ThinShardParams::from_genesis(&genesis, shard_id);
             let mut entry: ShardThin = self.client.read().await.thin_shard(shard_id).unwrap_or_default();
             params.dynamic_activation = entry.dynamic_activation;
@@ -2923,6 +3118,7 @@ impl FilamentRuntime {
         &self,
         peer_cache: Option<&crate::peer_cache::PeerCache>,
     ) -> Vec<(String, Result<crate::mmr_client::multi_chain_client::ReconciliationOutcome, String>)> {
+        let _round = self.sync_round.lock().await;
         let outcomes = self.sync_peer_chain_summaries_round(peer_cache).await;
         // Endpoints that discovery added and that answered this round may now receive wallet requests.
         let port = self.config.read().await.light_client_summary_port;
@@ -2966,7 +3162,7 @@ impl FilamentRuntime {
         };
         if thin {
             self.thin_beacon_round(&http, &urls, thin_args.clone()).await;
-            self.thin_shard_rounds(&http, &urls, thin_args).await;
+            self.thin_shard_rounds(&http, &urls, thin_args, None).await;
         }
 
         let mut beacon_responses: Vec<PeerChainSummaryResponse> = Vec::new();
@@ -5212,6 +5408,10 @@ async fn accounts_remove(
     if q.get("confirm").map(String::as_str) != Some("yes") {
         return account_err("removing an account deletes its key file: repeat with ?confirm=yes after backing it up".into());
     }
+    let indexers = s.config.read().await.indexer_endpoints.clone();
+    if let Err(e) = escrow_api::refresh_before_removal(&s.accounts, &id, &indexers, &s.client).await {
+        return account_err(e);
+    }
     match s.accounts.write().await.remove(&id) {
         Ok(()) => {
             s.log("WARN", &format!("account {id} removed"), "accounts");
@@ -7246,6 +7446,9 @@ pub async fn start_server(
         restore_invoice_watch_registrations(&mut c, &data_dir).await;
         register_escrow_watches(&mut c, &data_dir);
     }
+    if let Some(p2p) = p2p.as_ref() {
+        wire_tip_header_wake(p2p, state.runtime());
+    }
     *state.p2p.write().await = p2p;
 
     // FUD-5: watch notifications → invoice FSM (LC-45..LC-47c).
@@ -7738,6 +7941,47 @@ mod escrow_route_tests {
         }
     }
 
+    /// A peer that keeps sending changing headers gets one round now and the next one after the pause.
+    #[tokio::test]
+    async fn changing_pushed_headers_do_not_start_rounds_back_to_back() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let hits = Arc::new(AtomicUsize::new(0));
+        let app = {
+            let hits = Arc::clone(&hits);
+            axum::Router::new().fallback(move || {
+                hits.fetch_add(1, Ordering::SeqCst);
+                async { StatusCode::SERVICE_UNAVAILABLE }
+            })
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let dir = tempfile::tempdir().unwrap();
+        let s = state(dir.path(), false).await;
+        {
+            let mut cfg = s.config.write().await;
+            cfg.keystone_rest_endpoints = vec![url];
+            cfg.light_client_summary_port = 0;
+        }
+        let wake = TipWake::new(s.runtime());
+        let header = |height: u32| {
+            let mut h = vec![0u8; 150];
+            h[48..52].copy_from_slice(&height.to_le_bytes());
+            h
+        };
+        wake.on_header(0x00, 0, header(100));
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        let first = hits.load(Ordering::SeqCst);
+        assert!(first > 0, "the first header starts a round at once");
+        for i in 0..40 {
+            wake.on_header(0x00, 0, header(101 + i));
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), first, "no further round inside the pause");
+        tokio::time::sleep(TIP_WAKE_MIN_PAUSE).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 2 * first, "the waiting headers get one round after it");
+    }
+
     #[tokio::test]
     async fn open_fund_pay_backup_and_early_recover() {
         let dir = tempfile::tempdir().unwrap();
@@ -7841,6 +8085,65 @@ mod escrow_route_tests {
         // Removing the account keeps its payment data (escrow policies are needed to recover funds).
         s.accounts.write().await.remove(&bob.id).unwrap();
         assert!(dir.path().join("account_data").join(&bob.id).join("merchant_agreements.json").exists());
+    }
+
+    /// The key of an account is not deleted while an escrow of it holds funds this Filament never recorded,
+    /// nor while that cannot be checked; once the indexer shows the escrow empty, removal goes through.
+    #[tokio::test]
+    async fn removing_an_account_asks_the_indexer_about_its_escrows_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = state(dir.path(), true).await;
+        let acct_id = s.accounts.write().await.create("Payer", "passphrase1").await.unwrap().id;
+        let data = dir.path().join("account_data").join(&acct_id);
+        let store = EscrowStore::open(&data).unwrap();
+        let policy = network_common::common::crypto::escrow::EscrowPolicy {
+            sender_pk: [1; 32],
+            provider_pk: [2; 32],
+            unlock_height: 500,
+        };
+        store.add(&policy, Some(0), "Provider").unwrap();
+        // Older than the one-hour wait, and its funding was never recorded.
+        let file = data.join("escrows.json");
+        let mut all: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        all[0]["created_at_ms"] = json!(1u64);
+        std::fs::write(&file, serde_json::to_vec(&all).unwrap()).unwrap();
+
+        let funded = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let f = funded.clone();
+        let app = Router::new().route("/explorer/utxos", get(move || async move {
+            let utxos = if f.load(std::sync::atomic::Ordering::SeqCst) {
+                json!([{ "chain": "shard", "shard_id": 0, "height": 20, "output_idx": 1, "value": 700 }])
+            } else {
+                json!([])
+            };
+            Json(json!({ "address": "", "utxos": utxos, "truncated": false, "next_cursor": null,
+                "as_of": [{ "chain": "shard", "shard_id": 0, "indexed_height": 50, "durable_height": 50 }] }))
+        }));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+
+        let key = dir.path().join("accounts").join(&acct_id);
+        assert!(key.exists());
+        let remove = || {
+            let q: HashMap<String, String> = [("confirm".to_string(), "yes".to_string())].into();
+            accounts_remove(State(s.clone()), axum::extract::Path(acct_id.clone()), Query(q))
+        };
+        for (indexers, why) in [
+            (vec![], "could not be checked"),
+            (vec!["http://127.0.0.1:1".to_string()], "could not be checked"),
+            (vec![url], "funds still in escrow"),
+        ] {
+            s.config.write().await.indexer_endpoints = indexers;
+            let (code, v) = body(remove().await).await;
+            assert_eq!(code, StatusCode::BAD_REQUEST);
+            assert!(v["error"].as_str().unwrap().contains(why), "{v}");
+            assert!(key.exists(), "the key is kept after a refusal");
+        }
+        funded.store(false, std::sync::atomic::Ordering::SeqCst);
+        let (code, v) = body(remove().await).await;
+        assert_eq!(code, StatusCode::OK, "{v}");
+        assert!(!key.exists());
     }
 
     /// Merchant inbox v0 routes: empty inbox, agreements CRUD, and the Accept gate on check.

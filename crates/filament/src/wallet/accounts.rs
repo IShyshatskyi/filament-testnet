@@ -389,6 +389,11 @@ impl AccountBook {
         self.key_store(id)?.export_backup(password).map_err(key_err)
     }
 
+    /// The data folder this book lives in (the parent of `accounts/`).
+    pub fn data_dir(&self) -> Option<&Path> {
+        self.dir.parent()
+    }
+
     /// Forget an account and delete its key file. Funds on the address are not touched; without a backup of the key
     /// they can no longer be spent from here. The caller must confirm; `main` cannot be removed.
     pub fn remove(&mut self, id: &str) -> Result<(), String> {
@@ -397,8 +402,9 @@ impl AccountBook {
         }
         let pos = self.metas.iter().position(|m| m.id == id).ok_or_else(|| format!("no account '{id}'"))?;
         // R-45: the key folder holds the only key that can sign an escrow's recovery, so an account with
-        // escrow funds still in play cannot be removed.
-        if let Some(parent) = self.dir.parent() {
+        // escrow funds still in play cannot be removed. This reads the stored records only: callers first
+        // bring them up to date with `escrow_api::refresh_before_removal`.
+        if let Some(parent) = self.data_dir() {
             escrow_blocks_removal(parent, id)?;
         }
         let meta = self.metas.remove(pos);
