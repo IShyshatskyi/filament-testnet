@@ -173,6 +173,21 @@ pub enum NetworkId {
     Custom,
 }
 
+impl NetworkId {
+    /// The name used in genesis files and for `--network`.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            NetworkId::Mainnet => "mainnet",
+            NetworkId::Testnet1 => "testnet1",
+            NetworkId::Testnet2 => "testnet2",
+            NetworkId::Testnet3 => "testnet3",
+            NetworkId::Devnet => "devnet",
+            NetworkId::TestnetStress => "testnet-stress",
+            NetworkId::Custom => "custom",
+        }
+    }
+}
+
 /// One premine entry: an address label or `0x` + 64 hex (a real key), and an amount in atoms.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 pub struct PremineOutput {

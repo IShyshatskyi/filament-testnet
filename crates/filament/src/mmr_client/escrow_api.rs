@@ -293,9 +293,11 @@ pub async fn node_outputs(
 
 /// Payments past their window whose outputs every answering node reports spent are in a block:
 /// mark them `"spent"` before the outpoint watch catches up (and before an at-risk alert).
-async fn refresh_from_nodes(v: &mut EscrowView, http: &reqwest::Client, endpoints: &[String]) {
+/// Returns the payments no node could say anything about (`payment_request_id`).
+pub(crate) async fn refresh_from_nodes(v: &mut EscrowView, http: &reqwest::Client, endpoints: &[String]) -> Vec<String> {
+    let mut unanswered = Vec::new();
     if endpoints.is_empty() {
-        return;
+        return unanswered;
     }
     for p in &mut v.payments {
         if !matches!(p.state, "releasing" | "late" | "at_risk" | "recoverable") {
@@ -304,8 +306,11 @@ async fn refresh_from_nodes(v: &mut EscrowView, http: &reqwest::Client, endpoint
         let reports = node_outputs(http, endpoints, v.record.shard_id, &p.payment.outpoints).await;
         if !reports.is_empty() && reports.iter().all(|r| r.agreed() == Some(&NodeOutput::Spent)) {
             p.state = "spent";
+        } else if reports.iter().all(|r| r.answers.is_empty()) {
+            unanswered.push(p.payment.payment_request_id.clone());
         }
     }
+    unanswered
 }
 
 // ─── Funding-output watch (indexer) ───────────────────────────────────────────
@@ -1118,6 +1123,21 @@ mod tests {
         assert_eq!((s(Some(705)), s(Some(706))), ("releasing", "late"));
         assert_eq!((s(Some(709)), s(Some(710))), ("late", "at_risk"));
         assert_eq!((s(Some(999)), s(Some(1000))), ("at_risk", "recoverable"));
+
+        // Each worse state raises one alert, however often the list is read.
+        let mut ring = crate::mmr_client::alerts::NotifRing::new();
+        let held = EscrowRecord { held_payments: vec![p.clone()], provider_label: "Northwind".into(), ..r.clone() };
+        for tip in [699, 706, 707, 710, 711, 1000, 1001] {
+            ring.alert_held_payments(&[view(held.clone(), Some(tip), floor)]);
+        }
+        let titles: Vec<_> = ring.since(0, 50, None).into_iter().map(|n| (n.severity, n.title)).collect();
+        assert_eq!(titles, [
+            ("CRITICAL".to_string(), "Held payment never settled".to_string()),
+            ("CRITICAL".to_string(), "Held payment at risk".to_string()),
+            ("WARN".to_string(), "Held payment not in a block yet".to_string()),
+        ]);
+        assert!(ring.since(0, 50, None)[1].body.contains("contact Northwind — from height 1000"));
+
         r.outpoints.clear();
         assert_eq!(held_state(&p, &r, Some(710), &floor), "spent");
         r.held_payments = vec![p.clone()];

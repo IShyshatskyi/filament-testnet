@@ -67,6 +67,24 @@ while IFS= read -r -d '' entry; do
   fi
 done < <(find "$CRATES" -mindepth 1 -maxdepth 1 \( -type d -o -type f \) -print0)
 
+# The wallet page: its sources, its build and its tests. No design documents, no desktop app (src-tauri/),
+# no file names the upstream documents or people's machines.
+APP="$ROOT/filament_app"
+if [[ -d "$APP" ]]; then
+  while IFS= read -r entry; do
+    case "$entry" in
+      "$APP"/index.html|"$APP"/build.js|"$APP"/i18n-tools.js|"$APP"/src|"$APP"/tests|"$APP"/.DS_Store) ;;
+      "$ROOT"/scripts/ui/page_build.js|"$ROOT"/scripts/ui/vendor|"$ROOT"/scripts/ui/.DS_Store) ;;
+      *) echo "error: unexpected entry in the wallet page: ${entry#"$ROOT"/}" >&2; fail=1 ;;
+    esac
+  done < <(find "$APP" "$ROOT/scripts/ui" -mindepth 1 -maxdepth 1 2>/dev/null)
+  if hits="$(grep -rnIE 'docs/plan|filament_app/docs|/Users/|/home/[a-z]' "$APP" | cut -c1-200)"; then
+    echo "error: the wallet page names a private path:" >&2
+    echo "$hits" | head -20 | sed 's/^/  /' >&2
+    fail=1
+  fi
+fi
+
 hit_paths() {
   local pattern="$1"
   find "$CRATES" \( -type f -o -type d \) -path "*${pattern}*" 2>/dev/null | head -20

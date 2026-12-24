@@ -92,6 +92,12 @@ impl LocalAccessPolicy {
         )
     }
 
+    /// The configured full-access origins that can stand in a Content-Security-Policy as they are.
+    pub fn full_origins(&self) -> Vec<&str> {
+        let plain = |o: &&str| !o.contains(|c: char| !c.is_ascii_graphic() || matches!(c, ';' | ',' | '*' | '\''));
+        self.full_origins.iter().map(String::as_str).filter(plain).collect()
+    }
+
     /// May a page at `origin` make this request?
     pub fn origin_allowed(&self, origin: &str, method: &Method, path: &str) -> bool {
         let origin = origin.to_ascii_lowercase();

@@ -206,6 +206,10 @@ curl -s http://127.0.0.1:7380/health
 curl -s http://127.0.0.1:7380/sync/status      # phase: synced, tip_height > 0
 ```
 
+The wallet page opens at `http://127.0.0.1:7380` in a browser on the same computer: balances, sending, invoices,
+contacts and sync state, in English, Spanish, Chinese and Arabic. The page is built into the program and talks only to
+your own Filament. Builds up to `testnet-2026-12-23` do not have it.
+
 Notes:
 
 * Always pass `--network`. The default is `testnet1`, and a mismatch with your Keystone shows up as
@@ -252,6 +256,9 @@ URL as given, so `PORT` is the Keystone HTTP port the operator published. A live
 | [`crates/filament`](crates/filament) | The client, HTTP server, wallet, invoices, thin sync |
 | [`crates/filament-types`](crates/filament-types) | Clean-room types and verification: weighted hashes, proofs, genesis, shard header and body, merged-mining check |
 | [`crates/filament-p2p`](crates/filament-p2p) | Node P2P codec and peer manager (wire v25) for the light-client handshake |
+
+[`filament_app/`](filament_app) holds the wallet page. `index.html` is generated: edit `src/`, then run
+`node filament_app/build.js` (Node.js, nothing to install) and build the client again.
 
 `filament-types` and `filament-p2p` are independent re-implementations of the node's code. Every
 consensus function in them is checked byte for byte against the node through
@@ -320,9 +327,9 @@ it is not suitable for trustless money.
 
 ## Repository boundary
 
-This repository holds only the three crates above. Full-node and mining code never appears here.
+This repository holds only the three crates and the wallet page above. Full-node and mining code never appears here.
 `scripts/check_public_boundary.sh --strict` enforces it, and `scripts/sync_filament_public.sh`
-brings the `filament` crate over from the node's repository (its header describes the process).
+brings the `filament` crate and the wallet page over from the node's repository (its header describes the process).
 `VERSION` records the commit a sync came from.
 
 ## License

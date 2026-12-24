@@ -314,10 +314,17 @@ pub mod filament_wallet;
 #[cfg(feature = "server")]
 pub mod local_access;
 
+/// The wallet page the local HTTP service serves at `/`.
+#[cfg(feature = "server")]
+pub mod app_page;
+
 #[cfg(feature = "server")]
 pub mod filament_server;
 
 pub mod escrow_api;
+
+/// Alert texts and the list the app reads, shared by the HTTP server and the desktop app.
+pub mod alerts;
 
 pub mod keystone_submit;
 

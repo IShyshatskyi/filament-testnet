@@ -243,6 +243,11 @@ Settings persist in the data directory, and flags override only what they set.
 
 `filament --help` and `--version` print and exit 0 without starting anything. **An unknown flag, a flag without its value, or a value that does not parse (`--port abc`) stops the program with exit 2 and names it** (before December 2026 all three were ignored and the node started on a default). `--flag=value` is accepted as well as `--flag value`; `--genesis` is another spelling of `--genesis-file`.
 
+**Wallet page.** Open `http://127.0.0.1:7380` in a browser on the same computer: Filament serves the app from
+`filament_app/`, built into the binary (`app_page.rs`). The page may run only its own scripts and talk only to this
+Filament, and no website can show it in a frame, except origins in `FILAMENT_ALLOWED_ORIGINS`. A binary built from
+a tree without `filament_app/` has no page: `/` answers `404` and the API works as usual.
+
 **HTTP API** on `127.0.0.1:7380` (loopback only). Groups: `/health` (`status`, `uptime_secs`, `version`); `GET /network` (the network name, its shard count at genesis, the epoch length and `genesis_hash`, the weighted beacon genesis hash a run publishes, from the genesis file or the preset; the count can grow later through expansion votes); `GET /network/run` (the testnet portal's run card, `GET <portal_url>/portal/scenario`, passed through and cached 30 s: `{configured:false}` until `portal_url` / `--portal-url` is set, https or http on this machine only; unset uses `DEFAULT_PORTAL_URL`, `https://portal-api.hcrn.net`, and `portal_url = ""` turns it off; an unreachable portal is reported as `error`);
 `/sync/{status,trust,proof-latency}`; `/chain/{all,beacon,shard/{id}}`; `/peers`; `POST /proofs/verify` (positional: `{shard_id, height, output_idx, recipient?, amount_atoms?}`; a txid alone is refused, since proofs are positional; the reply carries `assurance` = `verified_chain` or `keystone_quorum`, the named checks and the reason);
 `/events` (SSE); `/config`, `/logs`, `/notifications`; `/accounts/…`;
@@ -291,8 +296,8 @@ None of these routes is open to the testnet portal origin.
 | Any other web origin, including `null` (a page opened from a file) | Nothing (`403`) |
 | Any request whose `Host` is not a loopback name (DNS rebinding) | Nothing (`403`) |
 
-A browser extension must be listed before it can send or change anything, and the wallet UI must be
-served from a local web server, not opened as a file.
+A browser extension must be listed before it can send or change anything or show the wallet page in its side
+panel. The wallet UI is the page at `/`; opened as a file, it is refused.
 
 **`/sync/trust` (F2).** `connected` / `trusted` only count peers that have **answered** a real
 request (`PeerConnection.reached`). Startup peer discovery may still merge guessed Keystone REST

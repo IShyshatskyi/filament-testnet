@@ -43,6 +43,15 @@ scripts/filament_sync_exclude.txt
 crates/filament-p2p/
 scripts/p2p_handshake_probe.sh
 
+# ── wallet page (served by the client at /) ────────────────────────────────────
+filament_app/index.html
+filament_app/build.js
+filament_app/i18n-tools.js
+filament_app/src/
+filament_app/tests/
+scripts/ui/page_build.js
+scripts/ui/vendor/
+
 # ── Public meta ───────────────────────────────────────────────────────────────
 VERSION
 Cargo.toml

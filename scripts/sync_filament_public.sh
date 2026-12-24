@@ -3,8 +3,9 @@
 #
 # filament-sync (--apply): copy crates/filament and crates/filament-p2p, remap
 # filament's Cargo deps to filament-types, scrub denylist hits (e.g.
-# WindowedWeightedMMR test helpers), boundary-check + cargo check, then write
-# VERSION. Does NOT touch the filament-types tree (types-port remains manual).
+# WindowedWeightedMMR test helpers), copy the wallet page (filament_app/) and its
+# build files (scripts/ui/), boundary-check + cargo check, then write VERSION.
+# Does NOT touch the filament-types tree (types-port remains manual).
 #
 # Usage:
 #   ./scripts/sync_filament_public.sh [--check-only]
@@ -30,6 +31,13 @@ LOCAL_TYPES_DENIED="$LOCAL_DIR/types_port_denied_siblings.txt"
 [[ -f "$LOCAL_DIR/lane_b_denied_siblings.txt" && ! -f "$LOCAL_TYPES_DENIED" ]] && LOCAL_TYPES_DENIED="$LOCAL_DIR/lane_b_denied_siblings.txt"
 FILAMENT_DST="$ROOT/crates/filament"
 SYNCED_CRATES=(filament filament-p2p)
+# The wallet page: only what is named here is copied. check_public_boundary.sh rejects anything else.
+APP_PATHS=(
+  filament_app/index.html filament_app/build.js filament_app/i18n-tools.js filament_app/src filament_app/tests
+  scripts/ui/page_build.js scripts/ui/vendor
+)
+# Tests of the desktop app, whose code is not in this repository.
+APP_TESTS_EXCLUDED=(sam_owner_ops sam_ui_p2_polish sam_ui_settings_send tauri_ipc_args)
 
 mode="status"
 SHISHA=""
@@ -97,6 +105,10 @@ report_filament_sync_diff() {
         2>/dev/null \
         | sed 's/^/  /' \
         || true
+    done
+    local rel
+    for rel in "${APP_PATHS[@]}"; do
+      diff -rq --exclude .DS_Store "$SHISHA/$rel" "$ROOT/$rel" 2>&1 | sed 's/^/  /' || true
     done
   else
     echo "  (diff not available)"
@@ -369,6 +381,23 @@ for path in sorted(root.rglob('*.rs')):
 PY
 }
 
+# Copy the wallet page, then check that index.html is the build of the copied sources.
+apply_app_sync() {
+  local rel name
+  rm -rf "$ROOT/filament_app" "$ROOT/scripts/ui"
+  for rel in "${APP_PATHS[@]}"; do
+    mkdir -p "$ROOT/$(dirname "$rel")"
+    rsync -a --exclude .DS_Store "$SHISHA/$rel" "$ROOT/$(dirname "$rel")/" || return 1
+  done
+  for name in "${APP_TESTS_EXCLUDED[@]}"; do
+    rm -f "$ROOT/filament_app/tests/$name.test.mjs"
+  done
+  (cd "$ROOT" && node filament_app/build.js --check && node --test filament_app/tests/*.test.mjs >/dev/null) || {
+    echo "error: the wallet page is not the build of its sources, or its tests fail" >&2
+    return 1
+  }
+}
+
 apply_filament_sync() {
   local sha="$1"
   local backup
@@ -390,6 +419,9 @@ apply_filament_sync() {
       rsync -a --delete --exclude target --exclude .DS_Store \
         "$backup/crates/$crate/" "$ROOT/crates/$crate/"
     done
+    rm -rf "$ROOT/filament_app" "$ROOT/scripts/ui"
+    [[ ! -d "$backup/filament_app" ]] || cp -R "$backup/filament_app" "$ROOT/filament_app"
+    [[ ! -d "$backup/ui" ]] || cp -R "$backup/ui" "$ROOT/scripts/ui"
     # restore VERSION if we wrote it
     if [[ -f "$backup/VERSION" ]]; then
       cp "$backup/VERSION" "$ROOT/VERSION"
@@ -398,6 +430,8 @@ apply_filament_sync() {
   }
 
   cp "$ROOT/VERSION" "$backup/VERSION" 2>/dev/null || true
+  [[ ! -d "$ROOT/filament_app" ]] || cp -R "$ROOT/filament_app" "$backup/filament_app"
+  [[ ! -d "$ROOT/scripts/ui" ]] || cp -R "$ROOT/scripts/ui" "$backup/ui"
 
   if ! command -v rsync >/dev/null; then
     echo "error: rsync is required for --apply" >&2
@@ -474,6 +508,12 @@ PY2
   echo "  publish the technical reference as docs/reference.md"
   mkdir -p "$ROOT/docs"
   cp "$SHISHA/crates/filament/src/mmr_client/README.md" "$ROOT/docs/reference.md"
+
+  echo "  copy the wallet page (filament_app/, scripts/ui/)"
+  if ! apply_app_sync; then
+    cleanup_on_fail
+    return 1
+  fi
 
   echo "  boundary check --strict"
   if ! "$CHECK" --strict; then

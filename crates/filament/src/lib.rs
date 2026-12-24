@@ -104,6 +104,7 @@ pub use mmr_client::filament_server::{
     load_config_from_disk,
     parse_host_port,
     save_filament_config,
+    AlertCenter,
     F2fInboxItem,
     FilamentNodeConfig,
     FilamentRuntime,

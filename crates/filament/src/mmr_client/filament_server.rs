@@ -27,9 +27,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, RwLock};
 
+use crate::mmr_client::alerts::{self, Alert};
 use crate::mmr_client::chain_handler::{ChainState, ChainType};
 use crate::mmr_client::filament_wallet::{FilamentWallet, MultiShardLegPlan, SendRequest};
 use crate::mmr_client::keystone_submit;
+use crate::mmr_client::app_page;
 use crate::mmr_client::local_access;
 use crate::mmr_client::multi_chain_client::{ChainSyncStatus, ClientEvent, MultiChainClient};
 
@@ -834,57 +836,7 @@ pub(crate) async fn promote_answered_wallet_endpoints(
 
 // ── Notification ring ─────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Notification {
-    pub id: u64,
-    pub ts_ms: u64,
-    pub severity: String,
-    pub category: String,
-    pub title: String,
-    pub body: String,
-    pub view_hint: Option<String>,
-}
-
-pub struct NotifRing {
-    items: VecDeque<Notification>,
-    next_id: u64,
-}
-
-impl NotifRing {
-    pub fn new() -> Self {
-        Self { items: VecDeque::new(), next_id: 1 }
-    }
-
-    pub fn push(&mut self, severity: &str, category: &str, title: &str, body: &str, view_hint: Option<&str>) {
-        let id = self.next_id;
-        self.next_id += 1;
-        self.items.push_front(Notification {
-            id,
-            ts_ms: now_ms(),
-            severity: severity.into(),
-            category: category.into(),
-            title: title.into(),
-            body: body.into(),
-            view_hint: view_hint.map(String::from),
-        });
-        if self.items.len() > 200 {
-            self.items.pop_back();
-        }
-    }
-
-    pub fn since(&self, since_id: u64, n: usize, severity_filter: Option<&str>) -> Vec<Notification> {
-        self.items.iter()
-            .filter(|item| item.id > since_id)
-            .filter(|item| severity_filter.map_or(true, |s| item.severity == s))
-            .take(n)
-            .cloned()
-            .collect()
-    }
-
-    pub fn critical_count(&self) -> usize {
-        self.items.iter().filter(|n| n.severity == "CRITICAL").count()
-    }
-}
+pub use crate::mmr_client::alerts::{NotifRing, Notification};
 
 // ── Log ring ──────────────────────────────────────────────────────────────────
 
@@ -1071,6 +1023,54 @@ pub struct PendingTxMeta {
     spent_outpoints: Vec<crate::mmr_client::filament_wallet::SpentOutpoint>,
     #[serde(default)]
     beacon: bool,
+}
+
+impl PendingTxMeta {
+    fn new(
+        txid: String,
+        shard_id: u16,
+        amount_atoms: u64,
+        tx_hex: String,
+        spent_outpoints: Vec<crate::mmr_client::filament_wallet::SpentOutpoint>,
+        beacon: bool,
+    ) -> Self {
+        Self { txid, shard_id, amount_atoms, submitted_ms: now_ms(), seen_in_mempool: false, tx_hex, spent_outpoints, beacon }
+    }
+}
+
+/// The desktop app's alerts and the sends it still watches. The HTTP server keeps the same two in
+/// [`FilamentAppState`].
+#[derive(Clone)]
+pub struct AlertCenter {
+    pub notifs: Arc<Mutex<NotifRing>>,
+    pending_txids: Arc<Mutex<HashMap<String, PendingTxMeta>>>,
+}
+
+impl Default for AlertCenter {
+    fn default() -> Self {
+        Self { notifs: Arc::new(Mutex::new(NotifRing::new())), pending_txids: Arc::default() }
+    }
+}
+
+impl AlertCenter {
+    pub fn alert(&self, a: Alert) {
+        if let Ok(mut r) = self.notifs.lock() { r.alert(a); }
+    }
+
+    /// Watch a transaction this wallet sent: alerts when it enters a block, leaves it, and is confirmed.
+    pub fn watch_outbound(
+        &self,
+        txid: String,
+        shard_id: u16,
+        amount_atoms: u64,
+        tx_hex: String,
+        spent_outpoints: Vec<crate::mmr_client::filament_wallet::SpentOutpoint>,
+        beacon: bool,
+    ) {
+        if let Ok(mut map) = self.pending_txids.lock() {
+            map.insert(txid.clone(), PendingTxMeta::new(txid, shard_id, amount_atoms, tx_hex, spent_outpoints, beacon));
+        }
+    }
 }
 
 /// F-IDX-1 / FI-5: does this history row belong to the watched send?
@@ -2492,6 +2492,11 @@ impl FilamentAppState {
         notifs.push("INFO", "system", "Filament started",
             &format!("Light client online — network: {}", config.network), Some("settings"));
         logs.push("INFO", &format!("Filament light client started; network={}", config.network), "filament");
+        if config.network != "mainnet" {
+            let note = format!("'{}' is a test network: its coins have no value", config.network);
+            log::info!("Filament: {note}");
+            logs.push("INFO", &note, "filament");
+        }
         if let Some(ep) = &config.keystone_endpoint {
             logs.push("INFO", &format!("Keystone delegate: {}", ep), "filament");
         }
@@ -2556,6 +2561,10 @@ impl FilamentAppState {
         if let Ok(mut r) = self.notifs.lock() { r.push(severity, category, title, body, hint); }
     }
 
+    fn alert(&self, a: Alert) {
+        if let Ok(mut r) = self.notifs.lock() { r.alert(a); }
+    }
+
     /// FI-5: register a txid for mempool/confirmation tracking and emit `tx_pending` SSE.
     ///
     /// Pass empty `tx_hex` when unknown — stage lookup then fails until the caller
@@ -2576,17 +2585,9 @@ impl FilamentAppState {
         beacon: bool,
     ) {
         if let Ok(mut map) = self.pending_txids.lock() {
-            map.insert(txid.clone(), PendingTxMeta {
-                txid: txid.clone(),
-                shard_id,
-                amount_atoms,
-                submitted_ms: SystemTime::now()
-                    .duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64,
-                seen_in_mempool: false,
-                tx_hex,
-                spent_outpoints,
-                beacon,
-            });
+            map.insert(txid.clone(), PendingTxMeta::new(
+                txid.clone(), shard_id, amount_atoms, tx_hex, spent_outpoints, beacon,
+            ));
         }
         let _ = self.sse_tx.send(json!({
             "type":         "tx_pending",
@@ -2630,17 +2631,22 @@ impl FilamentRuntime {
     pub async fn run_background_loop(
         self,
         peer_cache: Arc<RwLock<Option<crate::peer_cache::PeerCache>>>,
+        alert_center: AlertCenter,
     ) {
         let mut interval = tokio::time::interval(Duration::from_secs(5));
         let mut wallet_tick: u32 = 0;
         let mut sync_peer_tick: u32 = 0;
+        let mut watch = PendingWatch::default();
         loop {
             interval.tick().await;
 
             wallet_tick += 1;
             if wallet_tick >= 6 {
                 wallet_tick = 0;
-                self.refresh_wallet_from_keystone().await.ok();
+                let refreshed = self.refresh_wallet_from_keystone().await;
+                if let (Ok(outcome), Ok(mut r)) = (&refreshed, alert_center.notifs.lock()) {
+                    r.alert_while("wallet-endpoints", outcome.disagreement, alerts::wallet_endpoints_disagree());
+                }
                 let cfg = self.config.read().await.clone();
                 let data_dir = std::path::PathBuf::from(&cfg.data_dir);
                 let wallet = self.wallet.read().await;
@@ -2660,7 +2666,9 @@ impl FilamentRuntime {
                     cfg.required_keystones(),
                     cfg.thin_sync,
                 ).await;
+                self.check_held_payments(&data_dir, &alert_center.notifs).await;
             }
+            self.watch_pending_txs(&alert_center.pending_txids, &alert_center.notifs, &mut watch, |_| {}).await;
 
             sync_peer_tick += 1;
             if sync_peer_tick >= 6 {
@@ -2671,6 +2679,9 @@ impl FilamentRuntime {
                     .await;
                 drop(cache);
                 for (label, result) in results {
+                    if let (Ok(outcome), Ok(mut r)) = (&result, alert_center.notifs.lock()) {
+                        r.alert_while(&format!("peers:{label}"), outcome.disagreement, alerts::chain_peers_disagree(&label));
+                    }
                     log_reconciliation_tracing(&label, result);
                 }
             }
@@ -2695,6 +2706,119 @@ impl FilamentRuntime {
                     }
                 }
             }
+        }
+    }
+
+    /// FI-5: compare the sends still watched with the wallet history, raise alerts for what changed and hand
+    /// each change to `event` (the HTTP server streams them).
+    async fn watch_pending_txs(
+        &self,
+        pending_txids: &Mutex<HashMap<String, PendingTxMeta>>,
+        notifs: &Mutex<NotifRing>,
+        watch: &mut PendingWatch,
+        event: impl Fn(Value),
+    ) {
+        const STALE_MS: u64 = 86_400_000; // 24 h
+        let pending: Vec<PendingTxMeta> =
+            pending_txids.lock().map(|g| g.values().cloned().collect()).unwrap_or_default();
+        if pending.is_empty() {
+            return;
+        }
+        let depth = effective_confirmation_depth(self.config.read().await.confirmation_depth);
+        let mut history = self.wallet.read().await.history().to_vec();
+        if let Some(accounts) = &self.accounts {
+            for w in accounts.read().await.extra_wallets() {
+                history.extend(w.read().await.history().iter().cloned());
+            }
+        }
+        let alert = |a: Alert| {
+            if let Ok(mut r) = notifs.lock() { r.alert(a); }
+        };
+        let now = now_ms();
+        let mut done: Vec<String> = Vec::new();
+        let mut in_mempool: Vec<String> = Vec::new();
+
+        for meta in &pending {
+            if now.saturating_sub(meta.submitted_ms) > STALE_MS {
+                done.push(meta.txid.clone());
+                watch.forget(&meta.txid);
+                continue;
+            }
+            // F-IDX-1: indexer history has empty txid — match spend rows by
+            // the outpoints this send spent. Fall back to txid for legacy /
+            // local-only rows that still carry one.
+            let entry = history.iter().find(|h| pending_matches_history(meta, h));
+            // W-8: do not call 1-conf "confirmed". Entering a block is announced once, progress goes
+            // out as `tx_pending`, and "confirmed" waits for `confirmation_depth`.
+            let row = entry.map(|e| (e.confirmations, e.height));
+            let action = watch.observe(&meta.txid, row, history.is_empty(), depth, meta.seen_in_mempool);
+            let (confirmations, height) = row.unwrap_or((0, None));
+            let progress = |kind: &str| {
+                json!({
+                    "type":          kind,
+                    "txid":          meta.txid,
+                    "shard_id":      meta.shard_id,
+                    "confirmations": confirmations,
+                    "height":        height,
+                })
+            };
+            match action {
+                WatchAction::Confirmed => {
+                    done.push(meta.txid.clone());
+                    alert(alerts::tx_confirmed(&meta.txid, confirmations));
+                    event(progress("tx_confirmed"));
+                }
+                WatchAction::EnteredBlock => {
+                    alert(alerts::tx_in_block(&meta.txid, confirmations, depth));
+                    event(progress("tx_pending"));
+                }
+                WatchAction::Progress => event(progress("tx_pending")),
+                WatchAction::LeftBlock => {
+                    alert(alerts::tx_left_block(&meta.txid));
+                    event(progress("tx_left_block"));
+                }
+                WatchAction::Mempool => {
+                    in_mempool.push(meta.txid.clone());
+                    event(json!({ "type": "tx_mempool", "txid": meta.txid, "shard_id": meta.shard_id }));
+                }
+                WatchAction::Quiet => {}
+            }
+        }
+
+        if let Ok(mut map) = pending_txids.lock() {
+            for id in &done { map.remove(id); }
+            for id in &in_mempool {
+                if let Some(m) = map.get_mut(id) { m.seen_in_mempool = true; }
+            }
+        }
+    }
+
+    /// Raise alerts for held payments of every account that are late, at risk or never settled, without
+    /// anyone opening the Providers screen. The chain client is not held while the nodes are asked. While
+    /// nodes are configured and none answers, a payment is not judged: it may have settled already.
+    async fn check_held_payments(&self, data_dir: &std::path::Path, notifs: &Mutex<NotifRing>) {
+        let (http, endpoints) = {
+            let w = self.wallet.read().await;
+            (w.http_client().clone(), w.keystone_endpoints().to_vec())
+        };
+        for dir in crate::wallet::accounts::all_account_data_dirs(data_dir) {
+            let Ok(store) = EscrowStore::open(&dir) else { continue };
+            let views = {
+                let client = self.client.read().await;
+                escrow_api::list(&store, &client, &http, &[]).await
+            };
+            let mut views = match views {
+                Ok(v) => v,
+                Err(e) => {
+                    log::warn!("held payments: {e}");
+                    continue;
+                }
+            };
+            for v in &mut views {
+                let unanswered = escrow_api::refresh_from_nodes(v, &http, &endpoints).await;
+                v.payments.retain(|p| !unanswered.contains(&p.payment.payment_request_id));
+            }
+            if let Ok(mut r) = notifs.lock() { r.alert_held_payments(&views); }
         }
     }
 
@@ -3714,9 +3838,7 @@ async fn wallet_send(
     match answer {
         Ok(answer) => {
             let resp = signed.response(&req, &answer);
-            let preview = &req.to[..8.min(req.to.len())];
-            s.notify("INFO", "wallet", "Transaction submitted",
-                &format!("Sent {} atoms to {}…", amount_atoms, preview), Some("wallet"));
+            s.alert(alerts::tx_submitted(amount_atoms, &req.to));
             // FI-5 + F-IDX-1/2: spent outpoints for history match; signed record for stage.
             s.watch_outbound(
                 resp.txid.clone(),
@@ -4592,7 +4714,7 @@ async fn sync_status(State(s): State<FilamentAppState>) -> impl IntoResponse {
 /// expansion votes), so it is "at genesis", never "now".
 /// `genesis_hash` is the weighted beacon genesis hash, the form `genesis_miner` prints and the run
 /// manifest and the portal card publish, so the Network view can compare them.
-fn network_info_json(network: &str, genesis_file: Option<&str>) -> Value {
+pub fn network_info_json(network: &str, genesis_file: Option<&str>) -> Value {
     use network_common::common::genesis::GenesisGenerator;
     match beacon_genesis_config(network, genesis_file) {
         Ok(g) => json!({
@@ -4604,6 +4726,11 @@ fn network_info_json(network: &str, genesis_file: Option<&str>) -> Value {
         }),
         Err(e) => json!({ "network": network, "error": e }),
     }
+}
+
+/// The network a genesis file is for, spelled as in the config (`testnet2`, `testnet-stress`, …).
+pub fn genesis_file_network(path: &str) -> Option<String> {
+    beacon_genesis_config("", Some(path)).ok().map(|g| g.network_id.as_str().to_string())
 }
 
 /// `GET /network` — the network this Filament was started for and its genesis shard count. The UI uses
@@ -5077,13 +5204,7 @@ pub async fn proofs_verify(
         let cfg = s.config.read().await;
         verify_output_with_config(&s.client, &cfg, req.shard_id, height, output_idx, recipient, req.amount_atoms).await
     };
-    s.notify(
-        if verdict.valid { "INFO" } else { "WARN" },
-        "proof",
-        if verdict.valid { "Proof verified" } else { "Proof failed" },
-        &format!("shard {} height {} output {} ({})", req.shard_id, height, output_idx, verdict.assurance),
-        Some("proofs"),
-    );
+    s.alert(alerts::proof_checked(verdict.valid, req.shard_id, height, output_idx, verdict.assurance));
     (StatusCode::OK, Json(verdict)).into_response()
 }
 
@@ -5098,12 +5219,8 @@ async fn notifications(
     State(s): State<FilamentAppState>,
     Query(q): Query<NotifsQuery>,
 ) -> impl IntoResponse {
-    let ring = s.notifs.lock().unwrap();
-    let items = ring.since(q.since.unwrap_or(0), q.n.unwrap_or(50), q.severity.as_deref());
-    let critical_unread = ring.critical_count();
-    let last_id = ring.next_id.saturating_sub(1);
-    drop(ring);
-    Json(json!({ "items": items, "critical_unread": critical_unread, "last_id": last_id }))
+    let page = s.notifs.lock().unwrap().page(q.since.unwrap_or(0), q.n.unwrap_or(50), q.severity.as_deref());
+    Json(page)
 }
 
 #[derive(Deserialize)]
@@ -5232,7 +5349,7 @@ async fn wallet_broadcast(
                 }
             }
             let txid = json.get("txid").and_then(|v| v.as_str()).unwrap_or(&txid).to_string();
-            s.notify("INFO", "wallet", "Transaction broadcast", &format!("tx {}… accepted by Keystone", &txid[..8.min(txid.len())]), Some("wallet"));
+            s.alert(alerts::tx_broadcast(&txid));
             s.watch_outbound(txid, req.shard_id, 0, req.tx_hex.clone(), Vec::new(), req.beacon);
             (StatusCode::OK, Json(json)).into_response()
         }
@@ -5859,36 +5976,9 @@ async fn escrow_list(
         escrow_api::list(&store, &client, &http, &endpoints).await
     };
     if let Ok(views) = &r {
-        notify_held_payments(&s, views);
+        if let Ok(mut r) = s.notifs.lock() { r.alert_held_payments(views); }
     }
     escrow_reply(r)
-}
-
-/// One notification per held payment and state change into `late`, `at_risk` or `recoverable`.
-fn notify_held_payments(s: &FilamentAppState, views: &[escrow_api::EscrowView]) {
-    static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<(String, &'static str)>>> =
-        std::sync::OnceLock::new();
-    let mut seen = SEEN.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
-    for v in views {
-        for p in &v.payments {
-            let (severity, title, body) = match p.state {
-                "late" => ("WARN", "Held payment not in a block yet", format!(
-                    "payment {} passed its settle-by height {} — the provider should have broadcast it",
-                    p.payment.payment_request_id, p.payment.settle_by_height)),
-                "at_risk" => ("CRITICAL", "Held payment at risk", format!(
-                    "payment {} is still not in a block {} blocks after settle-by {}; contact {} — from height {} you can recover the escrow",
-                    p.payment.payment_request_id, v.margins.inclusion_blocks, p.payment.settle_by_height,
-                    v.record.provider_label, v.record.unlock_height)),
-                "recoverable" => ("CRITICAL", "Held payment never settled", format!(
-                    "payment {} was not completed before height {}; recover the escrow outputs",
-                    p.payment.payment_request_id, v.record.unlock_height)),
-                _ => continue,
-            };
-            if seen.insert((p.payment.payment_request_id.clone(), p.state)) {
-                s.notify(severity, "wallet", title, &body, Some("providers"));
-            }
-        }
-    }
 }
 
 /// POL-3: what a policy admit check needs from AppState. A channel error (e.g. a mistyped issuer
@@ -6072,18 +6162,7 @@ async fn sam_set_meta(
     let http = reqwest::Client::new();
     match keystone_submit::submit_raw_tx(&http, &endpoints, None, signed.bytes.clone()).await {
         Ok(answer) => {
-            s.notify(
-                "INFO",
-                "sam",
-                "SAM SetMeta submitted",
-                &format!(
-                    "slot {} meta_hash={}… (account {}…)",
-                    signed.slot_id,
-                    &signed.meta_hash_hex[..8.min(signed.meta_hash_hex.len())],
-                    &owner[..8.min(owner.len())]
-                ),
-                Some("providers"),
-            );
+            s.alert(alerts::sam_set_meta(signed.slot_id, &signed.meta_hash_hex, &owner));
             s.watch_outbound(
                 signed.txid.clone(),
                 0,
@@ -6161,18 +6240,7 @@ async fn sam_rent(
     let http = reqwest::Client::new();
     match keystone_submit::submit_raw_tx(&http, &endpoints, None, signed.bytes.clone()).await {
         Ok(answer) => {
-            s.notify(
-                "INFO",
-                "sam",
-                "SAM Rent submitted",
-                &format!(
-                    "slot {} deposit={} atoms (account {}…)",
-                    signed.slot_id,
-                    signed.deposit_atoms,
-                    &owner[..8.min(owner.len())]
-                ),
-                Some("providers"),
-            );
+            s.alert(alerts::sam_rent(signed.slot_id, signed.deposit_atoms, &owner));
             s.watch_outbound(
                 signed.txid.clone(),
                 0,
@@ -6298,13 +6366,7 @@ async fn sam_owner_op(
     let http = reqwest::Client::new();
     match keystone_submit::submit_raw_tx(&http, &endpoints, None, signed.bytes.clone()).await {
         Ok(answer) => {
-            s.notify(
-                "INFO",
-                "sam",
-                &format!("SAM {what} submitted"),
-                &format!("slot {} (account {}…)", signed.slot_id, &owner[..8.min(owner.len())]),
-                Some("providers"),
-            );
+            s.alert(alerts::sam_owner_op(what, signed.slot_id, &owner));
             s.watch_outbound(signed.txid.clone(), 0, 0, signed.tx_hex.clone(), signed.spent_outpoints.clone(), true);
             if let Some(obj) = body.as_object_mut() {
                 obj.insert(
@@ -6455,8 +6517,7 @@ async fn escrow_open(
         escrow_api::open(&store, &wallet, &client, &req, Some(&ctx)).await
     };
     if let Ok(v) = &r {
-        s.notify("INFO", "wallet", "Escrow policy stored",
-            &format!("escrow {} — back up the policy before funding", v.record.id), Some("providers"));
+        s.alert(alerts::escrow_stored(&v.record.id));
         // IPP-WATCH-1: have Keystone push the funding outputs of this escrow.
         register_escrow_watches(&mut *s.client.write().await, &a.dir);
     }
@@ -6485,8 +6546,7 @@ async fn ipp_open(
         ipp_api::open(&store, &wallet, &client, &req, Some(&ctx)).await
     };
     if let Ok(v) = &r {
-        s.notify("INFO", "wallet", "Balance opened with provider",
-            &format!("escrow {} — fund {} (policy hash), then tell the provider", v.record.id, v.record.policy_hash_hex), Some("providers"));
+        s.alert(alerts::provider_balance_opened(&v.record.id, &v.record.policy_hash_hex));
         register_escrow_watches(&mut *s.client.write().await, &a.dir);
     }
     escrow_reply(r)
@@ -6516,8 +6576,7 @@ async fn ipp_pay(
     let client = s.client.read().await;
     let r = ipp_api::pay(&store, &wallet, &client, &id, &req).await;
     if let Ok(v) = &r {
-        s.notify("INFO", "wallet", "Payment committed by provider",
-            &format!("tx {}… — the provider completes it when the merchant confirms delivery", &v.txid[..8]), Some("providers"));
+        s.alert(alerts::provider_committed(&v.txid));
     }
     escrow_reply(r)
 }
@@ -6643,8 +6702,7 @@ async fn ipp_dispute(
         ipp_api::dispute(&wallet, &store, &client, &id, &req).await
     };
     if let Ok(v) = &r {
-        s.notify("INFO", "wallet", "Dispute opened",
-            &format!("payment {} — case {}; the provider holds it", v.payment_request_id, v.case_ref), Some("providers"));
+        s.alert(alerts::dispute_opened(&v.payment_request_id, &v.case_ref));
     }
     escrow_reply(r)
 }
@@ -6723,8 +6781,7 @@ async fn escrow_pay(
     let client = s.client.read().await;
     let r = escrow_api::pay(&store, &wallet, &client, &id, &req).await;
     if let Ok(v) = &r {
-        s.notify("INFO", "wallet", "Escrow payment signed (payer half)",
-            &format!("tx {}… — waiting for the provider's signature", &v.txid[..8]), Some("providers"));
+        s.alert(alerts::escrow_half_signed(&v.txid));
     }
     escrow_reply(r)
 }
@@ -6749,8 +6806,7 @@ async fn escrow_recover(
                 if let Some(shard) = resp.shard_id {
                     s.watch_tx(resp.txid.clone(), shard, 0);
                 }
-                s.notify("INFO", "wallet", "Escrow recovery broadcast",
-                    &format!("tx {}… returns {} atoms", &resp.txid[..8], resp.value_atoms), Some("providers"));
+                s.alert(alerts::escrow_recovered(&resp.txid, resp.value_atoms));
                 resp.broadcast = Some(v);
             }
             Err(e) => return escrow_error(e),
@@ -7085,17 +7141,11 @@ fn log_reconciliation_result(
     label: &str,
     result: Result<crate::mmr_client::multi_chain_client::ReconciliationOutcome, String>,
 ) {
+    if let (Ok(outcome), Ok(mut r)) = (&result, s.notifs.lock()) {
+        r.alert_while(&format!("peers:{label}"), outcome.disagreement, alerts::chain_peers_disagree(label));
+    }
     match &result {
         Ok(outcome) if outcome.disagreement => {
-            s.notify(
-                "WARN",
-                category,
-                "Keystone peers disagree on chain state",
-                &format!(
-                    "Configured Keystone light-client endpoints reported different {label} chain weight or tip height — one may be stale, lagging, or withholding a heavier chain."
-                ),
-                Some(category),
-            );
             s.log(
                 "WARN",
                 &format!(
@@ -7124,6 +7174,17 @@ fn log_reconciliation_result(
             );
         }
         Err(_) => {}
+    }
+}
+
+/// Check held payments every 30 s, apart from [`background_task`]: a slow node must not hold up the sync.
+async fn held_payment_task(s: FilamentAppState) {
+    let mut interval = tokio::time::interval(Duration::from_secs(30));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        interval.tick().await;
+        let data_dir = std::path::PathBuf::from(&s.config.read().await.data_dir);
+        s.runtime().check_held_payments(&data_dir, &s.notifs).await;
     }
 }
 
@@ -7233,11 +7294,12 @@ async fn background_task(s: FilamentAppState) {
         wallet_tick += 1;
         if wallet_tick >= 6 {
             wallet_tick = 0;
-            match s.runtime().refresh_wallet_from_keystone().await {
+            let refreshed = s.runtime().refresh_wallet_from_keystone().await;
+            if let (Ok(outcome), Ok(mut r)) = (&refreshed, s.notifs.lock()) {
+                r.alert_while("wallet-endpoints", outcome.disagreement, alerts::wallet_endpoints_disagree());
+            }
+            match refreshed {
                 Ok(outcome) if outcome.disagreement => {
-                    s.notify("WARN", "wallet", "Keystone endpoints disagree",
-                        "Configured Keystone endpoints returned different wallet data for this address — one may be stale, lagging, or censoring. Cross-check before trusting a large balance change.",
-                        Some("wallet"));
                     s.log("WARN", &format!(
                         "Wallet refresh: {} endpoint(s) responded, disagreement detected",
                         outcome.responded.len()), "wallet");
@@ -7282,102 +7344,12 @@ async fn background_task(s: FilamentAppState) {
         }
 
         // FI-5: mempool watch — compare pending txids against wallet history every tick.
-        {
-            let now_ms = SystemTime::now().duration_since(UNIX_EPOCH)
-                .unwrap_or_default().as_millis() as u64;
-            let stale_ms = 86_400_000u64; // 24 h
-
-            let pending_snap: Vec<PendingTxMeta> = {
-                let map = s.pending_txids.lock();
-                map.map(|g| g.values().cloned().collect()).unwrap_or_default()
-            };
-
-            if !pending_snap.is_empty() {
-                let conf_depth = {
-                    let cfg = s.config.read().await;
-                    effective_confirmation_depth(cfg.confirmation_depth)
-                };
-                let mut history = s.wallet.read().await.history().to_vec();
-                for w in s.accounts.read().await.extra_wallets() {
-                    history.extend(w.read().await.history().iter().cloned());
-                }
-                let mut confirmed_ids: Vec<String> = Vec::new();
-                let mut mempool_ids:   Vec<String> = Vec::new();
-                let mut stale_ids:     Vec<String> = Vec::new();
-
-                for meta in &pending_snap {
-                    if now_ms.saturating_sub(meta.submitted_ms) > stale_ms {
-                        stale_ids.push(meta.txid.clone());
-                        continue;
-                    }
-                    // F-IDX-1: indexer history has empty txid — match spend rows by
-                    // the outpoints this send spent. Fall back to txid for legacy /
-                    // local-only rows that still carry one.
-                    let entry = history.iter().find(|h| pending_matches_history(meta, h));
-                    // W-8: do not call 1-conf "confirmed". Entering a block is announced once, progress goes
-                    // out as `tx_pending`, and "confirmed" waits for `confirmation_depth`.
-                    let row = entry.map(|e| (e.confirmations, e.height));
-                    let action = watch.observe(
-                        &meta.txid, row, history.is_empty(), conf_depth, meta.seen_in_mempool,
-                    );
-                    let short = &meta.txid[..8.min(meta.txid.len())];
-                    let progress = |kind: &str| {
-                        let (confirmations, height) = row.unwrap_or((0, None));
-                        json!({
-                            "type":          kind,
-                            "txid":          meta.txid,
-                            "shard_id":      meta.shard_id,
-                            "confirmations": confirmations,
-                            "height":        height,
-                        })
-                        .to_string()
-                    };
-                    match action {
-                        WatchAction::Confirmed => {
-                            confirmed_ids.push(meta.txid.clone());
-                            s.notify("INFO", "wallet", "Transaction confirmed",
-                                &format!("txid {short}… confirmed ({} confs)", row.map_or(0, |r| r.0)),
-                                Some("wallet"));
-                            let _ = s.sse_tx.send(progress("tx_confirmed"));
-                        }
-                        WatchAction::EnteredBlock => {
-                            s.notify("INFO", "wallet", "Payment is in a block",
-                                &format!("txid {short}… is in a block ({} of {conf_depth} confirmations)",
-                                    row.map_or(0, |r| r.0)),
-                                Some("wallet"));
-                            let _ = s.sse_tx.send(progress("tx_pending"));
-                        }
-                        WatchAction::Progress => {
-                            let _ = s.sse_tx.send(progress("tx_pending"));
-                        }
-                        WatchAction::LeftBlock => {
-                            s.notify("WARN", "wallet", "Payment no longer seen in a block",
-                                &format!("txid {short}… was in a block and is not now; it may have been \
-                                    reorganised out. Still watching."),
-                                Some("wallet"));
-                            let _ = s.sse_tx.send(progress("tx_left_block"));
-                        }
-                        WatchAction::Mempool => {
-                            mempool_ids.push(meta.txid.clone());
-                            let _ = s.sse_tx.send(json!({
-                                "type":     "tx_mempool",
-                                "txid":     meta.txid,
-                                "shard_id": meta.shard_id,
-                            }).to_string());
-                        }
-                        WatchAction::Quiet => {}
-                    }
-                }
-
-                if let Ok(mut map) = s.pending_txids.lock() {
-                    for id in &confirmed_ids { map.remove(id); }
-                    for id in &stale_ids    { map.remove(id); watch.forget(id); }
-                    for id in &mempool_ids  {
-                        if let Some(m) = map.get_mut(id) { m.seen_in_mempool = true; }
-                    }
-                }
-            }
-        }
+        s.runtime().watch_pending_txs(
+            &s.pending_txids,
+            &s.notifs,
+            &mut watch,
+            |event| { let _ = s.sse_tx.send(event.to_string()); },
+        ).await;
 
         // G-4: invoice expiry pruning every 5 min (60 ticks × 5 s)
         {
@@ -7536,6 +7508,7 @@ pub async fn start_server(
     }
 
     tokio::spawn(background_task(state.clone()));
+    tokio::spawn(held_payment_task(state.clone()));
 
     let app = Router::new()
         .route("/health",           get(health))
@@ -7592,11 +7565,15 @@ pub async fn start_server(
         .route("/f2f/payment-proof",       post(f2f_payment_proof))
         .with_state(state);
     // Every route: refuse web pages that are not allowed to use this wallet.
-    let app = local_access::protect(app, local_access::LocalAccessPolicy::from_env());
+    let policy = local_access::LocalAccessPolicy::from_env();
+    let app = local_access::protect(app.merge(app_page::routes(&policy)), policy);
 
     let addr = format!("127.0.0.1:{}", port);
     info!("Filament HTTP server listening on http://{}", addr);
     let listener = tokio::net::TcpListener::bind(&addr).await?;
+    if app_page::included() {
+        info!("Open http://{} in a browser on this computer to use the wallet", addr);
+    }
     axum::serve(listener, app).await?;
     Ok(())
 }
@@ -8146,6 +8123,60 @@ mod escrow_route_tests {
         assert!(!key.exists());
     }
 
+    /// Every account is checked; a payment is judged only once a node answers, and announced once.
+    #[tokio::test]
+    async fn held_payments_are_checked_for_every_account_once_a_node_answers() {
+        use crate::wallet::escrow::{EscrowOutpoint, HeldPayment};
+        use network_common::common::ipp::{Outpoint, SignedMessage};
+        let dir = tempfile::tempdir().unwrap();
+        let s = state(dir.path(), true).await;
+        let acct_id = s.accounts.write().await.create("Payer", "passphrase1").await.unwrap().id;
+        // The chain is at height 0, so a settle-by height of 0 has passed.
+        for (base, id, height) in [
+            (dir.path().to_path_buf(), "main-late", 5),
+            (dir.path().to_path_buf(), "main-settled", 6),
+            (dir.path().join("account_data").join(&acct_id), "extra-late", 7),
+        ] {
+            let store = EscrowStore::open(&base).unwrap();
+            let policy = network_common::common::crypto::escrow::EscrowPolicy {
+                sender_pk: [1; 32], provider_pk: [2; 32], unlock_height: 500 + height,
+            };
+            let rec = store.add(&policy, None, "Northwind").unwrap();
+            store.add_outpoint(&rec.id, EscrowOutpoint { height, output_idx: 0, value_atoms: 700 }).unwrap();
+            store.add_held_payment(&rec.id, HeldPayment {
+                payment_request_id: id.into(), txid_hex: String::new(), merchant_hex: String::new(),
+                amount_atoms: 1, fee_atoms: 1, outpoints: vec![Outpoint { height, output_idx: 0 }],
+                window_end_height: 0, settle_by_height: 0, created_at_ms: 0,
+                commitment: SignedMessage { msg_type: String::new(), body: String::new(), signer_pk_hex: String::new(), sig_hex: String::new() },
+                dispute_case_ref: None,
+            }).unwrap();
+        }
+        let bodies = || -> Vec<String> { s.notifs.lock().unwrap().since(0, 50, None).into_iter().filter(|n| n.title.starts_with("Held payment")).map(|n| n.body).collect() };
+
+        s.wallet.write().await.set_keystone_endpoints(vec!["http://127.0.0.1:1".into()]);
+        s.runtime().check_held_payments(dir.path(), &s.notifs).await;
+        assert!(bodies().is_empty(), "no node answered: {:?}", bodies());
+
+        let app = Router::new().route("/chain/utxo/{h}/{i}", get(|axum::extract::Path((h, _)): axum::extract::Path<(u32, u16)>| async move {
+            Json(if h == 6 { json!({ "spent": true }) } else { json!({ "spent": false, "value": 700, "recipient": "" }) })
+        }));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        s.wallet.write().await.set_keystone_endpoints(vec![url]);
+        // The task itself: its first round comes at once.
+        let task = tokio::spawn(held_payment_task(s.clone()));
+        for _ in 0..100 {
+            if bodies().len() == 2 { break }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        task.abort();
+        s.runtime().check_held_payments(dir.path(), &s.notifs).await;
+        let got = bodies();
+        assert_eq!(got.len(), 2, "each once: {got:?}");
+        assert!(got.iter().any(|b| b.contains("main-late")) && got.iter().any(|b| b.contains("extra-late")), "{got:?}");
+    }
+
     /// Merchant inbox v0 routes: empty inbox, agreements CRUD, and the Accept gate on check.
     #[tokio::test]
     async fn merchant_inbox_and_agreement_routes() {
@@ -8607,6 +8638,31 @@ mod accounts_route_tests {
         state.runtime().refresh_wallet_from_keystone().await.ok();
         let to = "77".repeat(32);
         (state, seen, to, dir)
+    }
+
+    /// The desktop app keeps its alerts in an [`AlertCenter`]: a send is announced in a block, then confirmed.
+    #[tokio::test]
+    async fn desktop_alerts_follow_a_send_to_its_confirmation() {
+        let (state, _seen, _to, _dir) = funded_main_wallet().await;
+        let rt = state.runtime();
+        let center = AlertCenter::default();
+        let txid = "9f3c11aa".repeat(8);
+        center.watch_outbound(txid.clone(), 0, 5, String::new(), Vec::new(), false);
+        let mut row = crate::mmr_client::filament_wallet::TxHistoryEntry {
+            id: 1, txid, kind: "send".into(), value: -0.1, from: String::new(), to: String::new(), height: Some(10),
+            confirmations: 0, fee: 0.0, shard_id: 0, beacon: false, ts_ms: 0, output_created_height: None, output_idx: None,
+        };
+        let mut watch = PendingWatch::default();
+        for confirmations in [1, 1, 2, 6, 7] {
+            row.confirmations = confirmations;
+            state.wallet.write().await.set_history(vec![row.clone()]);
+            rt.watch_pending_txs(&center.pending_txids, &center.notifs, &mut watch, |_| {}).await;
+        }
+        let page = center.notifs.lock().unwrap().page(0, 50, None);
+        let titles: Vec<_> = page.items.iter().map(|n| n.title.as_str()).collect();
+        assert_eq!(titles, ["Transaction confirmed", "Payment is in a block"]);
+        assert_eq!(page.items[1].body, "txid 9f3c11aa… is in a block (1 of 6 confirmations)");
+        assert!(center.pending_txids.lock().unwrap().is_empty(), "no longer watched");
     }
 
     /// What a browser does for a JSON request from a page at `origin`.
