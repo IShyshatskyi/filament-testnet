@@ -46,6 +46,8 @@ pub enum EscrowError {
     SameKeys,
     /// H does not leave the required room above the tip.
     UnlockTooSoon { unlock_height: u32, min_unlock_height: u32 },
+    /// The escrow address at this H is not a valid public key, so no node accepts its funding (TX-10).
+    NotFundable { unlock_height: u32, next: u32 },
     /// Recovery attempted before H.
     NotYetUnlocked { unlock_height: u32, tip_height: u32 },
     /// The signing key is not the policy's sender key.
@@ -69,6 +71,10 @@ impl std::fmt::Display for EscrowError {
             Self::UnlockTooSoon { unlock_height, min_unlock_height } => write!(
                 f,
                 "unlock height {unlock_height} is too soon (needs at least {min_unlock_height})"
+            ),
+            Self::NotFundable { unlock_height, next } => write!(
+                f,
+                "an escrow with unlock height {unlock_height} has an address that can not be paid; use {next}"
             ),
             Self::NotYetUnlocked { unlock_height, tip_height } => write!(
                 f,
@@ -228,7 +234,12 @@ pub fn new_policy(
     if unlock_height < min_unlock_height {
         return Err(EscrowError::UnlockTooSoon { unlock_height, min_unlock_height });
     }
-    Ok(EscrowPolicy { sender_pk, provider_pk, unlock_height })
+    let policy = EscrowPolicy { sender_pk, provider_pk, unlock_height };
+    match policy.next_fundable() {
+        Some(p) if p == policy => Ok(policy),
+        Some(p) => Err(EscrowError::NotFundable { unlock_height, next: p.unlock_height }),
+        None => Err(EscrowError::InvalidKey("escrow address")),
+    }
 }
 
 /// The funding output paying `value_atoms` into the escrow.
@@ -429,7 +440,13 @@ pub fn build_recovery(
 
 // ─── Store ────────────────────────────────────────────────────────────────────
 
-/// Atomic JSON-file store of escrow policies (`<base_dir>/escrows.json`).
+/// Held while an escrow file is read, changed and written back. Every request and the funding watch open their own
+/// [`EscrowStore`], so the lock can not live in the store: without it two writers overwrite each other's changes
+/// and share one temporary file (I-19). One lock for all files; a write takes far less than a millisecond.
+static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Atomic JSON-file store of escrow policies (`<base_dir>/escrows.json`). Reads need no lock: the file is replaced
+/// by a rename.
 pub struct EscrowStore {
     path: PathBuf,
 }
@@ -456,6 +473,16 @@ impl EscrowStore {
         Ok(())
     }
 
+    /// The only way to change the file: read it, change it, write it back, with no other writer in between. Nothing
+    /// is written when `f` fails.
+    fn change<R>(&self, f: impl FnOnce(&mut Vec<EscrowRecord>) -> Result<R, EscrowError>) -> Result<R, EscrowError> {
+        let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut all = self.load_all()?;
+        let out = f(&mut all)?;
+        self.save_all(&all)?;
+        Ok(out)
+    }
+
     /// Store a new escrow policy (call before funding: spec §5.2).
     pub fn add(
         &self,
@@ -463,11 +490,7 @@ impl EscrowStore {
         shard_id: Option<u16>,
         provider_label: &str,
     ) -> Result<EscrowRecord, EscrowError> {
-        let mut all = self.load_all()?;
         let p = hex::encode(policy.hash());
-        if let Some(existing) = all.iter().find(|r| r.policy_hash_hex == p && r.shard_id == shard_id) {
-            return Ok(existing.clone());
-        }
         let rec = EscrowRecord {
             id: p[..16].to_string(),
             provider_label: provider_label.to_string(),
@@ -490,9 +513,13 @@ impl EscrowStore {
             provider_max_window_blocks: None,
             held_payments: Vec::new(),
         };
-        all.push(rec.clone());
-        self.save_all(&all)?;
-        Ok(rec)
+        self.change(|all| {
+            if let Some(existing) = all.iter().find(|r| r.policy_hash_hex == rec.policy_hash_hex && r.shard_id == shard_id) {
+                return Ok(existing.clone());
+            }
+            all.push(rec.clone());
+            Ok(rec)
+        })
     }
 
     /// Remember the SAM slot that resolved this escrow's provider key.
@@ -541,12 +568,11 @@ impl EscrowStore {
     }
 
     fn update(&self, id: &str, f: impl FnOnce(&mut EscrowRecord)) -> Result<EscrowRecord, EscrowError> {
-        let mut all = self.load_all()?;
-        let rec = all.iter_mut().find(|r| r.id == id).ok_or(EscrowError::NotFound)?;
-        f(rec);
-        let out = rec.clone();
-        self.save_all(&all)?;
-        Ok(out)
+        self.change(|all| {
+            let rec = all.iter_mut().find(|r| r.id == id).ok_or(EscrowError::NotFound)?;
+            f(rec);
+            Ok(rec.clone())
+        })
     }
 
     /// Remember the provider endpoint and session this escrow was opened through (IPP-MSG-1).
@@ -575,17 +601,16 @@ impl EscrowStore {
 
     /// Mark a held payment disputed.
     pub fn set_held_dispute(&self, id: &str, payment_request_id: &str, case_ref: &str) -> Result<EscrowRecord, EscrowError> {
-        let mut all = self.load_all()?;
-        let rec = all.iter_mut().find(|r| r.id == id).ok_or(EscrowError::NotFound)?;
-        let p = rec
-            .held_payments
-            .iter_mut()
-            .find(|p| p.payment_request_id == payment_request_id)
-            .ok_or(EscrowError::NotFound)?;
-        p.dispute_case_ref = Some(case_ref.to_string());
-        let out = rec.clone();
-        self.save_all(&all)?;
-        Ok(out)
+        self.change(|all| {
+            let rec = all.iter_mut().find(|r| r.id == id).ok_or(EscrowError::NotFound)?;
+            let p = rec
+                .held_payments
+                .iter_mut()
+                .find(|p| p.payment_request_id == payment_request_id)
+                .ok_or(EscrowError::NotFound)?;
+            p.dispute_case_ref = Some(case_ref.to_string());
+            Ok(rec.clone())
+        })
     }
 
     /// Record a funding output once it is in a block (a new payment slot).
@@ -609,15 +634,14 @@ impl EscrowStore {
 
     /// Export every policy as a versioned JSON backup and mark all as backed up.
     pub fn export_backup(&self) -> Result<String, EscrowError> {
-        let mut all = self.load_all()?;
-        let now = now_ms();
-        for r in &mut all {
-            r.backed_up_at_ms = Some(now);
-        }
-        let json = serde_json::to_string_pretty(&EscrowBackup { version: ESCROW_BACKUP_VERSION, escrows: all.clone() })
-            .map_err(EscrowError::Json)?;
-        self.save_all(&all)?;
-        Ok(json)
+        self.change(|all| {
+            let now = now_ms();
+            for r in all.iter_mut() {
+                r.backed_up_at_ms = Some(now);
+            }
+            serde_json::to_string_pretty(&EscrowBackup { version: ESCROW_BACKUP_VERSION, escrows: all.clone() })
+                .map_err(EscrowError::Json)
+        })
     }
 
     /// Import a backup (e.g. after a restore). Each policy must hash to its stored P;
@@ -633,16 +657,16 @@ impl EscrowStore {
                 return Err(EscrowError::BadBackup(format!("escrow {} policy does not hash to its P", r.id)));
             }
         }
-        let mut all = self.load_all()?;
-        let mut added = 0;
-        for r in backup.escrows {
-            if !all.iter().any(|x| x.policy_hash_hex == r.policy_hash_hex && x.shard_id == r.shard_id) {
-                all.push(r);
-                added += 1;
+        self.change(|all| {
+            let mut added = 0;
+            for r in backup.escrows {
+                if !all.iter().any(|x| x.policy_hash_hex == r.policy_hash_hex && x.shard_id == r.shard_id) {
+                    all.push(r);
+                    added += 1;
+                }
             }
-        }
-        self.save_all(&all)?;
-        Ok(added)
+            Ok(added)
+        })
     }
 }
 
@@ -675,6 +699,57 @@ mod tests {
             Err(EscrowError::UnlockTooSoon { min_unlock_height: 151, .. })
         ));
         assert!(new_policy(&payer, own_xonly(&provider), 151, 100, 50).is_ok());
+    }
+
+    /// I-17: TX-10 refuses an output to an address that is not a valid x-only key, and the policy hash is one
+    /// for about half of all unlock heights. Such an escrow is refused before it is stored, with the next height
+    /// that works.
+    #[test]
+    fn i17_an_escrow_that_can_not_be_funded_is_refused_with_the_next_usable_height() {
+        let (payer, provider) = keys();
+        let mut refused = 0;
+        for h in 200..264 {
+            let raw = EscrowPolicy { sender_pk: own_xonly(&payer), provider_pk: own_xonly(&provider), unlock_height: h };
+            let usable = |p: &EscrowPolicy| XOnlyPublicKey::from_slice(&p.hash()).is_ok();
+            let got = new_policy(&payer, own_xonly(&provider), h, 100, 50);
+            assert_eq!(got.is_ok(), usable(&raw), "unlock height {h}");
+            if let Err(e) = got {
+                refused += 1;
+                let next = (h..).find(|n| usable(&EscrowPolicy { unlock_height: *n, ..raw })).unwrap();
+                assert!(e.to_string().contains(&format!("use {next}")), "{e}");
+            }
+        }
+        assert!(refused > 10, "the range must hold both kinds, refused {refused}");
+    }
+
+    /// I-19: every request and the funding watch open their own store on the same file. No write may be lost and
+    /// no reader may see a half-written file.
+    #[test]
+    fn i19_parallel_writers_lose_nothing() {
+        const THREADS: u32 = 8;
+        const EACH: u32 = 25;
+        let dir = tempfile::tempdir().unwrap();
+        let (_store, rec, policy, _payer, _p) = setup(dir.path());
+        let start = std::sync::Barrier::new(THREADS as usize);
+        std::thread::scope(|s| {
+            for t in 0..THREADS {
+                let (dir, id, start) = (dir.path(), rec.id.clone(), &start);
+                s.spawn(move || {
+                    let store = EscrowStore::open(dir).unwrap();
+                    start.wait();
+                    for i in 0..EACH {
+                        let n = t * EACH + i;
+                        store.add(&EscrowPolicy { unlock_height: 10_000 + n, ..policy }, Some(0), "p").unwrap();
+                        store.add_outpoint(&id, EscrowOutpoint { height: 1_000 + n, output_idx: 0, value_atoms: 1 }).unwrap();
+                        store.list().unwrap();
+                    }
+                });
+            }
+        });
+        let all = EscrowStore::open(dir.path()).unwrap().list().unwrap();
+        assert_eq!(all.len() as u32, THREADS * EACH + 1, "every opened escrow is kept");
+        let own = all.iter().find(|r| r.id == rec.id).unwrap();
+        assert_eq!(own.outpoints.len() as u32, THREADS * EACH + 1, "every funding output is kept");
     }
 
 

@@ -2506,6 +2506,7 @@ impl FilamentAppState {
             indexer_endpoints: wallet.indexer_endpoints().to_vec(),
         };
         let sent_dir = std::path::PathBuf::from(&config.data_dir);
+        wallet.coin_holds().keep_in(&sent_dir.join("coin_holds.json"));
         let wallet = Arc::new(RwLock::new(wallet));
         let accounts_dir = std::path::Path::new(&config.data_dir).join("accounts");
         let accounts = crate::wallet::accounts::AccountBook::open(&accounts_dir, Arc::clone(&wallet), template.clone())
@@ -2550,6 +2551,15 @@ impl FilamentAppState {
             sync_round: Arc::new(tokio::sync::Mutex::new(())),
             accounts: Arc::new(RwLock::new(accounts)),
             sam_policy: Arc::new(RwLock::new(sam_policy)),
+        }
+    }
+
+    /// The network in use (beacon genesis hash, hex, and the time of that genesis in Unix seconds): coins of
+    /// payments sent on another one are not held here.
+    pub async fn on_network(&self, genesis_hash: &str, genesis_secs: u64) {
+        self.wallet.read().await.coin_holds().on_network(genesis_hash);
+        if let Ok(mut sent) = self.sent.lock() {
+            sent.on_network(genesis_hash, genesis_secs);
         }
     }
 
@@ -3689,25 +3699,9 @@ async fn wallet_send(
     let SendBody { req, keystones, invoice_id, f2f_pubkey_hex } = body;
 
     // Parse invoice_id once: used for 0x1002 commitment and optional F2F PaymentProof.
-    let invoice_id_bytes: Option<[u8; 16]> = match invoice_id.as_deref() {
-        Some(id) if !id.is_empty() => {
-            match base64url_decode16(id) {
-                Ok(b) => Some(b),
-                Err(_) if id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit()) => {
-                    let raw = hex::decode(id).unwrap_or_default();
-                    if raw.len() != 16 {
-                        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid invoice_id (want base64url or 32 hex)" }))).into_response();
-                    }
-                    let mut id16 = [0u8; 16];
-                    id16.copy_from_slice(&raw);
-                    Some(id16)
-                }
-                Err(_) => {
-                    return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid invoice_id (want base64url or 32 hex)" }))).into_response();
-                }
-            }
-        }
-        _ => None,
+    let invoice_id_bytes = match send_invoice_id(invoice_id.as_deref()) {
+        Ok(id) => id,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     };
 
     let pending_proof = match (invoice_id_bytes.as_ref(), f2f_pubkey_hex.as_deref()) {
@@ -3801,13 +3795,14 @@ async fn wallet_send(
     };
     let (signed, configured, owner) = {
         let wallet = sel_wallet.read().await;
+        crate::mmr_client::sent_api::hold_sent_coins(&s, &wallet);
         (
-            wallet.sign_send_capped(&req, tip, invoice_commitment.as_ref(), expiry_cap),
+            wallet.sign_send_held(&req, tip, invoice_commitment.as_ref(), expiry_cap),
             wallet.keystone_endpoints().to_vec(),
             wallet.address().to_string(),
         )
     };
-    let signed = match signed {
+    let (signed, held) = match signed {
         Ok(signed) => signed,
         Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     };
@@ -3834,6 +3829,9 @@ async fn wallet_send(
     );
     entry.payment_proof = pending_proof;
     crate::mmr_client::sent_api::record_send(&s, entry, &results);
+    if answer.is_ok() {
+        held.accepted();
+    }
 
     match answer {
         Ok(answer) => {
@@ -3988,6 +3986,7 @@ async fn wallet_send_multi(
 
     let legs: Vec<MultiShardLegPlan> = {
         let wallet = sel_wallet.read().await;
+        crate::mmr_client::sent_api::hold_sent_coins(&s, &wallet);
         match wallet.plan_multi_shard_pay(total_atoms, fee_atoms, &allowed_shards) {
             Ok(l) => l,
             Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
@@ -4054,13 +4053,13 @@ async fn wallet_send_multi(
         let (signed, configured, owner) = {
             let wallet = sel_wallet.read().await;
             (
-                wallet.sign_send(&req, tip, Some(&commitment)),
+                wallet.sign_send_held(&req, tip, Some(&commitment), None),
                 wallet.keystone_endpoints().to_vec(),
                 wallet.address().to_string(),
             )
         };
         match signed {
-            Ok(signed) => prepared.push((leg, tip, req, signed, configured, owner)),
+            Ok((signed, held)) => prepared.push((leg, tip, req, signed, held, configured, owner)),
             Err(e) => {
                 return multi_send_preflight_failure(&legs, leg.shard_id, e, &commitment_hex, total_atoms, &commit_shards);
             }
@@ -4071,7 +4070,7 @@ async fn wallet_send_multi(
     let mut first_failure: Option<String> = None;
     let mut accepted_shards: Vec<u16> = Vec::new();
 
-    for (leg, tip, req, signed, configured, owner) in prepared {
+    for (leg, tip, req, signed, held, configured, owner) in prepared {
         if first_failure.is_some() {
             leg_results.push(json!({
                 "shard_id": leg.shard_id,
@@ -4110,6 +4109,9 @@ async fn wallet_send_multi(
             allowed_shards: commit_shards.clone(),
         });
         crate::mmr_client::sent_api::record_send(&s, entry, &results);
+        if answer.is_ok() {
+            held.accepted();
+        }
 
         match answer {
             Ok(answer) => {
@@ -4518,6 +4520,7 @@ async fn wallet_sign(
 
     // Select UTXOs from the wallet's cached UTXO set
     let wallet = sel_wallet.read().await;
+    crate::mmr_client::sent_api::hold_sent_coins(&s, &wallet);
     let picked = if req.beacon {
         wallet.select_beacon_utxos(req.amount_atoms, req.fee_atoms)
     } else {
@@ -6133,6 +6136,7 @@ async fn sam_set_meta(
     };
     let (signed, endpoints, owner) = {
         let wallet = sel_wallet.read().await;
+        crate::mmr_client::sent_api::hold_sent_coins(&s, &wallet);
         (
             wallet.sign_sam_set_meta(&req, tip),
             wallet.keystone_endpoints().to_vec(),
@@ -6162,6 +6166,7 @@ async fn sam_set_meta(
     let http = reqwest::Client::new();
     match keystone_submit::submit_raw_tx(&http, &endpoints, None, signed.bytes.clone()).await {
         Ok(answer) => {
+            sel_wallet.read().await.hold_accepted(&signed.tx_hex, None);
             s.alert(alerts::sam_set_meta(signed.slot_id, &signed.meta_hash_hex, &owner));
             s.watch_outbound(
                 signed.txid.clone(),
@@ -6211,6 +6216,7 @@ async fn sam_rent(
     };
     let (signed, endpoints, owner) = {
         let wallet = sel_wallet.read().await;
+        crate::mmr_client::sent_api::hold_sent_coins(&s, &wallet);
         (
             wallet.sign_sam_rent(&req, tip),
             wallet.keystone_endpoints().to_vec(),
@@ -6240,6 +6246,7 @@ async fn sam_rent(
     let http = reqwest::Client::new();
     match keystone_submit::submit_raw_tx(&http, &endpoints, None, signed.bytes.clone()).await {
         Ok(answer) => {
+            sel_wallet.read().await.hold_accepted(&signed.tx_hex, None);
             s.alert(alerts::sam_rent(signed.slot_id, signed.deposit_atoms, &owner));
             s.watch_outbound(
                 signed.txid.clone(),
@@ -6341,6 +6348,7 @@ async fn sam_owner_op(
     };
     let (signed, endpoints, owner) = {
         let wallet = sel_wallet.read().await;
+        crate::mmr_client::sent_api::hold_sent_coins(&s, &wallet);
         (sign(&wallet, tip), wallet.keystone_endpoints().to_vec(), wallet.address().to_string())
     };
     let signed = match signed {
@@ -6366,6 +6374,7 @@ async fn sam_owner_op(
     let http = reqwest::Client::new();
     match keystone_submit::submit_raw_tx(&http, &endpoints, None, signed.bytes.clone()).await {
         Ok(answer) => {
+            sel_wallet.read().await.hold_accepted(&signed.tx_hex, None);
             s.alert(alerts::sam_owner_op(what, signed.slot_id, &owner));
             s.watch_outbound(signed.txid.clone(), 0, 0, signed.tx_hex.clone(), signed.spent_outpoints.clone(), true);
             if let Some(obj) = body.as_object_mut() {
@@ -6908,6 +6917,11 @@ async fn encrypt_and_relay_f2f(
     s.client.read().await.send_relay_message(to, encrypted).await
 }
 
+/// The invoice id of a `/wallet/send` body; absent or empty means a send without an invoice.
+fn send_invoice_id(id: Option<&str>) -> Result<Option<[u8; 16]>, String> {
+    id.filter(|id| !id.is_empty()).map(parse_invoice_id_bytes).transpose()
+}
+
 pub(crate) fn parse_invoice_id_bytes(s: &str) -> Result<[u8; 16], String> {
     // Hex first and by exact length: `base64url_decode16` reads only the first 22 characters and every hex digit is a
     // valid base64url character, so trying base64url first turned any 32-hex id into a different, wrong id.
@@ -7404,6 +7418,11 @@ pub async fn start_server(
 
     let state = FilamentAppState::new(client, wallet, config);
     let cfg = state.config.read().await.clone();
+    if let Some(path) = &cfg.genesis_file {
+        let (hash, _) = MultiChainClient::genesis_file_identity(std::path::Path::new(path))?;
+        let made_at = beacon_genesis_config(&cfg.network, Some(path))?.timestamp;
+        state.on_network(&hex::encode(hash), made_at).await;
+    }
     let cache = crate::peer_cache::PeerCache::open(std::path::Path::new(&cfg.data_dir)).ok();
     let p2p = maybe_start_filament_p2p(
         &cfg,
@@ -7968,7 +7987,12 @@ mod escrow_route_tests {
         let (code, _) = body(escrow_open(State(s.clone()), acct(&s, None).await, Json(open_req(100))).await).await;
         assert_eq!(code, StatusCode::BAD_REQUEST);
 
+        // I-17: at H 500 the escrow address of these keys can not be paid; the answer names the next H that works.
         let (code, v) = body(escrow_open(State(s.clone()), acct(&s, None).await, Json(open_req(500))).await).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        assert!(v["error"].as_str().unwrap().contains("use 502"), "{v}");
+
+        let (code, v) = body(escrow_open(State(s.clone()), acct(&s, None).await, Json(open_req(502))).await).await;
         assert_eq!(code, StatusCode::OK, "{v}");
         assert_eq!(v["state"], "empty");
         assert_eq!(v["backed_up"], false);
@@ -8027,7 +8051,7 @@ mod escrow_route_tests {
     async fn watch_only_wallet_cannot_open() {
         let dir = tempfile::tempdir().unwrap();
         let s = state(dir.path(), false).await;
-        let (code, v) = body(escrow_open(State(s.clone()), acct(&s, None).await, Json(open_req(500))).await).await;
+        let (code, v) = body(escrow_open(State(s.clone()), acct(&s, None).await, Json(open_req(502))).await).await;
         assert_eq!(code, StatusCode::BAD_REQUEST);
         assert!(v["error"].as_str().unwrap().contains("signing key"));
     }
@@ -8271,7 +8295,7 @@ mod escrow_route_tests {
         assert!(v["error"].as_str().unwrap().contains("merchant check"), "{v}");
 
         // An escrow with no provider session cannot be reported to a provider.
-        let (code, v) = body(escrow_open(State(s.clone()), acct(&s, None).await, Json(open_req(500))).await).await;
+        let (code, v) = body(escrow_open(State(s.clone()), acct(&s, None).await, Json(open_req(502))).await).await;
         assert_eq!(code, StatusCode::OK, "{v}");
         let id = v["id"].as_str().unwrap().to_string();
         let notice = ipp_api::IppFundingRequest { funding_txid_hex: hex::encode([9u8; 32]) };
@@ -8616,7 +8640,11 @@ mod accounts_route_tests {
         let (c, r) = post_json(format!("/accounts/{bob_id}/unlock"), json!({ "password": "not the password" })).await;
         assert_eq!((c, r["error"].as_str().unwrap()), (400, "wrong password"));
         assert_eq!(post_json(format!("/accounts/{bob_id}/unlock"), json!({ "password": "bob-password" })).await.0, 200);
-        assert_eq!(post_json(format!("/wallet/send?account={bob_id}"), send).await.0, 200);
+        // Unlocked again, but his only beacon coin is in the payment above, which no block shows yet.
+        let (c, r) = post_json(format!("/wallet/send?account={bob_id}"), send).await;
+        assert_eq!(c, 400, "{r}");
+        assert!(r["error"].as_str().unwrap().contains("not confirmed yet"), "{r}");
+        assert_eq!(seen.lock().unwrap().len(), 1, "nothing more was sent");
 
         // Backup needs the password; removal needs ?confirm=yes and deletes the key file.
         let (c, r) = post_json(format!("/accounts/{alice_id}/backup"), json!({ "password": "alice-password" })).await;
@@ -8935,6 +8963,12 @@ mod sam_owner_http_tests {
     }
 
     async fn rig(deposit: u64) -> (String, FilamentAppState, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, state) = rig_in(deposit, dir.path()).await;
+        (base, state, dir)
+    }
+
+    async fn rig_in(deposit: u64, dir: &std::path::Path) -> (String, FilamentAppState) {
         let ks = keystone(deposit).await;
         let mut client = MultiChainClient::new(Box::new(crate::mmr_client::storage::InMemoryStorage::new()));
         client
@@ -8972,9 +9006,8 @@ mod sam_owner_http_tests {
             shard_id: 0,
             beacon: true,
         }]);
-        let dir = tempfile::tempdir().unwrap();
         let config = FilamentNodeConfig {
-            data_dir: dir.path().to_string_lossy().into_owned(),
+            data_dir: dir.to_string_lossy().into_owned(),
             dns_seeds: Vec::new(),
             ..FilamentNodeConfig::default()
         };
@@ -8985,7 +9018,7 @@ mod sam_owner_http_tests {
                 .with_state(state.clone()),
         )
         .await;
-        (base, state, dir)
+        (base, state)
     }
 
     async fn post(base: &str, path: &str, body: Value) -> (u16, Value) {
@@ -9108,6 +9141,31 @@ mod sam_owner_http_tests {
         assert_eq!(body["dry_run"], true);
         assert_eq!(body["status"], "signed");
         assert!(body["tx_hex"].as_str().unwrap().len() > 20);
+    }
+
+    /// The coin of a submitted slot operation stays taken when the node is started again, until the network
+    /// genesis changes. A dry run holds nothing.
+    #[tokio::test]
+    async fn a_submitted_slot_operation_holds_its_coin_over_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let start = |network: &'static str| async {
+            let (base, state) = rig_in(50_000_000, dir.path()).await;
+            state.on_network(network, 0).await;
+            base
+        };
+        let release = json!({ "slot_id": 4, "fee_atoms": 1_000 });
+        let base = start("aa").await;
+        for dry_run in [1, 0] {
+            let (code, body) = post(&base, &format!("/sam/release?dry_run={dry_run}"), release.clone()).await;
+            assert_eq!(code, 200, "{body}");
+        }
+        for base in [base, start("aa").await] {
+            let (code, body) = post(&base, "/sam/release?dry_run=1", release.clone()).await;
+            assert_eq!(code, 400, "{body}");
+            assert!(body["error"].as_str().unwrap().contains("not confirmed yet"), "{body}");
+        }
+        let (code, body) = post(&start("bb").await, "/sam/release?dry_run=1", release).await;
+        assert_eq!(code, 200, "another network, other coins: {body}");
     }
 }
 
@@ -9343,8 +9401,21 @@ mod multi_send_http_tests {
 
 #[cfg(test)]
 mod invoice_id_parse_tests {
-    use super::parse_invoice_id_bytes;
+    use super::{parse_invoice_id_bytes, send_invoice_id};
     use crate::mmr_client::invoice::base64url_encode16;
+
+    /// A6.6 live run, Dec 26, 2026: `/wallet/send` still tried base64url first, so the referee's hex id reached the
+    /// invoice commitment and the relayed payment proof as `735eb973…`, and the referee ignored the proof.
+    #[test]
+    fn a_send_keeps_the_hex_invoice_id_it_was_given() {
+        let hex_id = "c165c6a0788ad65f576a364945783cce";
+        assert_eq!(hex::encode(send_invoice_id(Some(hex_id)).unwrap().unwrap()), hex_id);
+        let id: [u8; 16] = hex::decode(hex_id).unwrap().try_into().unwrap();
+        assert_eq!(send_invoice_id(Some(&base64url_encode16(&id))).unwrap(), Some(id));
+        assert_eq!(send_invoice_id(Some("")).unwrap(), None);
+        assert_eq!(send_invoice_id(None).unwrap(), None);
+        assert!(send_invoice_id(Some("not an id")).is_err());
+    }
 
     /// A hex id used to be decoded as base64url from its first 22 characters: a different, wrong id.
     #[test]

@@ -21,6 +21,7 @@ use crate::mmr_client::filament_server::{
     fetch_indexer_tx_status, parse_invoice_id_bytes, FilamentAppState, WalletSel,
 };
 use crate::mmr_client::filament_wallet::{FilamentWallet, UtxoEntry};
+use crate::mmr_client::coin_holds::EXPIRY_MARGIN;
 use crate::mmr_client::keystone_submit::{self, NodeResult};
 use crate::mmr_client::sent_txs::{
     self, build_replacement, plan_replacement, stage_of, stuck_reasons, Observed, ReplaceError, SentTx, Submission,
@@ -110,6 +111,12 @@ pub fn record_send(s: &FilamentAppState, mut entry: SentTx, results: &[NodeResul
     if let Ok(mut store) = s.sent.lock() {
         store.record(entry);
     }
+}
+
+/// Before coins are picked: the ones in recorded payments that may still be included are not free.
+pub fn hold_sent_coins(s: &FilamentAppState, wallet: &FilamentWallet) {
+    let sent = s.sent.lock().map(|store| store.list_here(wallet.address())).unwrap_or_default();
+    wallet.follow_sent_record(&sent);
 }
 
 fn find(s: &FilamentAppState, owner: &str, txid: &str) -> Result<SentTx, Response> {
@@ -251,9 +258,6 @@ async fn maybe_send_payment_proof(s: &FilamentAppState, entry: &mut SentTx, stat
     );
 }
 
-/// Blocks past a leg's expiry before an indexer's "not seen" is taken as final (it may be behind).
-const EXPIRED_LEG_MARGIN: u32 = 20;
-
 /// `Some(409)` when this Filament already sent legs of the invoice that are paid or may still be.
 ///
 /// Every account counts, and every leg is checked with the indexer first. A leg stops counting only when another
@@ -287,7 +291,7 @@ pub async fn refuse_repeated_invoice(
         if matches!(a.status["status"].as_str(), Some("unknown") | Some("dropped")) && inputs_unspent(known, &t) {
             let expiry = sent_txs::decode(&t.tx_hex).map(|tx| tx.expiration_height);
             let tip = crate::mmr_client::escrow_api::local_tip(&*s.client.read().await, Some(t.shard_id)).await;
-            if matches!((expiry, tip), (Some(e), Some(tip)) if e > 0 && tip > e.saturating_add(EXPIRED_LEG_MARGIN)) {
+            if matches!((expiry, tip), (Some(e), Some(tip)) if e > 0 && tip > e.saturating_add(EXPIRY_MARGIN)) {
                 continue;
             }
         }

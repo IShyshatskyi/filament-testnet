@@ -3,6 +3,7 @@
 // Delegates UTXO discovery to a configured Keystone full-node.
 // All returned data is independently verifiable against local MMR peaks.
 
+use crate::mmr_client::coin_holds::{CoinHolds, HeldCoins};
 use serde::{Deserialize, Serialize};
 
 use bitcoin::secp256k1::SecretKey;
@@ -273,6 +274,8 @@ pub struct FilamentWallet {
     indexer_endpoints: Vec<String>,
     /// Balance as the adopted indexer reported it on the last refresh (FIL-BALANCE-1).
     indexer_balance: Option<IndexerBalance>,
+    /// Coins used by payments that are not in a block yet: never picked for another payment.
+    holds: std::sync::Arc<CoinHolds>,
     http: reqwest::Client,
     /// Session F2F identity keypair (F2F-3).  Generated fresh on wallet
     /// creation; the public half is shared with correspondents so they can
@@ -303,7 +306,7 @@ async fn fetch_indexer_wallet(
             let mut total: u64 = 0;
             for row in rows {
                 // The indexer labels rows "shard_<id>" (and "beacon"); "shard" is accepted too.
-                let is_shard = row.get("chain").and_then(|c| c.as_str()).is_some_and(|c| c == "shard" || c.starts_with("shard_"));
+                let is_shard = row.get("chain").and_then(|c| c.as_str()).is_some_and(super::escrow_api::is_shard_name);
                 if is_shard {
                     total = total.checked_add(row.get("balance_atoms")?.as_u64()?)?;
                 }
@@ -316,7 +319,7 @@ async fn fetch_indexer_wallet(
     let chain_of = |v: &Value| -> Option<(bool, u16)> {
         match v.get("chain")?.as_str()? {
             "beacon" => Some((true, 0)),
-            "shard" => Some((false, v.get("shard_id")?.as_u64()? as u16)),
+            c if super::escrow_api::is_shard_name(c) => Some((false, v.get("shard_id")?.as_u64()? as u16)),
             _ => None,
         }
     };
@@ -415,6 +418,7 @@ impl FilamentWallet {
             unreached_endpoints: Vec::new(),
             indexer_endpoints: Vec::new(),
             indexer_balance: None,
+            holds: Default::default(),
             http: reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(10))
                 .build()
@@ -767,6 +771,11 @@ impl FilamentWallet {
             .filter(|u| u.confirmations >= 1)
             .filter(|u| keep(u))
             .collect();
+        // Coins of an earlier payment that is not in a block yet are not free, though the indexer lists them.
+        let before = sorted.clone();
+        sorted.retain(|u| !self.holds.holds(u));
+        let atoms = |v: &[&UtxoEntry]| v.iter().map(|u| (u.value * ATOMS_PER_COIN).round() as u64).sum::<u64>();
+        let held = atoms(&before) - atoms(&sorted);
 
         sorted.sort_by(|a, b| b.value.partial_cmp(&a.value).unwrap_or(std::cmp::Ordering::Equal));
 
@@ -779,6 +788,12 @@ impl FilamentWallet {
             if total >= need { break; }
         }
 
+        if total < need && held > 0 {
+            return Err(format!(
+                "Insufficient balance: need {} atoms, have {} atoms; another {} atoms are used by payments that are not confirmed yet",
+                need, total, held
+            ));
+        }
         if total < need {
             return Err(format!(
                 "Insufficient balance: need {} atoms, have {} atoms",
@@ -788,11 +803,11 @@ impl FilamentWallet {
         Ok(selected)
     }
 
-    /// Confirmed non-beacon atoms available on `shard_id` (same rounding as the signer).
+    /// Confirmed non-beacon atoms free to spend on `shard_id` (same rounding as the signer).
     pub fn spendable_atoms_on_shard(&self, shard_id: u16) -> u64 {
         self.utxos
             .iter()
-            .filter(|u| !u.beacon && u.shard_id == shard_id && u.confirmations >= 1)
+            .filter(|u| !u.beacon && u.shard_id == shard_id && u.confirmations >= 1 && !self.holds.holds(u))
             .map(|u| (u.value * ATOMS_PER_COIN).round() as u64)
             .sum()
     }
@@ -922,7 +937,7 @@ impl FilamentWallet {
         current_height: u32,
         expiry_cap: Option<u32>,
     ) -> Result<SendResponse, String> {
-        let signed = self.sign_send_capped(req, current_height, None, expiry_cap)?;
+        let (signed, held) = self.sign_send_held(req, current_height, None, expiry_cap)?;
         let answer = crate::mmr_client::keystone_submit::submit_raw_tx(
             &self.http,
             &self.keystone_endpoints,
@@ -930,7 +945,45 @@ impl FilamentWallet {
             signed.bytes.clone(),
         )
         .await?;
+        held.accepted();
         Ok(signed.response(req, &answer))
+    }
+
+    /// [`Self::sign_send_capped`] for a payment about to be submitted: its coins are held, so that no other payment
+    /// picks them. Call [`HeldCoins::accepted`] once a node took it; dropping the value frees the coins.
+    pub fn sign_send_held(
+        &self,
+        req: &SendRequest,
+        current_height: u32,
+        invoice_commitment: Option<&InvoiceCommitmentInput>,
+        expiry_cap: Option<u32>,
+    ) -> Result<(SignedSend, HeldCoins), String> {
+        let _one = self.holds.select_one_at_a_time();
+        let signed = self.sign_send_capped(req, current_height, invoice_commitment, expiry_cap)?;
+        let held = self.holds.hold_attempt(&signed.tx, (!req.beacon).then_some(req.shard_id));
+        Ok((signed, held))
+    }
+
+    /// Hold the coins of a transaction a node accepted that was signed elsewhere (slot operations, Ledger).
+    /// `shard` is `None` on the beacon chain.
+    pub fn hold_accepted(&self, tx_hex: &str, shard: Option<u16>) {
+        if let Some(tx) = crate::mmr_client::sent_txs::decode(tx_hex) {
+            self.holds.hold_accepted(&tx, shard);
+        }
+    }
+
+    pub fn coin_holds(&self) -> &std::sync::Arc<CoinHolds> {
+        &self.holds
+    }
+
+    /// Use one list of held coins for several wallets (a coin is the same coin in each of them).
+    pub fn share_holds(&mut self, holds: std::sync::Arc<CoinHolds>) {
+        self.holds = holds;
+    }
+
+    /// Hold the coins of the payments in the sent-transaction record that may still be included.
+    pub fn follow_sent_record(&self, sent: &[crate::mmr_client::sent_txs::SentTx]) {
+        self.holds.follow_record(sent);
     }
 
     /// Select coins, build and sign a send with the wallet's held key. Nothing is submitted.
@@ -1404,7 +1457,7 @@ mod indexer_refresh_tests {
             .route("/explorer/utxos", get(|q: Query<HashMap<String, String>>| async move {
                 let as_of = serde_json::json!([
                     { "chain": "beacon", "shard_id": null, "indexed_height": 900 },
-                    { "chain": "shard", "shard_id": 2, "indexed_height": 120 }
+                    { "chain": "shard_2", "shard_id": 2, "indexed_height": 120 }
                 ]);
                 Json(if q.get("cursor").is_none() {
                     serde_json::json!({ "utxos": [

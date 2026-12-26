@@ -46,6 +46,18 @@ impl EscrowPolicy {
     pub fn hash(&self) -> [u8; 32] {
         escrow_policy_hash(&self.to_bytes())
     }
+
+    /// Whether a node accepts an output paying `P`: TX-10 takes only valid x-only public keys as recipients, and
+    /// a hash is one in about half of all cases.
+    pub fn is_fundable(&self) -> bool {
+        secp256k1::XOnlyPublicKey::from_slice(&self.hash()).is_ok()
+    }
+
+    /// This policy at the first unlock height, from its own on, where it [is fundable](Self::is_fundable); two
+    /// tries on average. `None` only at the end of the height range.
+    pub fn next_fundable(self) -> Option<Self> {
+        (self.unlock_height..=u32::MAX).map(|unlock_height| Self { unlock_height, ..self }).find(Self::is_fundable)
+    }
 }
 
 pub fn escrow_policy_hash(policy: &[u8; ESCROW_POLICY_LEN]) -> [u8; 32] {

@@ -220,19 +220,25 @@ impl ThinKind for BeaconKind<'_> {
         &'a self,
         http: &'a reqwest::Client,
         base: &'a str,
-        mut st: ThinBeaconState,
+        st: ThinBeaconState,
     ) -> Fut<'a, Result<ThinBeaconState, String>> {
-        async move {
-            let from = st.leaf_count();
-            let resp: ThinHeadersResponse = get_json(http, &format!("{base}/chain/headers/{from}?max=64")).await?;
-            if resp.from != from || resp.headers_hex.is_empty() {
-                return Err("headers response does not start where asked".into());
-            }
-            st.apply_headers_hex(&resp.headers_hex).map_err(|(_, e)| e.to_string())?;
-            Ok(st)
-        }
-        .boxed()
+        beacon_catch_up_step(http, base, st).boxed()
     }
+}
+
+/// Extend `st` with one batch of verified beacon headers from `base`.
+pub(crate) async fn beacon_catch_up_step(
+    http: &reqwest::Client,
+    base: &str,
+    mut st: ThinBeaconState,
+) -> Result<ThinBeaconState, String> {
+    let from = st.leaf_count();
+    let resp: ThinHeadersResponse = get_json(http, &format!("{base}/chain/headers/{from}?max=64")).await?;
+    if resp.from != from || resp.headers_hex.is_empty() {
+        return Err("headers response does not start where asked".into());
+    }
+    st.apply_headers_hex(&resp.headers_hex).map_err(|(_, e)| e.to_string())?;
+    Ok(st)
 }
 
 /// One shard, anchored at `anchor`.

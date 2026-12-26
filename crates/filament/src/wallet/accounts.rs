@@ -24,6 +24,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 
+use crate::mmr_client::coin_holds::CoinHolds;
 use crate::mmr_client::filament_wallet::FilamentWallet;
 use crate::wallet::hot_key::{HotKeyError, HotKeyStore};
 
@@ -139,6 +140,8 @@ pub struct AccountBook {
     wallets: HashMap<String, Arc<RwLock<FilamentWallet>>>,
     main: Arc<RwLock<FilamentWallet>>,
     template: AccountTemplate,
+    /// Coins used by payments that are not in a block yet: the main wallet's list, for every account.
+    holds: Arc<CoinHolds>,
 }
 
 fn clean_address(a: &str) -> Result<String, String> {
@@ -162,7 +165,8 @@ impl AccountBook {
     /// Load `<dir>/index.json` (if any) and build one locked wallet per stored account. `main` is the
     /// process's own wallet.
     pub fn open(dir: &Path, main: Arc<RwLock<FilamentWallet>>, template: AccountTemplate) -> Result<Self, String> {
-        let mut book = Self { dir: dir.to_path_buf(), metas: Vec::new(), wallets: HashMap::new(), main, template };
+        let holds = Arc::clone(main.try_read().expect("nothing else uses the main wallet yet").coin_holds());
+        let mut book = Self { dir: dir.to_path_buf(), metas: Vec::new(), wallets: HashMap::new(), main, template, holds };
         book.load_index()?;
         Ok(book)
     }
@@ -198,6 +202,7 @@ impl AccountBook {
         let mut w = FilamentWallet::new(address.to_string(), None);
         w.set_keystone_endpoints(self.template.keystone_endpoints.clone());
         w.set_indexer_endpoints(self.template.indexer_endpoints.clone());
+        w.share_holds(Arc::clone(&self.holds));
         Arc::new(RwLock::new(w))
     }
 

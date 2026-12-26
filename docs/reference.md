@@ -282,6 +282,16 @@ reports it dropped or at risk, or has no record of it two minutes after a node a
 the indexer with `admit=false`, so that checking does not rebroadcast; an indexer that predates the flag
 ignores it. A replaced original is never asked about.
 
+Coins used by a payment that a node accepted are not picked for another one until a block shows the payment, it
+loses to another transaction, or it has expired (20 blocks past its expiry height). If the rest is not enough,
+the send is refused and the error says how much is waiting. A payment that no node accepted frees its coins at
+once, also when the answer was lost: sending again then spends the same coins, so only one of the two can be
+included. Both the HTTP server and the desktop app keep the
+coins of accepted payments, slot operations included, in `<data_dir>/coin_holds.json` (mode 0600: positions of
+outputs, never keys), so they stay held after a restart; the HTTP server also reads the record above. Coins held
+on another network (a different beacon genesis) are dropped. Entries of the record that predate the
+network label are labelled at the first start by time: a send older than the genesis belongs to an earlier network.
+
 None of these routes is open to the testnet portal origin.
 
 **Who can call it.** There is no login, so every request is checked before any route runs

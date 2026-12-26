@@ -342,10 +342,16 @@ struct IndexerAsOf {
     indexed_height: Option<u32>,
 }
 
+/// Whether the indexer's chain name is a shard: its rows say "shard", its `as_of` and balances "shard_<id>". The id
+/// is in `shard_id` either way.
+pub(crate) fn is_shard_name(chain: &str) -> bool {
+    chain == "shard" || chain.starts_with("shard_")
+}
+
 fn on_chain(chain: &str, shard: Option<u16>, want: Option<u16>) -> bool {
     match want {
         None => chain == "beacon",
-        Some(s) => chain == "shard" && shard == Some(s),
+        Some(s) => is_shard_name(chain) && shard == Some(s),
     }
 }
 
@@ -397,7 +403,8 @@ pub(crate) async fn indexer_outputs(
                 _ => return Ok((out, indexed)),
             }
         }
-        return Ok((out, indexed));
+        // Cut off before the end: what is missing from the list is not known to be spent.
+        return Ok((out, None));
     }
     Err(last)
 }
@@ -1207,6 +1214,55 @@ mod tests {
         assert!(pick(&r, &Some(vec![OutpointRef { height: 5, output_idx: 0 }])).is_err());
     }
 
+    /// I-20: the indexer names a chain "shard_0" in `as_of` (and "shard" in its rows). Outputs it no longer lists
+    /// are forgotten up to its height on this chain, not on another one; nothing is forgotten from a listing
+    /// that was cut off.
+    #[tokio::test]
+    async fn i20_spent_outputs_are_forgotten_with_the_indexers_own_chain_names() {
+        use axum::{routing::get, Json, Router};
+        let dir = tempfile::tempdir().unwrap();
+        let store = EscrowStore::open(dir.path()).unwrap();
+        let mut ids = Vec::new();
+        for (h, shard) in [(500, Some(0)), (501, Some(1)), (502, None)] {
+            let policy = network_common::common::crypto::escrow::EscrowPolicy {
+                sender_pk: [1; 32], provider_pk: [2; 32], unlock_height: h,
+            };
+            let rec = store.add(&policy, shard, "P").unwrap();
+            for height in [10, 30, 99] {
+                store.add_outpoint(&rec.id, EscrowOutpoint { height, output_idx: 0, value_atoms: 5 }).unwrap();
+            }
+            ids.push(rec.id);
+        }
+        let endless = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let e = endless.clone();
+        let app = Router::new().route("/explorer/utxos", get(move || async move {
+            let cut = e.load(std::sync::atomic::Ordering::SeqCst);
+            Json(serde_json::json!({
+                "utxos": [], "truncated": cut, "next_cursor": cut.then_some("c"),
+                "as_of": [
+                    { "chain": "beacon", "shard_id": null, "indexed_height": 5, "durable_height": 5 },
+                    { "chain": "shard_1", "shard_id": 1, "indexed_height": 20, "durable_height": 20 },
+                    { "chain": "shard_0", "shard_id": 0, "indexed_height": 50, "durable_height": 50 }
+                ]
+            }))
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let heights = |id: &String| -> Vec<u32> { store.get(id).unwrap().outpoints.iter().map(|o| o.height).collect() };
+
+        endless.store(true, std::sync::atomic::Ordering::SeqCst);
+        sync_outpoints(&store, &reqwest::Client::new(), &[url.clone()]).await;
+        assert_eq!(heights(&ids[0]), vec![10, 30, 99], "a listing that never ended proves nothing");
+
+        endless.store(false, std::sync::atomic::Ordering::SeqCst);
+        let warnings = sync_outpoints(&store, &reqwest::Client::new(), &[url]).await;
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(heights(&ids[0]), vec![99], "shard 0 is indexed to 50");
+        assert_eq!(heights(&ids[1]), vec![30, 99], "shard 1 is indexed to 20");
+        assert_eq!(heights(&ids[2]), vec![10, 30, 99], "the beacon is indexed to 5");
+    }
+
     /// IPP-WATCH-1: Path-2 watch targets and notifications feed the escrow's outputs.
     #[test]
     fn path2_watch_adds_and_forgets_escrow_outputs() {
@@ -1215,7 +1271,7 @@ mod tests {
         let store = EscrowStore::open(dir.path()).unwrap();
         let payer = SecretKey::from_slice(&[0x22; 32]).unwrap();
         let provider_pk = crate::wallet::escrow::own_xonly(&SecretKey::from_slice(&[0x11; 32]).unwrap());
-        let policy = new_policy(&payer, provider_pk, 5000, 100, 144).unwrap();
+        let policy = new_policy(&payer, provider_pk, 5001, 100, 144).unwrap();
         let shard_rec = store.add(&policy, Some(2), "shard escrow").unwrap();
         let beacon_policy = new_policy(&payer, provider_pk, 6000, 100, 144).unwrap();
         let beacon_rec = store.add(&beacon_policy, None, "beacon escrow").unwrap();

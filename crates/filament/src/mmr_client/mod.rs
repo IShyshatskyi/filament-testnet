@@ -326,6 +326,9 @@ pub mod escrow_api;
 /// Alert texts and the list the app reads, shared by the HTTP server and the desktop app.
 pub mod alerts;
 
+/// Coins used by payments that no block shows yet.
+pub mod coin_holds;
+
 pub mod keystone_submit;
 
 /// The persisted record of what was sent, stuck rules and fee replacement.

@@ -102,6 +102,9 @@ pub struct SentTx {
     /// The multi-shard invoice this send is one leg of (`/wallet/send-multi`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invoice_leg: Option<InvoiceLegRef>,
+    /// The network it was sent on: beacon genesis hash (hex), or `EARLIER_NETWORK`; `None` when not known yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
 }
 
 /// The invoice commitment preimage a multi-shard leg was signed under, kept so the payer can export
@@ -240,32 +243,52 @@ impl SentTx {
             payment_proof: None,
             payment_proof_sent: false,
             invoice_leg: None,
+            network: None,
         }
     }
 }
 
 // ── Store ────────────────────────────────────────────────────────────────────
 
+/// [`SentTx::network`] of an old entry that was sent before the genesis in use was made.
+const EARLIER_NETWORK: &str = "earlier";
+
 /// `<data_dir>/sent_txs.json`, newest first. Written whole, atomically, mode 0600.
 pub struct SentStore {
     path: PathBuf,
     items: Vec<SentTx>,
+    /// The network in use (beacon genesis hash, hex), when known.
+    network: Option<String>,
 }
 
 impl SentStore {
     /// A file that cannot be read as the record is set aside, never overwritten.
     pub fn open(data_dir: &Path) -> SentStore {
         let path = data_dir.join("sent_txs.json");
-        let items = match std::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-                let aside = path.with_extension(format!("json.corrupt-{}", now_ms()));
-                log::warn!("{path:?} is not a sent-transaction record ({e}); keeping it as {aside:?}");
-                let _ = std::fs::rename(&path, &aside);
-                Vec::new()
-            }),
-            Err(_) => Vec::new(),
-        };
-        SentStore { path, items }
+        let items = read_or_set_aside(&path).unwrap_or_default();
+        SentStore { path, items, network: None }
+    }
+
+    /// The network in use, and the time of its genesis (Unix seconds): entries recorded from now on belong to
+    /// it. Entries without a network (recorded before Filament noted it) are labelled once: one sent before
+    /// this genesis was made belongs to an earlier network.
+    pub fn on_network(&mut self, genesis_hash: &str, genesis_secs: u64) {
+        self.network = Some(genesis_hash.to_string());
+        let mut labelled = false;
+        for t in self.items.iter_mut().filter(|t| t.network.is_none()) {
+            let here = t.created_at_ms / 1_000 >= genesis_secs;
+            t.network = Some(if here { genesis_hash } else { EARLIER_NETWORK }.to_string());
+            labelled = true;
+        }
+        if labelled {
+            self.save();
+        }
+    }
+
+    /// The sends of `owner` that can matter on the network in use (all but those known to be of another one).
+    pub fn list_here(&self, owner: &str) -> Vec<SentTx> {
+        let elsewhere = |t: &SentTx| t.network.is_some() && self.network.is_some() && t.network != self.network;
+        self.items.iter().filter(|t| t.owner == owner && !elsewhere(t)).cloned().collect()
     }
 
     pub fn list(&self, owner: &str) -> Vec<SentTx> {
@@ -290,7 +313,8 @@ impl SentStore {
     }
 
     /// Add a send, or append the new attempts to the entry that already holds it.
-    pub fn record(&mut self, tx: SentTx) {
+    pub fn record(&mut self, mut tx: SentTx) {
+        tx.network = tx.network.or_else(|| self.network.clone());
         match self.items.iter_mut().find(|t| t.owner == tx.owner && t.txid == tx.txid) {
             Some(old) => old.submissions.extend(tx.submissions),
             None => self.items.insert(0, tx),
@@ -318,23 +342,40 @@ impl SentStore {
     }
 
     fn write(&self) -> std::io::Result<()> {
-        use std::io::Write;
-        if let Some(dir) = self.path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let tmp = self.path.with_extension("json.tmp");
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut f = options.open(&tmp)?;
-        f.write_all(&serde_json::to_vec(&self.items)?)?;
-        f.sync_all()?;
-        std::fs::rename(&tmp, &self.path)
+        write_private(&self.path, &serde_json::to_vec(&self.items)?)
     }
+}
+
+/// Write a `.json` file whole, atomically, mode 0600.
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut f = options.open(&tmp)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, path)
+}
+
+/// Read a JSON file. One that cannot be read as `T` is set aside, never overwritten.
+pub(crate) fn read_or_set_aside<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    let bytes = std::fs::read(path).ok()?;
+    serde_json::from_slice(&bytes)
+        .map_err(|e| {
+            let aside = path.with_extension(format!("json.corrupt-{}", now_ms()));
+            log::warn!("{path:?} cannot be read ({e}); keeping it as {aside:?}");
+            let _ = std::fs::rename(path, &aside);
+        })
+        .ok()
 }
 
 // ── Stuck ────────────────────────────────────────────────────────────────────
@@ -726,6 +767,15 @@ mod tests {
         let (mut e, _) = sent(399_999_000);
         e.created_at_ms = now_ms();
         SentStore::open(dir.path()).record(e.clone());
+        let mut reopened = SentStore::open(dir.path());
+        reopened.on_network("aa", 0);
+        reopened.record(SentTx { txid: "other".into(), ..e.clone() });
+        assert_eq!(reopened.list_here(&e.owner).len(), 2);
+        reopened.on_network("bb", 0);
+        assert!(reopened.list_here(&e.owner).is_empty(), "both were sent on another network");
+        assert_eq!(reopened.list(&e.owner).len(), 2, "and stay in the record");
+        let dir = tempfile::tempdir().unwrap();
+        SentStore::open(dir.path()).record(e.clone());
         let reopened = SentStore::open(dir.path());
         assert_eq!(reopened.list(&e.owner).len(), 1);
         assert!(reopened.list("someone-else").is_empty());
@@ -740,6 +790,27 @@ mod tests {
         let aside = std::fs::read_dir(dir.path()).unwrap().filter_map(|f| f.ok())
             .any(|f| f.file_name().to_string_lossy().contains("corrupt"));
         assert!(aside, "the unreadable file is kept");
+    }
+
+    /// A record written before Filament noted the network: the time of the genesis tells which entries are of it.
+    #[test]
+    fn entries_without_a_network_are_labelled_by_the_time_of_the_genesis() {
+        let dir = tempfile::tempdir().unwrap();
+        let (e, _) = sent(399_999_000);
+        let now = now_ms() / 1_000;
+        let at = |txid: &str, secs: u64| SentTx { txid: txid.into(), created_at_ms: secs * 1_000, ..e.clone() };
+        let mut old = SentStore::open(dir.path());
+        old.record(at("before", now - 101));
+        old.record(at("after", now - 100));
+        assert!(old.items.iter().all(|t| t.network.is_none()));
+
+        let here = |s: &SentStore| s.list_here(&e.owner).into_iter().map(|t| t.txid).collect::<Vec<_>>();
+        SentStore::open(dir.path()).on_network("aa", now - 100);
+        let mut s = SentStore::open(dir.path());
+        s.on_network("aa", now - 100);
+        assert_eq!(here(&s), ["after"], "the labels are saved");
+        s.on_network("bb", 0);
+        assert!(here(&s).is_empty(), "labelled once, for good");
     }
 
     #[test]

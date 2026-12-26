@@ -156,6 +156,43 @@ pub async fn fetch_epoch_record_response(
     Err(last)
 }
 
+/// Like [`fetch_epoch_record_response`], for a call that can not wait for the next sync round (I-16).
+///
+/// A Keystone proves a record only for its exact current length, so it refuses while this Filament is a block
+/// behind it. Then the missing headers are fetched from that Keystone, verified on top of our own chain in a copy
+/// of the state, and it is asked again. The record is that of an old block of our own chain either way: the copy
+/// only extends it, and it is dropped afterwards. The tip Filament trusts still moves only in a sync round.
+pub(crate) async fn fetch_epoch_record_catching_up(
+    http: &reqwest::Client,
+    urls: &[String],
+    beacon: &ThinBeaconState,
+    bitcoin_anchor_hash: [u8; 32],
+    epoch_length: u32,
+    epoch: u32,
+) -> Result<ThinEpochRecordResponse, String> {
+    /// Blocks can arrive between fetching the headers and asking again.
+    const TRIES: usize = 4;
+    let mut last = String::from("no Keystone answered");
+    for url in urls {
+        let one = std::slice::from_ref(url);
+        let mut st = beacon.clone();
+        for left in (0..TRIES).rev() {
+            match fetch_epoch_record_response(http, one, &st, bitcoin_anchor_hash, epoch_length, epoch).await {
+                Ok(r) => return Ok(r),
+                Err(e) => last = e,
+            }
+            if left == 0 {
+                break;
+            }
+            match super::thin_sync::beacon_catch_up_step(http, url, st).await {
+                Ok(s) => st = s,
+                Err(_) => break, // not ahead of us, or not on our chain
+            }
+        }
+    }
+    Err(last)
+}
+
 fn insert_count(counts: &mut Vec<(u32, u16)>, epoch: u32, count: u16) {
     match counts.binary_search_by_key(&epoch, |(e, _)| *e) {
         Ok(i) => counts[i].1 = count,

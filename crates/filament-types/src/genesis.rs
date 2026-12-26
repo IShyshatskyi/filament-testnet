@@ -317,13 +317,13 @@ impl BeaconGenesisConfig {
             Self::one("testnet-faucet", 10_000_000_000), "Shisha Network Testnet2 - Public 15-shard network",
         )
     }
-    /// 63 shards / s=6 / tree_depth=6, CPU ceiling 2^248, D=2048, epoch 256 (Nov 29, 2026).
+    /// 63 shards / s=6 / tree_depth=6, CPU ceiling 2^248, D=2048, epoch 64 (Dec 26, 2026; was 256).
     pub fn testnet3() -> Self {
         let expansion = ExpandVotingConfig {
             initial_shard_count: 63,
             initial_s_bits: 6,
             activation_delay: 4,
-            epoch_length: 256,
+            epoch_length: 64,
             ..ExpandVotingConfig::default()
         };
         Self::preset(

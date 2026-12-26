@@ -16,7 +16,7 @@ use network_common::transaction::{
 
 use crate::mmr_client::thin_chain::{ThinBeaconState, ThinSyncError};
 use crate::mmr_client::thin_epoch::{
-    fetch_epoch_record_response, newest_trusted_epoch,
+    fetch_epoch_record_catching_up, newest_trusted_epoch,
 };
 use crate::mmr_client::thin_sync::fetch_json;
 
@@ -112,7 +112,7 @@ pub async fn list_provider_slots(
         );
     }
     let resp =
-        fetch_epoch_record_response(http, urls, beacon, bitcoin_anchor_hash, epoch_length, epoch)
+        fetch_epoch_record_catching_up(http, urls, beacon, bitcoin_anchor_hash, epoch_length, epoch)
             .await?;
     let root = resp.record_proof.sam_registry_root.ok_or_else(|| {
         format!("epoch {epoch}'s coinbase has no SAM registry root (0x0022) — cannot list slots")
@@ -215,7 +215,7 @@ pub async fn resolve_provider_slot(
         );
     }
     let resp =
-        fetch_epoch_record_response(http, urls, beacon, bitcoin_anchor_hash, epoch_length, epoch)
+        fetch_epoch_record_catching_up(http, urls, beacon, bitcoin_anchor_hash, epoch_length, epoch)
             .await?;
     let root = resp.record_proof.sam_registry_root.ok_or_else(|| {
         format!(

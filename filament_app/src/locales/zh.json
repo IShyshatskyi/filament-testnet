@@ -1631,6 +1631,7 @@
   "server.n.replaced": "交易已替换",
   "server.n.replacedText": "手续费已提高到 {atoms} 原子单位",
   "server.e.balance": "余额不足：需要 {need} 原子单位，现有 {have} 原子单位",
+  "server.e.balanceHeld": "余额不足：需要 {need} 原子单位，现有 {have} 原子单位；另有 {held} 原子单位正用于尚未确认的付款",
   "server.e.funds": "资金不足：现有 {have} 原子单位，需要 {need} 原子单位",
   "server.e.beaconFee": "信标链资金不足以支付手续费：现有 {have} 原子单位，需要多于 {need}",
   "server.e.beaconRent": "信标链资金不足以租用：现有 {have} 原子单位，需要多于 {need}（押金 + 手续费 + 找零）",

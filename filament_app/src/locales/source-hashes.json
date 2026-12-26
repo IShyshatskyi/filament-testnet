@@ -1631,6 +1631,7 @@
   "server.n.replaced": "76478389",
   "server.n.replacedText": "fc45bb28",
   "server.e.balance": "8d5bade0",
+  "server.e.balanceHeld": "254cab7d",
   "server.e.funds": "9b8b5588",
   "server.e.beaconFee": "3efa9569",
   "server.e.beaconRent": "a03b1b6f",

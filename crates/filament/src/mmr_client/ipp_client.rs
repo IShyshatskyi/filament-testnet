@@ -83,6 +83,9 @@ pub struct OpenedBalance {
 /// delivery confirm (and the wallet locks they run under) indefinitely.
 pub const IPP_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
+/// Requests for one open while the provider names escrow addresses that can not be paid.
+const MAX_OPEN_TRIES: u32 = 8;
+
 pub struct IppClient {
     base: String,
     http: reqwest::Client,
@@ -148,6 +151,32 @@ impl IppClient {
     /// to `floor`, or `min_lead_blocks` if that is larger.
     #[allow(clippy::too_many_arguments)]
     pub async fn open_balance(
+        &self,
+        payer_key: &SecretKey,
+        chain_id: u16,
+        amount_atoms: u64,
+        slots: u32,
+        lock_blocks: u32,
+        tip_height: u32,
+        floor: NearHMargins,
+        min_lead_blocks: u32,
+    ) -> Result<OpenedBalance, IppClientError> {
+        // I-17: a provider may name an H whose escrow address no node pays; ask again for the next usable one. The
+        // provider's tip can move between two requests, so more than one more may be needed.
+        let mut lock_blocks = lock_blocks;
+        for _ in 0..MAX_OPEN_TRIES - 1 {
+            match self.open_balance_once(payer_key, chain_id, amount_atoms, slots, lock_blocks, tip_height, floor, min_lead_blocks).await {
+                Err(IppClientError::Escrow(EscrowError::NotFundable { unlock_height, next })) => {
+                    lock_blocks = lock_blocks.saturating_add(next - unlock_height);
+                }
+                other => return other,
+            }
+        }
+        self.open_balance_once(payer_key, chain_id, amount_atoms, slots, lock_blocks, tip_height, floor, min_lead_blocks).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn open_balance_once(
         &self,
         payer_key: &SecretKey,
         chain_id: u16,

@@ -1119,7 +1119,7 @@
           "difficulty": "2048",
           "expansion": {
             "activation_delay": 4,
-            "epoch_length": 256,
+            "epoch_length": 64,
             "initial_s_bits": 6,
             "initial_shard_count": 63,
             "step_denominator": 4,
@@ -1146,7 +1146,7 @@
           "version": 1
         },
         "name": "genesis_testnet3.toml",
-        "text": "network_magic = [0x53, 0x48, 0x54, 0x33]\nprotocol_version = 1\n[beacon]\nnetwork_id = \"Testnet3\"\nversion = 1\ntimestamp = 1704067200\ndifficulty = 2048\nbits = 0x03000800\nmax_target = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]\nasserted_s_bits = 6\ntree_depth = 6\nshard_calibration = 16\nminimum_difficulty = 2048\nbitcoin_anchor_hash = [41, 213, 212, 35, 215, 203, 126, 163, 238, 148, 69, 45, 97, 10, 203, 147, 19, 163, 143, 249, 253, 82, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]\nbitcoin_anchor_height = 935091\nbitcoin_anchor_timestamp = 1704067200\ngenesis_message = \"Shisha Network Testnet 3 - 63 shards\"\npremine = [\n    { address = \"test2q...\", amount = 10_000_000_000, description = \"Testnet3 faucet\" },\n]\ncredit_premine_to_shard_genesis = false\n[beacon.shard_expansion]\ninitial_shard_count   = 63\ninitial_s_bits        = 6\nthreshold_numerator   = 5\nthreshold_denominator = 8\nstep_numerator         = 1\nstep_denominator       = 4\nactivation_delay       = 4\nepoch_length           = 256\nexpansion_max_schedule_lead_pct = 25\nexpansion_cooldown_epochs = 0\n[beacon.k_voting]\nactivation_height = 256\nk_initial_kbits = 0x09010000\n[shards]\n"
+        "text": "network_magic = [0x53, 0x48, 0x54, 0x33]\nprotocol_version = 1\n[beacon]\nnetwork_id = \"Testnet3\"\nversion = 1\ntimestamp = 1704067200\ndifficulty = 2048\nbits = 0x03000800\nmax_target = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]\nasserted_s_bits = 6\ntree_depth = 6\nshard_calibration = 16\nminimum_difficulty = 2048\nbitcoin_anchor_hash = [41, 213, 212, 35, 215, 203, 126, 163, 238, 148, 69, 45, 97, 10, 203, 147, 19, 163, 143, 249, 253, 82, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]\nbitcoin_anchor_height = 935091\nbitcoin_anchor_timestamp = 1704067200\ngenesis_message = \"Shisha Network Testnet 3 - 63 shards\"\npremine = [\n    { address = \"test2q...\", amount = 10_000_000_000, description = \"Testnet3 faucet\" },\n]\ncredit_premine_to_shard_genesis = false\n[beacon.shard_expansion]\ninitial_shard_count   = 63\ninitial_s_bits        = 6\nthreshold_numerator   = 5\nthreshold_denominator = 8\nstep_numerator         = 1\nstep_denominator       = 4\nactivation_delay       = 4\nepoch_length           = 64\nexpansion_max_schedule_lead_pct = 25\nexpansion_cooldown_epochs = 0\n[beacon.k_voting]\nactivation_height = 64\nk_initial_kbits = 0x09010000\n[shards]\n"
       }
     ],
     "presets": [
@@ -1274,7 +1274,7 @@
           "difficulty": "2048",
           "expansion": {
             "activation_delay": 4,
-            "epoch_length": 256,
+            "epoch_length": 64,
             "initial_s_bits": 6,
             "initial_shard_count": 63,
             "step_denominator": 4,

@@ -1631,6 +1631,7 @@
   "server.n.replaced": "Transacción reemplazada",
   "server.n.replacedText": "comisión aumentada a {atoms} átomos",
   "server.e.balance": "Saldo insuficiente: hacen falta {need} átomos y hay {have}",
+  "server.e.balanceHeld": "Saldo insuficiente: hacen falta {need} átomos y hay {have}; otros {held} átomos están en pagos aún sin confirmar",
   "server.e.funds": "fondos insuficientes: hay {have} átomos y hacen falta {need}",
   "server.e.beaconFee": "fondos de beacon insuficientes para la comisión: hay {have} átomos y hacen falta más de {need}",
   "server.e.beaconRent": "fondos de beacon insuficientes para el alquiler: hay {have} átomos y hacen falta más de {need} (depósito + comisión + cambio)",

@@ -1631,6 +1631,7 @@
   "server.n.replaced": "Transaction replaced",
   "server.n.replacedText": "fee raised to {atoms} atoms",
   "server.e.balance": "Insufficient balance: need {need} atoms, have {have} atoms",
+  "server.e.balanceHeld": "Insufficient balance: need {need} atoms, have {have} atoms; another {held} atoms are used by payments that are not confirmed yet",
   "server.e.funds": "insufficient funds: have {have} need {need}",
   "server.e.beaconFee": "insufficient beacon funds for fee: have {have} need more than {need}",
   "server.e.beaconRent": "insufficient beacon funds for rent: have {have} need more than {need} (deposit + fee + change)",
