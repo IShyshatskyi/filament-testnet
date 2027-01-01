@@ -3051,8 +3051,8 @@ impl FilamentRuntime {
         }
     }
 
-    /// Shards thin sync follows this tick: the configured ones plus the shard of every
-    /// invoice that is not finished yet.
+    /// Shards thin sync follows this tick: the configured ones, the shard of every invoice that is not
+    /// finished yet, and every shard where an account holds a coin (a send needs that shard's verified tip).
     #[doc(hidden)] // used by the monorepo-only tests (crates/filament-tests)
     pub async fn thin_shard_targets(&self) -> Vec<u16> {
         use crate::mmr_client::invoice::InvoiceState;
@@ -3068,6 +3068,13 @@ impl FilamentRuntime {
                         .flat_map(|i| i.effective_allowed_shards()),
                 );
             }
+        }
+        let mut wallets = vec![self.wallet.clone()];
+        if let Some(accounts) = &self.accounts {
+            wallets.extend(accounts.read().await.extra_wallets());
+        }
+        for w in wallets {
+            ids.extend(w.read().await.utxos().iter().filter(|u| !u.beacon).map(|u| u.shard_id));
         }
         ids.sort_unstable();
         ids.dedup();
@@ -9438,5 +9445,33 @@ mod invoice_id_parse_tests {
         assert!(parse_invoice_id_bytes(&b64[..21]).is_err());
         assert!(parse_invoice_id_bytes("").is_err());
         assert!(parse_invoice_id_bytes(&"g".repeat(32)).is_err());
+    }
+}
+
+#[cfg(test)]
+mod followed_shards_tests {
+    use super::*;
+    use crate::mmr_client::filament_wallet::UtxoEntry;
+
+    fn coin(shard_id: u16, beacon: bool) -> UtxoEntry {
+        UtxoEntry { height: 10, output_idx: 0, value: 1.0, confirmations: 9, coinbase: false, shard_id, beacon }
+    }
+
+    /// January 1, 2027, live: coins in 54 shards, none followed, so every send ended with "not synced yet".
+    #[tokio::test]
+    async fn a_shard_is_followed_while_an_account_holds_a_coin_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = FilamentNodeConfig {
+            data_dir: dir.path().to_string_lossy().into_owned(),
+            dns_seeds: Vec::new(),
+            thin_shards: vec![5],
+            ..FilamentNodeConfig::default()
+        };
+        let s = FilamentAppState::new(MultiChainClient::new(Box::new(crate::mmr_client::storage::InMemoryStorage::new())), FilamentWallet::new("ab".repeat(32), None), config);
+        assert_eq!(s.runtime().thin_shard_targets().await, vec![5]);
+        s.wallet.write().await.set_utxos(vec![coin(40, false), coin(3, false), coin(40, false), coin(0, true)]);
+        assert_eq!(s.runtime().thin_shard_targets().await, vec![3, 5, 40], "a beacon coin is not a coin of shard 0");
+        s.wallet.write().await.set_utxos(vec![]);
+        assert_eq!(s.runtime().thin_shard_targets().await, vec![5]);
     }
 }
