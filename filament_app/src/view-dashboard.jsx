@@ -4,6 +4,8 @@ function ViewDashboard({ state }) {
   const { balance, balance_unconfirmed, balance_partial, chains, sync, tx_history, alerts, criticalCount } = state;
   const beacon = chains.find(c => c.is_beacon) || chains[0];
 
+  const { sent } = useSentList();
+  const flight = fundsInFlight(sent, state.utxos);
   const confirmedStr   = fmtCoins(balance, 4);
   // FIL-BALANCE-1: the indexer refused to sum (413, too many outputs) — the figure is the
   // sum of the UTXO pages read and may be short.
@@ -15,7 +17,8 @@ function ViewDashboard({ state }) {
   const networkShards  = state.network_info?.genesis_shard_count ?? null;
   const shardTotal     = Math.max(networkShards ?? 0, shards.length);
   const allSynced      = chains.every(c => c.status === 'synced');
-  const recentTxs      = (tx_history || []).slice(0, 5);
+  const txLines        = paymentHistory(tx_history, sent);
+  const recentTxs      = txLines.slice(0, 5);
 
   return (
     <div style={{ display:'flex', flexDirection:'column', gap:20 }}>
@@ -55,7 +58,7 @@ function ViewDashboard({ state }) {
 
       {/* KPI row */}
       <div style={{ display:'flex', gap:14, flexWrap:'wrap' }}>
-        <KPI primary label={tr('dash.balance')} value={confirmedStr} sub={unconfStr} accent="var(--accent)" glyph={<Icon name="wallet" size={18}/>} />
+        <KPI primary label={tr('dash.balance')} value={confirmedStr} sub={[flight.shard, flight.beacon].some(t => t.held || t.maturing) ? <InFlightLines flight={flight} /> : unconfStr} accent="var(--accent)" glyph={<Icon name="wallet" size={18}/>} />
         <KPI label={tr('dash.beaconHeight')}
              value={beacon ? fmtHeight(beacon.height) : '—'}
              sub={beacon ? <Pill kind={statusKind(beacon.status)}>{chainStatusText(beacon.status)}</Pill> : null}
@@ -97,7 +100,7 @@ function ViewDashboard({ state }) {
           )}
         </Card>
 
-        <Card title={tr('dash.recent')} right={<span className="dim" style={{fontSize:11}}>{tr('dash.total', { n: tx_history?.length || 0 })}</span>}>
+        <Card title={tr('dash.recent')} right={<span className="dim" style={{fontSize:11}}>{tr('dash.total', { n: txLines.length })}</span>}>
           {recentTxs.length === 0 ? (
             <div className="empty-state">{tr('dash.noTx')}</div>
           ) : (

@@ -26,6 +26,21 @@ use crate::mmr_client::invoice::{
     Invoice, InvoiceState,
 };
 
+/// Public payment and contact scheme. The retired `shisha:` scheme is still read.
+pub const PAYMENT_SCHEME: &str = "hcrn:";
+
+/// Strip `hcrn:` or the older `shisha:` prefix. Case-insensitive.
+fn strip_payment_scheme(s: &str) -> Option<&str> {
+    let bytes = s.as_bytes();
+    if bytes.len() >= 5 && bytes[..5].eq_ignore_ascii_case(b"hcrn:") {
+        return Some(&s[5..]);
+    }
+    if bytes.len() >= 7 && bytes[..7].eq_ignore_ascii_case(b"shisha:") {
+        return Some(&s[7..]);
+    }
+    None
+}
+
 /// Parsed representation of a `shisha:` URI.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShishaUri {
@@ -58,9 +73,7 @@ impl ShishaUri {
     /// Parse a `shisha:` URI string.
     pub fn parse(s: &str) -> Result<Self, ShishaUriError> {
         let s = s.trim();
-        let body = s
-            .strip_prefix("shisha:")
-            .ok_or(ShishaUriError::MissingScheme)?;
+        let body = strip_payment_scheme(s).ok_or(ShishaUriError::MissingScheme)?;
 
         // Split on '?' to separate recipient hex from query params.
         let (recipient_hex, query) = match body.find('?') {
@@ -160,7 +173,7 @@ impl ShishaUri {
 
     /// Encode to a `shisha:` URI string.
     pub fn encode(&self) -> String {
-        let mut s = format!("shisha:{}", encode_hex32(&self.recipient));
+        let mut s = format!("{PAYMENT_SCHEME}{}", encode_hex32(&self.recipient));
         let mut sep = '?';
 
         macro_rules! param {
@@ -289,7 +302,7 @@ impl AddressCard {
     /// Parse a `shisha:?addr=…` contact-card URI.
     pub fn parse(s: &str) -> Result<Self, ShishaUriError> {
         let s = s.trim();
-        let body = s.strip_prefix("shisha:").ok_or(ShishaUriError::MissingScheme)?;
+        let body = strip_payment_scheme(s).ok_or(ShishaUriError::MissingScheme)?;
 
         // Address-card form: empty path, query starts with '?'.
         let query = body.strip_prefix('?').ok_or(ShishaUriError::MissingRecipient)?;
@@ -325,7 +338,7 @@ impl AddressCard {
 
     /// Encode as a `shisha:?addr=…` URI string.
     pub fn encode(&self) -> String {
-        let mut s = format!("shisha:?addr={}", encode_hex32(&self.address));
+        let mut s = format!("{PAYMENT_SCHEME}?addr={}", encode_hex32(&self.address));
         if self.shard_id > 0 {
             s.push_str(&format!("&shard={}", self.shard_id));
         }
@@ -421,7 +434,7 @@ pub enum ShishaUriError {
 impl std::fmt::Display for ShishaUriError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::MissingScheme     => write!(f, "URI must start with \"shisha:\""),
+            Self::MissingScheme     => write!(f, "URI must start with \"hcrn:\" or \"shisha:\""),
             Self::MissingRecipient  => write!(f, "no recipient address in URI"),
             Self::InvalidRecipient  => write!(f, "recipient is not a valid 64-char hex address"),
             Self::MemoTooLong       => write!(f, "memo exceeds 128 bytes"),
@@ -519,7 +532,8 @@ mod tests {
                     allowed_shards: Vec::new(),
         };
         let encoded = uri.encode();
-        assert_eq!(encoded, format!("shisha:{}", addr_hex()));
+        assert_eq!(encoded, format!("hcrn:{}", addr_hex()));
+        assert!(ShishaUri::parse(&format!("shisha:{}", addr_hex())).is_ok(), "the old scheme is still read");
         let parsed = ShishaUri::parse(&encoded).unwrap();
         assert_eq!(parsed.recipient, addr());
         assert_eq!(parsed.amount_atoms, 0);
@@ -680,7 +694,9 @@ mod tests {
         let address = [0xCCu8; 32];
         let card = AddressCard { address, shard_id: 5, name: "Bob & Carol".into() };
         let uri = card.encode();
+        assert!(uri.starts_with("hcrn:"), "{uri}");
         let parsed = AddressCard::parse(&uri).unwrap();
+        assert!(AddressCard::parse(&uri.replacen("hcrn:", "shisha:", 1)).is_ok());
         assert_eq!(parsed.address, address);
         assert_eq!(parsed.shard_id, 5);
         assert_eq!(parsed.name, "Bob & Carol");

@@ -104,6 +104,20 @@ pub(crate) async fn require_tip(client: &MultiChainClient, shard_id: Option<u16>
     })
 }
 
+/// The light client behind its lock. Functions that take it read what they need and release it
+/// before they ask a provider or a node: a slow answer must not stop sync or other requests (CR-143).
+pub type ClientLock = tokio::sync::RwLock<MultiChainClient>;
+
+pub(crate) async fn tip_and_floor(client: &ClientLock, shard_id: Option<u16>) -> (Option<u32>, NearHMargins) {
+    let c = client.read().await;
+    (local_tip(&c, shard_id).await, app_floor(&c, shard_id))
+}
+
+pub(crate) async fn require_tip_and_floor(client: &ClientLock, shard_id: Option<u16>) -> Result<(u32, NearHMargins)> {
+    let c = client.read().await;
+    Ok((require_tip(&c, shard_id).await?, app_floor(&c, shard_id)))
+}
+
 fn hex32(s: &str, what: &str) -> Result<[u8; 32]> {
     hex::decode(s.trim().trim_start_matches("0x"))
         .ok()
@@ -147,6 +161,7 @@ pub struct HeldPaymentView {
 
 /// Where a held payment stands at `tip` (last applied height), H = `unlock_height`:
 /// `"spent"` (its escrow outputs are gone: in a block), `"unknown"` (no tip),
+/// `"unanswered"` (sent, no commitment came back: the provider may hold it, before H),
 /// `"held"` (tip < window_end), `"releasing"` (window_end ≤ tip < settle_by),
 /// `"late"` (settle_by ≤ tip < settle_by + I: should be in a block by now),
 /// `"at_risk"` (settle_by + I ≤ tip < H: the inclusion margin is used up),
@@ -159,10 +174,14 @@ pub fn held_state(p: &HeldPayment, record: &EscrowRecord, tip: Option<u32>, marg
     if !still_unspent {
         return "spent";
     }
+    if tip.is_some_and(|t| t >= record.unlock_height) {
+        return "recoverable";
+    }
+    if p.commitment.is_none() {
+        return "unanswered";
+    }
     let Some(t) = tip else { return "unknown" };
-    if t >= record.unlock_height {
-        "recoverable"
-    } else if t >= p.settle_by_height.saturating_add(margins.inclusion_blocks) {
+    if t >= p.settle_by_height.saturating_add(margins.inclusion_blocks) {
         "at_risk"
     } else if t >= p.settle_by_height {
         "late"
@@ -300,7 +319,7 @@ pub(crate) async fn refresh_from_nodes(v: &mut EscrowView, http: &reqwest::Clien
         return unanswered;
     }
     for p in &mut v.payments {
-        if !matches!(p.state, "releasing" | "late" | "at_risk" | "recoverable") {
+        if !matches!(p.state, "unanswered" | "releasing" | "late" | "at_risk" | "recoverable") {
             continue;
         }
         let reports = node_outputs(http, endpoints, v.record.shard_id, &p.payment.outpoints).await;
@@ -463,8 +482,8 @@ fn apply_indexer_outputs(
 
 /// Before account `id` is removed and its key deleted: ask the indexer about every escrow of the account, so
 /// that a funding output this Filament never recorded blocks the removal (`AccountBook::remove` judges the
-/// stored records). `Err` when that cannot be established (no indexer answers, or it is behind the verified
-/// tip): the key may then be the only one that can recover the funds. An escrow file that cannot be read is
+/// stored records). `Err` when that cannot be established (no indexer answers, no tip is verified
+/// here yet, or the indexer is behind it): the key may then be the only one that can recover the funds. An escrow file that cannot be read is
 /// left to `AccountBook::remove`, which refuses it.
 pub async fn refresh_before_removal(
     accounts: &tokio::sync::RwLock<crate::wallet::accounts::AccountBook>,
@@ -501,8 +520,10 @@ async fn refresh_escrow(
 ) -> std::result::Result<(), String> {
     let (found, indexed) = indexer_outputs(http, endpoints, &rec.policy_hash_hex, rec.shard_id).await?;
     let indexed = indexed.ok_or("the indexer does not follow its chain")?;
-    let tip = local_tip(&*client.read().await, rec.shard_id).await;
-    if tip.is_some_and(|t| t > indexed.saturating_add(crate::mmr_client::watch_notify::MIN_CONFIRMATION_DEPTH)) {
+    // Height 0 is the genesis block, which this Filament knows without asking anyone: no tip was verified yet.
+    let tip = local_tip(&*client.read().await, rec.shard_id).await.filter(|t| *t > 0);
+    let tip = tip.ok_or("this Filament has not verified the chain of this escrow yet: let it sync that chain first")?;
+    if tip > indexed.saturating_add(crate::mmr_client::watch_notify::MIN_CONFIRMATION_DEPTH) {
         return Err("the indexer is behind the chain".into());
     }
     match apply_indexer_outputs(store, rec, &found, Some(indexed)).pop() {
@@ -557,6 +578,36 @@ pub fn apply_verified_inclusion(
     Ok(added)
 }
 
+/// [`apply_verified_inclusion`] for a pushed notice. The proof shows that the output was created, not that it
+/// is unspent, and a Keystone reports the last blocks again after every new connection. So before a new
+/// output is recorded the nodes are asked, and one that they report spent is left out. Without an answer it
+/// is recorded: a missing funding output is worse than one the next check removes.
+pub async fn apply_reported_inclusion(
+    store: &EscrowStore,
+    http: &reqwest::Client,
+    endpoints: &[String],
+    shard_id: u16,
+    height: u32,
+    output_idx: u16,
+    value_atoms: u64,
+    address: &[u8; 32],
+) -> Result<Vec<String>> {
+    let new = store.list()?.iter().any(|rec| {
+        rec.shard_id == Some(shard_id)
+            && hex32(&rec.policy_hash_hex, "policy hash").ok().as_ref() == Some(address)
+            && !rec.outpoints.iter().any(|o| o.height == height && o.output_idx == output_idx)
+    });
+    if !new {
+        return Ok(Vec::new());
+    }
+    let asked = [network_common::common::ipp::Outpoint { height, output_idx }];
+    let reports = node_outputs(http, endpoints, Some(shard_id), &asked).await;
+    if reports.iter().any(|r| r.agreed() == Some(&NodeOutput::Spent)) {
+        return Ok(Vec::new());
+    }
+    apply_verified_inclusion(store, shard_id, height, output_idx, value_atoms, address)
+}
+
 /// An output of an escrow was spent (`TxSpentNotif`: a payment or a recovery in a block) or its
 /// block was reverted (`TxRevertNotif`): forget it. Returns the escrow ids that lost it.
 pub fn apply_outpoint_gone(store: &EscrowStore, shard_id: u16, height: u32, output_idx: u16) -> Result<Vec<String>> {
@@ -574,17 +625,17 @@ pub fn apply_outpoint_gone(store: &EscrowStore, shard_id: u16, height: u32, outp
 /// wallet's Keystone endpoints (`http`, `endpoints`; empty = no check).
 pub async fn list(
     store: &EscrowStore,
-    client: &MultiChainClient,
+    client: &ClientLock,
     http: &reqwest::Client,
     endpoints: &[String],
 ) -> Result<Vec<EscrowView>> {
     let mut out = Vec::new();
     for r in store.list()? {
-        let tip = local_tip(client, r.shard_id).await;
-        let floor = app_floor(client, r.shard_id);
-        let mut v = view(r, tip, floor);
-        refresh_from_nodes(&mut v, http, endpoints).await;
-        out.push(v);
+        let (tip, floor) = tip_and_floor(client, r.shard_id).await;
+        out.push(view(r, tip, floor));
+    }
+    for v in &mut out {
+        refresh_from_nodes(v, http, endpoints).await;
     }
     Ok(out)
 }
@@ -679,33 +730,44 @@ pub fn trusted_beacon_epoch(client: &MultiChainClient) -> u32 {
         .unwrap_or(0)
 }
 
+/// What a SAM slot proof is checked against, copied out of the light client.
+pub struct SamView {
+    beacon: crate::mmr_client::thin_chain::ThinBeaconState,
+    anchor: [u8; 32],
+    epoch_length: u32,
+}
+
+/// [`SamView`] for a request that names a slot; `None` when it names none.
+pub async fn sam_view(client: &ClientLock, slot_id: Option<u16>) -> Result<Option<SamView>> {
+    use crate::mmr_client::thin_chain::ThinState;
+    if slot_id.is_none() {
+        return Ok(None);
+    }
+    let client = client.read().await;
+    let beacon = client.thin_beacon_slot().and_then(|s| s.state().cloned()).ok_or_else(|| {
+        EscrowApiError::Unavailable(
+            "thin beacon sync is required to resolve a SAM slot — wait for sync or paste the provider key".into(),
+        )
+    })?;
+    let anchor = client.thin_bitcoin_anchor().ok_or_else(|| {
+        EscrowApiError::Unavailable("thin sync has not recorded the genesis bitcoin anchor yet".into())
+    })?;
+    Ok(Some(SamView { beacon, anchor, epoch_length: client.epoch_length() }))
+}
+
 /// Resolve the provider's x-only key: SAM slot proof when `slot_id` is set, else a pasted hex key.
 ///
 /// When both are set, the pasted key must equal the proven address (defence in depth).
 pub async fn resolve_provider_pk(
     wallet: &FilamentWallet,
-    client: &MultiChainClient,
+    sam: Option<&SamView>,
     slot_id: Option<u16>,
     provider_pk_hex: &str,
 ) -> Result<ResolvedProvider> {
     let pasted = provider_pk_hex.trim();
     if let Some(slot) = slot_id {
-        use crate::mmr_client::thin_chain::ThinState;
         use crate::mmr_client::thin_sam::resolve_provider_slot;
-        let beacon = client
-            .thin_beacon_slot()
-            .and_then(|s| s.state().cloned())
-            .ok_or_else(|| {
-                EscrowApiError::Unavailable(
-                    "thin beacon sync is required to resolve a SAM slot — wait for sync or paste the provider key"
-                        .into(),
-                )
-            })?;
-        let anchor = client.thin_bitcoin_anchor().ok_or_else(|| {
-            EscrowApiError::Unavailable(
-                "thin sync has not recorded the genesis bitcoin anchor yet".into(),
-            )
-        })?;
+        let sam = sam.ok_or_else(|| EscrowApiError::Internal("a SAM slot needs the beacon state it is checked against".into()))?;
         let urls = wallet.keystone_endpoints();
         if urls.is_empty() {
             return Err(EscrowApiError::Unavailable(
@@ -715,9 +777,9 @@ pub async fn resolve_provider_pk(
         let resolved = resolve_provider_slot(
             wallet.http_client(),
             urls,
-            &beacon,
-            anchor,
-            client.epoch_length(),
+            &sam.beacon,
+            sam.anchor,
+            sam.epoch_length,
             slot,
         )
         .await
@@ -793,15 +855,15 @@ pub fn admit_resolved_provider(
 pub async fn open(
     store: &EscrowStore,
     wallet: &FilamentWallet,
-    client: &MultiChainClient,
+    client: &ClientLock,
     req: &OpenEscrowRequest,
     policy: Option<&crate::mmr_client::sam_policy_cache::PolicyAdmitCtx<'_>>,
 ) -> Result<EscrowView> {
     let resolved =
-        resolve_provider_pk(wallet, client, req.provider_slot_id, &req.provider_pk_hex).await?;
+        resolve_provider_pk(wallet, sam_view(client, req.provider_slot_id).await?.as_ref(), req.provider_slot_id, &req.provider_pk_hex)
+            .await?;
     admit_resolved_provider(policy, &resolved, req.bypass_sam_policy)?;
-    let tip = require_tip(client, req.shard_id).await?;
-    let floor = app_floor(client, req.shard_id);
+    let (tip, floor) = require_tip_and_floor(client, req.shard_id).await?;
     let lead = req.min_lead_blocks.unwrap_or(0).max(floor.closing_blocks());
     let policy_escrow = wallet
         .with_signing_key(|k| new_policy(k, resolved.provider_pk, req.unlock_height, tip, lead))
@@ -864,13 +926,46 @@ fn pick(record: &EscrowRecord, refs: &Option<Vec<OutpointRef>>) -> Result<Vec<Es
     }
 }
 
+/// The outputs a new payment spends: never one that a payment already handed to the provider uses.
+/// Without a list, as few as needed: the smallest single output that covers `need`, else the largest
+/// ones until they do (CR-139: taking all of them left a balance good for one payment only).
+fn pick_for_payment(record: &EscrowRecord, refs: &Option<Vec<OutpointRef>>, need: u64) -> Result<Vec<EscrowOutpoint>> {
+    if refs.is_some() {
+        let picked = pick(record, refs)?;
+        if let Some(o) = picked.iter().find(|o| record.is_reserved(o.height, o.output_idx)) {
+            return Err(EscrowApiError::BadRequest(format!(
+                "escrow output {}:{} is reserved for another payment",
+                o.height, o.output_idx
+            )));
+        }
+        return Ok(picked);
+    }
+    let mut free: Vec<EscrowOutpoint> =
+        record.outpoints.iter().filter(|o| !record.is_reserved(o.height, o.output_idx)).copied().collect();
+    if let Some(one) = free.iter().filter(|o| o.value_atoms >= need).min_by_key(|o| o.value_atoms) {
+        return Ok(vec![*one]);
+    }
+    free.sort_by_key(|o| std::cmp::Reverse(o.value_atoms));
+    let (mut sum, mut picked) = (0u64, Vec::new());
+    for o in free {
+        sum = sum.saturating_add(o.value_atoms);
+        picked.push(o);
+        if sum >= need {
+            return Ok(picked);
+        }
+    }
+    Err(EscrowApiError::BadRequest(format!(
+        "the free escrow outputs hold {sum} atoms, the payment needs {need} (outputs of payments already sent stay reserved)"
+    )))
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct PayRequest {
     /// Merchant address (64 hex).
     pub to_hex: String,
     pub amount_atoms: u64,
     pub fee_atoms: u64,
-    /// Escrow outputs to spend; default all.
+    /// Escrow outputs to spend; default as few free ones as needed.
     #[serde(default)]
     pub outpoints: Option<Vec<OutpointRef>>,
     /// Blocks that must be left before H; can only raise the margins' floor.
@@ -896,6 +991,8 @@ pub struct PayResponse {
     pub prevouts: Vec<PrevoutView>,
     pub payer_sigs_hex: Vec<String>,
     pub change_atoms: u64,
+    /// The escrow outputs it spends, in input order.
+    pub outpoints: Vec<network_common::common::ipp::Outpoint>,
 }
 
 impl PayResponse {
@@ -941,11 +1038,47 @@ pub fn pay_at_tip(
     min_blocks_left: u32,
 ) -> Result<PayResponse> {
     let record = store.get(id)?;
-    let to = hex32(&req.to_hex, "to_hex")?;
-    let outpoints = pick(&record, &req.outpoints)?;
+    let need = req.amount_atoms.saturating_add(req.fee_atoms);
+    let outpoints = pick_for_payment(&record, &req.outpoints, need)?;
     let left = req.min_blocks_left.unwrap_or(0).max(min_blocks_left);
+    build_half(&record, wallet, &outpoints, req, tip, left)
+}
+
+/// The same payment again, for one the provider has not answered: same outputs, recipient, amount and
+/// fee, so the same txid. Only H limits it, because the provider may hold the first copy already.
+pub(crate) fn pay_again(
+    record: &EscrowRecord,
+    wallet: &FilamentWallet,
+    held: &HeldPayment,
+    req: &PayRequest,
+    tip: u32,
+) -> Result<PayResponse> {
+    let to = hex::encode(hex32(&req.to_hex, "to_hex")?);
+    if (to.as_str(), req.amount_atoms, req.fee_atoms) != (held.merchant_hex.as_str(), held.amount_atoms, held.fee_atoms) {
+        return Err(EscrowApiError::BadRequest(format!(
+            "payment {} was already sent to the provider with another recipient, amount or fee",
+            held.payment_request_id
+        )));
+    }
+    let refs = held.outpoints.iter().map(|o| OutpointRef { height: o.height, output_idx: o.output_idx }).collect();
+    let built = build_half(record, wallet, &pick(record, &Some(refs))?, req, tip, 0)?;
+    if built.txid != held.txid_hex {
+        return Err(EscrowApiError::Internal(format!("payment {} rebuilds to another txid", held.payment_request_id)));
+    }
+    Ok(built)
+}
+
+fn build_half(
+    record: &EscrowRecord,
+    wallet: &FilamentWallet,
+    outpoints: &[EscrowOutpoint],
+    req: &PayRequest,
+    tip: u32,
+    left: u32,
+) -> Result<PayResponse> {
+    let to = hex32(&req.to_hex, "to_hex")?;
     let pay = wallet
-        .with_signing_key(|k| build_payment(&record, &outpoints, k, to, req.amount_atoms, req.fee_atoms, tip, left))
+        .with_signing_key(|k| build_payment(record, outpoints, k, to, req.amount_atoms, req.fee_atoms, tip, left))
         .map_err(EscrowApiError::BadRequest)??;
     let change_atoms = pay.tx.outputs.get(1).map(|o| o.value).unwrap_or(0);
     Ok(PayResponse {
@@ -960,6 +1093,10 @@ pub fn pay_at_tip(
             .collect(),
         payer_sigs_hex: pay.payer_sigs.iter().map(hex::encode).collect(),
         change_atoms,
+        outpoints: outpoints
+            .iter()
+            .map(|o| network_common::common::ipp::Outpoint { height: o.height, output_idx: o.output_idx })
+            .collect(),
     })
 }
 
@@ -1121,7 +1258,7 @@ mod tests {
             window_end_height: 700,
             settle_by_height: 706,
             created_at_ms: 0,
-            commitment: SignedMessage { msg_type: String::new(), body: String::new(), signer_pk_hex: String::new(), sig_hex: String::new() },
+            commitment: Some(SignedMessage { msg_type: String::new(), body: String::new(), signer_pk_hex: String::new(), sig_hex: String::new() }),
             dispute_case_ref: None,
         };
         let s = |t| held_state(&p, &r, t, &floor);
@@ -1296,5 +1433,42 @@ mod tests {
         assert_eq!(apply_outpoint_gone(&store, 2, 120, 0).unwrap(), vec![shard_rec.id.clone()]);
         assert!(store.get(&shard_rec.id).unwrap().outpoints.is_empty());
         assert!(apply_outpoint_gone(&store, 2, 120, 0).unwrap().is_empty());
+    }
+
+    /// A Keystone reports old outputs again after a reconnect: one that was spent since must not come back.
+    #[tokio::test]
+    async fn a_reported_output_that_is_already_spent_is_not_recorded() {
+        use axum::{extract::Path, routing::get, Json, Router};
+        let dir = tempfile::tempdir().unwrap();
+        let store = EscrowStore::open(dir.path()).unwrap();
+        let policy = network_common::common::crypto::escrow::EscrowPolicy {
+            sender_pk: [1; 32],
+            provider_pk: [2; 32],
+            unlock_height: 500,
+        };
+        let id = store.add(&policy, Some(0), "P").unwrap().id;
+        // Height 10 is spent, everything else is unspent.
+        let app = Router::new().route(
+            "/shard/0/utxo/{h}/{i}",
+            get(|Path((h, _i)): Path<(u32, u16)>| async move {
+                Json(if h == 10 {
+                    serde_json::json!({ "spent": true })
+                } else {
+                    serde_json::json!({ "spent": false, "value": 5, "recipient": "00" })
+                })
+            }),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let node = vec![format!("http://{}", l.local_addr().unwrap())];
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let http = reqwest::Client::new();
+        let p = policy.hash();
+        assert!(apply_reported_inclusion(&store, &http, &node, 0, 10, 0, 5, &p).await.unwrap().is_empty());
+        assert_eq!(apply_reported_inclusion(&store, &http, &node, 0, 11, 0, 5, &p).await.unwrap(), vec![id.clone()]);
+        assert!(apply_reported_inclusion(&store, &http, &node, 0, 11, 0, 5, &p).await.unwrap().is_empty(), "known");
+        // No node answers: recorded, as before.
+        assert_eq!(apply_reported_inclusion(&store, &http, &[], 0, 12, 0, 5, &p).await.unwrap(), vec![id.clone()]);
+        let heights: Vec<u32> = store.get(&id).unwrap().outpoints.iter().map(|o| o.height).collect();
+        assert_eq!(heights, vec![11, 12]);
     }
 }

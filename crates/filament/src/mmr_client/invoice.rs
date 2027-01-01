@@ -230,6 +230,10 @@ pub struct Invoice {
     pub payment_refs: Vec<PaymentRef>,
 }
 
+/// How far below an invoice's creation tip its payment may be mined: the tip recorded and the block the
+/// payer built on can differ by a block or two.
+pub const CREATED_TIP_SLACK_BLOCKS: u32 = 2;
+
 /// Confirmed against Filament's own verified shard chain (strongest).
 pub const ASSURANCE_VERIFIED_CHAIN: &str = "verified_chain";
 /// Confirmed by a quorum of Keystones; Filament has no verified chain for this shard (lower).
@@ -434,6 +438,12 @@ impl Invoice {
             (Some(h), Some(i), Some(_)) => vec![(self.shard_id, h, i)],
             _ => Vec::new(),
         }
+    }
+
+    /// Whether an output mined at `height` on `shard_id` is too old to pay this invoice: well below the
+    /// shard's tip when the invoice was created. `false` when that tip is unknown.
+    pub fn predated_by(&self, shard_id: u16, height: u32) -> bool {
+        self.created_tip_on(shard_id).is_some_and(|tip| height < tip.saturating_sub(CREATED_TIP_SLACK_BLOCKS))
     }
 
     /// Whether a multi-leg invoice takes a payment of `amount_atoms` on `shard_id`: it has none there yet, or the
@@ -754,6 +764,8 @@ impl InvoiceStore {
 
     /// Set positional hints + txid on an existing invoice, transitioning to `PaymentSent`.
     /// Single-shard: fills the top-level hint fields. Multi-leg: use [`Self::apply_leg_hints`].
+    /// The hint is the payer's word: an invoice whose payment was already seen in a block keeps its
+    /// outpoint and its state. A payer sends the proof only after inclusion, so it often comes second.
     pub fn apply_hints(
         &self,
         invoice_id:  &[u8; 16],
@@ -780,6 +792,11 @@ impl InvoiceStore {
                 })
                 .unwrap_or(inv.shard_id);
             return self.apply_leg_hints(invoice_id, shard, 0, height_hint, idx_hint, txid);
+        }
+        if matches!(inv.state, InvoiceState::Pending(_) | InvoiceState::Confirmed)
+            || !inv.claimed_outpoints().is_empty()
+        {
+            return Ok(());
         }
         inv.height_hint = Some(height_hint);
         inv.idx_hint    = Some(idx_hint);
@@ -1002,7 +1019,16 @@ impl InvoiceStore {
         amount_atoms: u64,
         mmr_proof_bytes: Vec<u8>,
     ) -> Result<Option<[u8; 16]>, InvoiceError> {
-        let invoices = self.list(None)?;
+        let mut invoices = self.list(None)?;
+        // The same output is reported by every Keystone, and again after each reconnect: it pays one
+        // invoice only. An output mined before an invoice was made does not pay that invoice.
+        let outpoint = (shard_id, height, output_idx);
+        let owner = invoices.iter().find(|i| i.recipient == address && i.claimed_outpoints().contains(&outpoint));
+        if let Some(owner) = owner.map(|i| i.invoice_id) {
+            invoices.retain(|i| i.invoice_id == owner);
+        } else {
+            invoices.retain(|i| !i.predated_by(shard_id, height));
+        }
         // Multi: match payment_ref hints first.
         if let Some(inv) = invoices.iter().find(|inv| {
             inv.is_multi_leg()
@@ -2020,5 +2046,61 @@ mod tests {
         assert_eq!(store.load(&id).unwrap().state, InvoiceState::Created);
         assert_eq!(store.on_watch_inclusion(0, 11, 0, addr, 1_000, vec![1]).unwrap(), Some(id));
         assert_eq!(store.load(&id).unwrap().state, InvoiceState::Pending(0));
+    }
+
+    #[test]
+    fn a_repeated_notice_does_not_pay_a_second_invoice() {
+        let (_d, store) = temp_store();
+        let addr = [0x31u8; 32];
+        let first = store.create(addr, 100, 0, "", 0, 1).unwrap();
+        assert_eq!(store.on_watch_inclusion(0, 50, 1, addr, 100, vec![1]).unwrap(), Some(first));
+        store.mark_confirmed(&first, vec![1]).unwrap();
+        // The same output again, now with a second open invoice to that address.
+        let single = store.create(addr, 100, 0, "", 0, 2).unwrap();
+        assert_eq!(store.on_watch_inclusion(0, 50, 1, addr, 100, vec![2]).unwrap(), None);
+        assert_eq!(store.load(&single).unwrap().state, InvoiceState::Created);
+        assert_eq!(store.load(&first).unwrap().state, InvoiceState::Confirmed);
+        assert_eq!(store.on_watch_inclusion(0, 61, 0, addr, 100, vec![4]).unwrap(), Some(single));
+        // The same for an invoice over several shards, in both directions.
+        let multi = store.create_with_shards(addr, 100, 0, &[0, 1], "", 0, 3).unwrap();
+        assert_eq!(store.on_watch_inclusion(0, 61, 0, addr, 100, vec![4]).unwrap(), None);
+        assert_eq!(store.load(&multi).unwrap().state, InvoiceState::Created);
+        assert_eq!(store.on_watch_inclusion(0, 70, 0, addr, 100, vec![5]).unwrap(), Some(multi));
+        let last = store.create(addr, 100, 0, "", 0, 4).unwrap();
+        assert_eq!(store.on_watch_inclusion(0, 70, 0, addr, 100, vec![5]).unwrap(), None);
+        assert_eq!(store.load(&last).unwrap().state, InvoiceState::Created);
+    }
+
+    #[test]
+    fn an_output_older_than_the_invoice_does_not_pay_it() {
+        let (_d, store) = temp_store();
+        let addr = [0x32u8; 32];
+        let id = store.create(addr, 100, 0, "", 0, 1).unwrap();
+        store.set_created_tip_on(&id, 0, 80).unwrap();
+        assert_eq!(store.on_watch_inclusion(0, 77, 0, addr, 100, vec![1]).unwrap(), None);
+        // Naming the old output in a payment proof changes nothing.
+        store.apply_hints(&id, 77, 0, [0xAA; 32]).unwrap();
+        assert_eq!(store.on_watch_inclusion(0, 77, 0, addr, 100, vec![1]).unwrap(), None);
+        store.apply_hints(&id, 78, 0, [0xBB; 32]).unwrap();
+        assert_eq!(store.on_watch_inclusion(0, 78, 0, addr, 100, vec![1]).unwrap(), Some(id));
+    }
+
+    #[test]
+    fn a_payment_proof_never_undoes_a_payment_already_seen() {
+        let (_d, store) = temp_store();
+        let addr = [0x33u8; 32];
+        let id = store.create(addr, 100, 0, "", 0, 1).unwrap();
+        store.on_watch_inclusion(0, 50, 1, addr, 100, vec![1]).unwrap();
+        store.apply_hints(&id, 50, 1, [0xAA; 32]).unwrap();
+        assert_eq!(store.load(&id).unwrap().state, InvoiceState::Pending(0));
+        assert_eq!(store.advance_pending_confirmations(0, 60, 3).unwrap(), vec![id]);
+        // A false proof for the confirmed invoice.
+        store.apply_hints(&id, 9, 9, [0xBB; 32]).unwrap();
+        let inv = store.load(&id).unwrap();
+        assert_eq!((inv.state, inv.height_hint, inv.idx_hint), (InvoiceState::Confirmed, Some(50), Some(1)));
+        // After a reorg took the payment away, a proof counts again.
+        store.on_watch_revert(0, 50, 1).unwrap();
+        store.apply_hints(&id, 55, 0, [0xCC; 32]).unwrap();
+        assert_eq!(store.load(&id).unwrap().state, InvoiceState::PaymentSent);
     }
 }

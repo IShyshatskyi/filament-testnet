@@ -98,6 +98,11 @@ impl LocalAccessPolicy {
         self.full_origins.iter().map(String::as_str).filter(plain).collect()
     }
 
+    /// A portal origin may sign in and may not read the account list.
+    pub fn is_portal_origin(&self, origin: &str) -> bool {
+        self.portal_origins.contains(&origin.to_ascii_lowercase())
+    }
+
     /// May a page at `origin` make this request?
     pub fn origin_allowed(&self, origin: &str, method: &Method, path: &str) -> bool {
         let origin = origin.to_ascii_lowercase();
@@ -294,6 +299,8 @@ mod tests {
             (Method::GET, "/wallet/sign-message"),
             (Method::GET, "/wallet/address/"),
             (Method::POST, "/config"),
+            (Method::GET, "/sync/shards"),
+            (Method::POST, "/sync/shards"),
             (Method::GET, "/accounts"),
             (Method::GET, "/wallet/sent"),
             (Method::GET, "/wallet/sent/ab"),

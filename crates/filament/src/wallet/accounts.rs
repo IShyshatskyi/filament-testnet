@@ -227,7 +227,7 @@ impl AccountBook {
         }
     }
 
-    fn check_new(&self, label: &str, address: &str, main_address: &str) -> Result<String, String> {
+    fn check_label(&self, label: &str) -> Result<String, String> {
         let label = label.trim();
         if label.is_empty() || label.chars().count() > MAX_LABEL_CHARS {
             return Err(format!("a label is 1 to {MAX_LABEL_CHARS} characters"));
@@ -238,10 +238,15 @@ impl AccountBook {
         if self.metas.iter().any(|m| m.label.eq_ignore_ascii_case(label)) || label.eq_ignore_ascii_case(MAIN_ACCOUNT) {
             return Err(format!("the label '{label}' is already used"));
         }
+        Ok(label.to_string())
+    }
+
+    fn check_new(&self, label: &str, address: &str, main_address: &str) -> Result<String, String> {
+        let label = self.check_label(label)?;
         if self.metas.iter().any(|m| m.address == address) || main_address.eq_ignore_ascii_case(address) {
             return Err("this address is already an account here".into());
         }
-        Ok(label.to_string())
+        Ok(label)
     }
 
     /// The wallet of an account; `None` or `"main"` is the process's own wallet.
@@ -310,8 +315,7 @@ impl AccountBook {
     /// A new account with a freshly generated key, encrypted under `password` (at least 8 characters).
     /// The account is unlocked afterwards. The key is never returned: back it up with [`Self::backup`].
     pub async fn create(&mut self, label: &str, password: &str) -> Result<AccountInfo, String> {
-        let main_addr = self.main_address().await;
-        let label = self.check_new(label, &"0".repeat(64), &main_addr)?;
+        let label = self.check_label(label)?;
         let id = self.new_id();
         let store = self.key_store(&id)?;
         let info = store.generate(password).map_err(key_err)?;
@@ -511,6 +515,24 @@ mod tests {
 
     /// R-45: removal is refused while an escrow of the account has funds (or may be about to), allowed when
     /// the escrow has none left, and refused when the escrow file cannot be read.
+    /// A wallet started without an address shows 64 zeros as its main address; the first account must still be possible.
+    #[tokio::test]
+    async fn a_new_account_can_be_created_when_the_main_wallet_has_no_address() {
+        for main in ["0".repeat(64), String::new()] {
+            let dir = tmp();
+            let main = Arc::new(RwLock::new(FilamentWallet::new(main, None)));
+            let mut book = AccountBook::open(&dir, main, AccountTemplate::default()).unwrap();
+            let a = book.create("First", "correct horse").await.unwrap();
+            assert!(a.unlocked && !a.watch_only && a.address.len() == 64 && a.address != "0".repeat(64));
+            let b = book.create("Second", "correct horse").await.unwrap();
+            assert_ne!(a.address, b.address);
+            // The label rules still hold.
+            assert!(book.create("first", "correct horse").await.unwrap_err().contains("already used"));
+            assert!(book.create(" ", "correct horse").await.unwrap_err().contains("a label is"));
+            assert_eq!(book.list().await.len(), 3);
+        }
+    }
+
     #[tokio::test]
     async fn removing_an_account_with_escrow_funds_is_refused() {
         use crate::wallet::escrow::{EscrowOutpoint, EscrowStore};

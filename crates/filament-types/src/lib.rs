@@ -97,6 +97,9 @@ pub mod common {
         pub use crate::mmr_math::*;
     }
 
+    pub mod coinbase_maturity {
+        pub use crate::genesis::{beacon_coinbase_maturity, is_coinbase_output_index, shard_coinbase_maturity};
+    }
 
     pub use crate::expand_voting;
     pub use crate::ipp;
@@ -108,9 +111,14 @@ pub mod common {
     pub use crate::verification;
 }
 
+/// `blocks::ShardBlockBody`, the path the node-side crate uses.
+pub mod blocks {
+    pub use crate::shard_body::ShardBlockBody;
+}
+
 pub mod transaction {
     pub use crate::transaction_impl::*;
-    pub use crate::txid::{shard_chain_id, txid_from_parts, BEACON_CHAIN_ID, TXID_DOMAIN_TAG};
+    pub use crate::txid::{shard_chain_id, txid_from_parts, BEACON_CHAIN_ID, TXID_DOMAIN_TAG, VALIDITY_EXTENSION_PAYLOAD_LEN};
     pub use crate::beacon_epoch_record::*;
     pub use crate::shard_body::TransactionDescriptor;
 

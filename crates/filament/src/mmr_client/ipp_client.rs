@@ -29,7 +29,10 @@ use network_common::crypto::escrow::EscrowPolicy;
 
 #[derive(Debug)]
 pub enum IppClientError {
-    /// Connection, TLS or body-read failure.
+    /// No connection was made: the provider did not get the message.
+    Connect(String),
+    /// Failed after the connection was made (time-out, dropped answer): the provider may have
+    /// acted on the message.
     Http(String),
     /// The provider answered with an error status.
     Status { code: u16, body: String },
@@ -44,7 +47,7 @@ pub enum IppClientError {
 impl std::fmt::Display for IppClientError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Http(e) => write!(f, "provider unreachable: {e}"),
+            Self::Connect(e) | Self::Http(e) => write!(f, "provider unreachable: {e}"),
             Self::Status { code, body } => write!(f, "provider answered HTTP {code}: {body}"),
             Self::Message(e) => write!(f, "provider message refused: {e}"),
             Self::Mismatch(s) => write!(f, "provider answer does not match the request: {s}"),
@@ -54,6 +57,18 @@ impl std::fmt::Display for IppClientError {
 }
 
 impl std::error::Error for IppClientError {}
+
+impl IppClientError {
+    /// The provider certainly did not take the message: it was never reached, or it refused.
+    /// 408 is left out: a server sends it for a message it stopped waiting for.
+    pub fn not_taken(&self) -> bool {
+        match self {
+            Self::Connect(_) => true,
+            Self::Status { code, .. } => (400..500).contains(code) && *code != 408,
+            _ => false,
+        }
+    }
+}
 
 impl From<IppError> for IppClientError {
     fn from(e: IppError) -> Self {
@@ -80,11 +95,18 @@ pub struct OpenedBalance {
 }
 
 /// Per-request limit on a provider round trip; a hung provider must not hold open, pay or
-/// delivery confirm (and the wallet locks they run under) indefinitely.
+/// delivery confirm indefinitely.
 pub const IPP_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// Requests for one open while the provider names escrow addresses that can not be paid.
 const MAX_OPEN_TRIES: u32 = 8;
+
+/// The latest H the wallet takes for a lock of `lock_blocks`. Until H the payer gets the money back only with the
+/// provider's signature, so the provider may not choose a much later one. A quarter more (at least 144 blocks) leaves
+/// room for a provider that is ahead of this wallet's tip and for the next usable address (I-17).
+fn max_unlock_height(tip_height: u32, lock_blocks: u32) -> u32 {
+    tip_height.saturating_add(lock_blocks).saturating_add((lock_blocks / 4).max(144))
+}
 
 pub struct IppClient {
     base: String,
@@ -119,7 +141,7 @@ impl IppClient {
             .json(&signed)
             .send()
             .await
-            .map_err(|e| IppClientError::Http(e.to_string()))?;
+            .map_err(|e| if e.is_connect() { IppClientError::Connect(e.to_string()) } else { IppClientError::Http(e.to_string()) })?;
         if !resp.status().is_success() {
             let code = resp.status().as_u16();
             let body = resp.text().await.unwrap_or_default();
@@ -163,16 +185,17 @@ impl IppClient {
     ) -> Result<OpenedBalance, IppClientError> {
         // I-17: a provider may name an H whose escrow address no node pays; ask again for the next usable one. The
         // provider's tip can move between two requests, so more than one more may be needed.
+        let max_unlock = max_unlock_height(tip_height, lock_blocks);
         let mut lock_blocks = lock_blocks;
         for _ in 0..MAX_OPEN_TRIES - 1 {
-            match self.open_balance_once(payer_key, chain_id, amount_atoms, slots, lock_blocks, tip_height, floor, min_lead_blocks).await {
+            match self.open_balance_once(payer_key, chain_id, amount_atoms, slots, lock_blocks, tip_height, floor, min_lead_blocks, max_unlock).await {
                 Err(IppClientError::Escrow(EscrowError::NotFundable { unlock_height, next })) => {
                     lock_blocks = lock_blocks.saturating_add(next - unlock_height);
                 }
                 other => return other,
             }
         }
-        self.open_balance_once(payer_key, chain_id, amount_atoms, slots, lock_blocks, tip_height, floor, min_lead_blocks).await
+        self.open_balance_once(payer_key, chain_id, amount_atoms, slots, lock_blocks, tip_height, floor, min_lead_blocks, max_unlock).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -186,6 +209,7 @@ impl IppClient {
         tip_height: u32,
         floor: NearHMargins,
         min_lead_blocks: u32,
+        max_unlock_height: u32,
     ) -> Result<OpenedBalance, IppClientError> {
         let req = OpenBalanceRequest {
             version: IPP_VERSION,
@@ -202,7 +226,10 @@ impl IppClient {
         if ack.provider_pk_hex != hex::encode(self.provider_pk) {
             return Err(IppClientError::Mismatch("the ack names a different provider key than the registry record".into()));
         }
-        // The wallet's own checks (spec §5.1): valid keys, H leaves room above the tip.
+        // The wallet's own checks (spec §5.1): valid keys, H leaves room above the tip and is about what was asked.
+        if ack.unlock_height > max_unlock_height {
+            return Err(EscrowError::UnlockTooLate { unlock_height: ack.unlock_height, max_unlock_height }.into());
+        }
         let margins = ack.margins.at_least(floor);
         let lead = margins.acceptance_blocks(ack.max_window_blocks).max(min_lead_blocks);
         let policy = new_policy(payer_key, self.provider_pk, ack.unlock_height, tip_height, lead)?;

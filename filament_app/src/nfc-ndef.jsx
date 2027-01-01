@@ -52,7 +52,7 @@ function paymentUriFromNdefMessage(message) {
     const text = decodeNdefRecord(record);
     if (!text) continue;
     const trimmed = text.trim();
-    if (trimmed.toLowerCase().startsWith('shisha:')) return trimmed;
+    if (/^(hcrn|shisha):/i.test(trimmed)) return trimmed;
     if (trimmed.length === 64 && /^[0-9a-f]+$/i.test(trimmed)) return trimmed;
   }
   return null;
@@ -107,7 +107,7 @@ async function nfcWritePaymentUri(uri) {
   if (!trimmed) throw new Error('No URI to write');
 
   const ndef = new NDEFReader();
-  const records = trimmed.toLowerCase().startsWith('shisha:')
+  const records = /^(hcrn|shisha):/i.test(trimmed)
     ? [{ recordType: 'url', data: trimmed }]
     : [{ recordType: 'text', data: trimmed }];
 

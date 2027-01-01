@@ -57,11 +57,13 @@ pub struct ThinSyncParams {
 pub struct ThinSlot<S> {
     state: Option<S>,
     last_quorum_at: Option<Instant>,
+    /// What kept the last round from a quorum; `None` after a round with one.
+    pub problem: Option<ShardProblem>,
 }
 
 impl<S> Default for ThinSlot<S> {
     fn default() -> Self {
-        Self { state: None, last_quorum_at: None }
+        Self { state: None, last_quorum_at: None, problem: None }
     }
 }
 
@@ -81,6 +83,17 @@ pub struct ShardThin {
     /// Why the shard is not followed yet (`awaiting_activation`: no verified epoch has opened it;
     /// `awaiting_anchor`), if it is not.
     pub note: Option<&'static str>,
+    /// Why the last round could not use the shard's data (F8); `None` once a round had quorum.
+    pub problem: Option<ShardProblem>,
+}
+
+/// What kept a shard from syncing in the last round, and the Keystone it was seen on.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ShardProblem {
+    /// `refused`: the data failed this client's checks; `unreachable`: no answer; `too_few`: fewer Keystones agree than asked for.
+    pub kind: &'static str,
+    pub node: String,
+    pub detail: String,
 }
 
 impl ShardThin {
@@ -149,8 +162,12 @@ pub struct RoundReport {
     pub quorum: bool,
     /// `(url, chain_weight, tip_height)` of every verified Keystone, when two of them are on different chains.
     pub disagreement: Option<Vec<(String, u128, u32)>>,
+    /// MMR root of each tip in `disagreement`, in the same order.
+    pub disagreement_roots: Vec<[u8; 32]>,
     /// Keystones whose answers failed verification.
     pub rejected: Vec<String>,
+    /// The first answer that failed verification, or else the first Keystone without one.
+    pub problem: Option<ShardProblem>,
     /// Keystones that did not answer.
     pub unreachable: Vec<String>,
 }
@@ -435,15 +452,22 @@ pub async fn run_round<K: ThinKind>(
             PeerOutcome::Behind => {}
             PeerOutcome::Rejected(why) => {
                 log::warn!("thin sync: {url} rejected: {why}");
+                if report.problem.as_ref().map_or(true, |p| p.kind != "refused") {
+                    report.problem = Some(ShardProblem { kind: "refused", node: url.clone(), detail: why });
+                }
                 report.rejected.push(url.clone());
             }
             PeerOutcome::Unreachable(why) => {
                 log::warn!("thin sync: {url} unreachable: {why}");
+                report.problem.get_or_insert(ShardProblem { kind: "unreachable", node: url.clone(), detail: why });
                 report.unreachable.push(url.clone());
             }
         }
     }
     report.disagreement = disagreement(&views);
+    if report.disagreement.is_some() {
+        report.disagreement_roots = views.iter().map(|(_, s)| s.root().into()).collect();
+    }
 
     let now = Instant::now();
     if let Some(best) = choose(current.as_ref(), &views, required) {
@@ -458,6 +482,14 @@ pub async fn run_round<K: ThinKind>(
         } else {
             slot.mark_quorum(now);
         }
+        report.problem = None;
+    } else {
+        report.problem.get_or_insert(ShardProblem {
+            kind: "too_few",
+            node: String::new(),
+            detail: format!("{} of {required} Keystones agree", views.len().min(required.saturating_sub(1))),
+        });
     }
+    slot.problem = report.problem.clone();
     report
 }

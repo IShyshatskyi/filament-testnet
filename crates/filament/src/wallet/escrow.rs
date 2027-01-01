@@ -46,6 +46,8 @@ pub enum EscrowError {
     SameKeys,
     /// H does not leave the required room above the tip.
     UnlockTooSoon { unlock_height: u32, min_unlock_height: u32 },
+    /// The provider named an H far beyond the lock the wallet asked for.
+    UnlockTooLate { unlock_height: u32, max_unlock_height: u32 },
     /// The escrow address at this H is not a valid public key, so no node accepts its funding (TX-10).
     NotFundable { unlock_height: u32, next: u32 },
     /// Recovery attempted before H.
@@ -71,6 +73,10 @@ impl std::fmt::Display for EscrowError {
             Self::UnlockTooSoon { unlock_height, min_unlock_height } => write!(
                 f,
                 "unlock height {unlock_height} is too soon (needs at least {min_unlock_height})"
+            ),
+            Self::UnlockTooLate { unlock_height, max_unlock_height } => write!(
+                f,
+                "unlock height {unlock_height} is too late (at most {max_unlock_height} for the lock asked for)"
             ),
             Self::NotFundable { unlock_height, next } => write!(
                 f,
@@ -150,8 +156,9 @@ pub struct EscrowRecord {
     pub held_payments: Vec<HeldPayment>,
 }
 
-/// One payment the provider committed to, kept so the wallet can follow it to a block and
-/// hand the signed commitment to the merchant.
+/// One payment handed to the provider, kept so the wallet can follow it to a block and
+/// hand the signed commitment to the merchant. It is stored before the payer's half leaves the
+/// wallet: when the answer is lost, the provider may hold the payment all the same (CR-138).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HeldPayment {
     pub payment_request_id: String,
@@ -162,11 +169,14 @@ pub struct HeldPayment {
     pub fee_atoms: u64,
     /// The escrow outputs the payment spends.
     pub outpoints: Vec<Outpoint>,
+    /// From the commitment; without one, the latest height the provider's own terms allow.
     pub window_end_height: u32,
     pub settle_by_height: u32,
     pub created_at_ms: u64,
-    /// The provider-signed `Commitment`, verbatim, for the merchant's own check.
-    pub commitment: SignedMessage,
+    /// The provider-signed `Commitment`, verbatim, for the merchant's own check. `None` while the
+    /// provider has not answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commitment: Option<SignedMessage>,
     /// Set when the payer opened a dispute (`DisputeOpen`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispute_case_ref: Option<String>,
@@ -188,6 +198,11 @@ impl EscrowRecord {
             None => 0,
             Some(s) => network_common::transaction::shard_chain_id(s),
         }
+    }
+
+    /// Whether a payment already handed to the provider spends this funding output.
+    pub fn is_reserved(&self, height: u32, output_idx: u16) -> bool {
+        self.held_payments.iter().any(|p| p.outpoints.iter().any(|o| o.height == height && o.output_idx == output_idx))
     }
 }
 
@@ -327,6 +342,36 @@ pub struct EscrowPayment {
     pub payer_sigs: Vec<[u8; 64]>,
 }
 
+/// The unsigned payment of `amount_atoms` to `to` out of escrow outputs holding `total` atoms, change
+/// back into the escrow `p`. The one place that fixes its shape: the merchant rebuilds the same
+/// transaction from the commitment to find it on chain.
+pub fn payment_tx(
+    outpoints: &[Outpoint],
+    total: u64,
+    p: [u8; 32],
+    to: [u8; 32],
+    amount_atoms: u64,
+    fee_atoms: u64,
+) -> Result<Transaction, EscrowError> {
+    let change = amount_atoms
+        .checked_add(fee_atoms)
+        .and_then(|spend| total.checked_sub(spend))
+        .ok_or_else(|| EscrowError::Build(format!("amount + fee exceed escrow value {total}")))?;
+    let mut outputs = vec![TxOutput { value: amount_atoms, recipient: to }];
+    if change > 0 {
+        outputs.push(TxOutput { value: change, recipient: p });
+    }
+    Ok(Transaction {
+        version: 1,
+        inputs: outpoints.iter().map(|o| TxInput { prev_height: o.height, prev_output_idx: o.output_idx }).collect(),
+        outputs,
+        locktime: 0,
+        expiration_height: 0,
+        witnesses: Vec::new(),
+        extensions: Vec::new(),
+    })
+}
+
 /// Build a cooperative payment of `amount_atoms` to `to` from the listed escrow
 /// outpoints, change back into the same escrow (`P`), and sign the payer's half of
 /// every input. Refused unless at least `min_blocks_left` blocks remain before H
@@ -356,28 +401,9 @@ pub fn build_payment(
     }
     let total: u64 = outpoints.iter().try_fold(0u64, |a, o| a.checked_add(o.value_atoms))
         .ok_or_else(|| EscrowError::Build("input sum overflows".into()))?;
-    let change = amount_atoms
-        .checked_add(fee_atoms)
-        .and_then(|spend| total.checked_sub(spend))
-        .ok_or_else(|| EscrowError::Build(format!("amount + fee exceed escrow value {total}")))?;
-
     let p = policy.hash();
-    let mut outputs = vec![TxOutput { value: amount_atoms, recipient: to }];
-    if change > 0 {
-        outputs.push(TxOutput { value: change, recipient: p });
-    }
-    let tx = Transaction {
-        version: 1,
-        inputs: outpoints
-            .iter()
-            .map(|o| TxInput { prev_height: o.height, prev_output_idx: o.output_idx })
-            .collect(),
-        outputs,
-        locktime: 0,
-        expiration_height: 0,
-        witnesses: Vec::new(),
-        extensions: Vec::new(),
-    };
+    let refs: Vec<Outpoint> = outpoints.iter().map(|o| Outpoint { height: o.height, output_idx: o.output_idx }).collect();
+    let tx = payment_tx(&refs, total, p, to, amount_atoms, fee_atoms)?;
     let prevouts: Vec<(u64, [u8; 32])> = outpoints.iter().map(|o| (o.value_atoms, p)).collect();
     let chain_id = record.chain_id();
     let payer_sigs = (0..outpoints.len())
@@ -591,11 +617,41 @@ impl EscrowStore {
         })
     }
 
-    /// Keep a payment the provider committed to (replaces one with the same request id).
-    pub fn add_held_payment(&self, id: &str, p: HeldPayment) -> Result<EscrowRecord, EscrowError> {
+    /// Keep a payment the provider committed to (replaces one with the same request id, except for
+    /// a dispute opened in the meantime).
+    pub fn add_held_payment(&self, id: &str, mut p: HeldPayment) -> Result<EscrowRecord, EscrowError> {
         self.update(id, |r| {
-            r.held_payments.retain(|x| x.payment_request_id != p.payment_request_id);
+            if let Some(i) = r.held_payments.iter().position(|x| x.payment_request_id == p.payment_request_id) {
+                let old = r.held_payments.remove(i);
+                p.dispute_case_ref = p.dispute_case_ref.take().or(old.dispute_case_ref);
+            }
             r.held_payments.push(p);
+        })
+    }
+
+    /// Reserve the outputs of a payment that is about to be sent to the provider. Checked and stored
+    /// in one step, so two payments never take the same output.
+    pub fn reserve_payment(&self, id: &str, p: HeldPayment) -> Result<EscrowRecord, EscrowError> {
+        self.change(|all| {
+            let rec = all.iter_mut().find(|r| r.id == id).ok_or(EscrowError::NotFound)?;
+            if rec.held_payments.iter().any(|x| x.payment_request_id == p.payment_request_id) {
+                return Err(EscrowError::Build(format!("payment {} is already being sent", p.payment_request_id)));
+            }
+            if let Some(o) = p.outpoints.iter().find(|o| rec.is_reserved(o.height, o.output_idx)) {
+                return Err(EscrowError::Build(format!(
+                    "escrow output {}:{} is reserved for another payment",
+                    o.height, o.output_idx
+                )));
+            }
+            rec.held_payments.push(p);
+            Ok(rec.clone())
+        })
+    }
+
+    /// Forget a payment the provider certainly does not hold. One with a commitment is never dropped.
+    pub fn drop_unanswered_payment(&self, id: &str, payment_request_id: &str) -> Result<EscrowRecord, EscrowError> {
+        self.update(id, |r| {
+            r.held_payments.retain(|x| x.commitment.is_some() || x.payment_request_id != payment_request_id)
         })
     }
 

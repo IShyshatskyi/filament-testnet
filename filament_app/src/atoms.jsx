@@ -64,7 +64,7 @@ const KPI = ({ label, value, sub, accent, glyph, primary = false }) => (
       <div className="k-value" style={accent ? { color:accent } : null}><span dir="auto">{value}</span></div>
       {sub && <div className="k-sub">{sub}</div>}
     </div>
-    {glyph && <div style={{ width:34, height:34, borderRadius:10, display:'flex', alignItems:'center', justifyContent:'center', background:accent ? `color-mix(in oklab, ${accent} 14%, transparent)` : 'rgba(255,255,255,.04)', color:accent||'var(--fg-3)', flexShrink:0, position:'relative', zIndex:1 }}>{glyph}</div>}
+    {glyph && <div style={{ width:34, height:34, borderRadius:10, display:'flex', alignItems:'center', justifyContent:'center', background:accent ? `color-mix(in oklab, ${accent} 14%, transparent)` : 'rgba(var(--ink),.04)', color:accent||'var(--fg-3)', flexShrink:0, position:'relative', zIndex:1 }}>{glyph}</div>}
   </div>
 );
 
@@ -264,6 +264,8 @@ const Icon = ({ name, size=16 }) => {
     case 'spark':     return <svg {...p}><path d="M2 10l3-4 3 3 6-6"/></svg>;
     case 'alert':     return <svg {...p}><path d="M8 2.5L14.5 12H1.5z"/><path d="M8 6v3M8 10.5v.5"/></svg>;
     case 'fork':      return <svg {...p}><circle cx="5" cy="4" r="1.5" fill="currentColor" stroke="none"/><circle cx="11" cy="4" r="1.5" fill="currentColor" stroke="none"/><path d="M5 5.5v3M11 5.5v3M5 8.5h6"/></svg>;
+    case 'sun':       return <svg {...p}><circle cx="8" cy="8" r="2.8"/><path d="M8 1.2v1.6M8 13.2v1.6M1.2 8h1.6M13.2 8h1.6M3.2 3.2l1.1 1.1M11.7 11.7l1.1 1.1M3.2 12.8l1.1-1.1M11.7 4.3l1.1-1.1"/></svg>;
+    case 'moon':      return <svg {...p}><path d="M13.5 9.8A6 6 0 0 1 6.2 2.5a6 6 0 1 0 7.3 7.3z"/></svg>;
     case 'close':     return <svg {...p}><path d="M4 4l8 8M12 4l-8 8"/></svg>;
     default: return null;
   }
@@ -292,13 +294,28 @@ function SyncBadge({ sync }) {
 
 // ── LanguageSelect ────────────────────────────────────────────────────────────
 
-// In the setup wizard and in Settings. Each language is shown under its own name.
+// In the top bar, the setup wizard and Settings. Each language is shown under its own name.
 function LanguageSelect({ id }) {
   return (
     <select id={id} className="lang-select" value={currentLocale()} aria-label={tr('common.language')}
             onChange={e => setLocale(e.target.value)}>
       {I18N_LOCALES.map(l => <option key={l.id} value={l.id} lang={l.html}>{l.name}</option>)}
     </select>
+  );
+}
+
+// ── ThemeToggle ───────────────────────────────────────────────────────────────
+
+// In the top bar and the setup wizard. The icon shows the mode a click switches to.
+function ThemeToggle() {
+  const [theme, set] = React.useState(currentTheme);
+  const next = theme === 'light' ? 'dark' : 'light';
+  const label = tr(next === 'light' ? 'common.themeDay' : 'common.themeNight');
+  return (
+    <button type="button" className="toolbtn theme-toggle" title={label} aria-label={label}
+            onClick={() => { setTheme(next); set(next); }}>
+      <Icon name={next === 'light' ? 'sun' : 'moon'} size={14}/>
+    </button>
   );
 }
 

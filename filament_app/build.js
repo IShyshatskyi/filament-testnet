@@ -15,12 +15,15 @@ const CSS  = path.join(ROOT, 'src', 'styles.css');
 // JSX load order — forward-reference safe
 const FILES = [
   'src/i18n.js',              // tr() and the language choice; the texts are added in front of it
+  'src/theme.js',             // night or day colours, set before the first render
   'src/tweaks-panel.jsx',
   'src/test-network.js',      // which networks are test networks (before atoms)
   'src/atoms.jsx',
   'src/peer-trust-ui.jsx',
   'src/mock.jsx',
   'src/merge-live-backend-state.js',
+  'src/send-form-logic.js',   // before backend, wallet and accounts
+  'src/qr-encode.js',         // before wallet and contacts
   'src/backend.jsx',
   'src/view-dashboard.jsx',
   'src/scan-pay-shared.jsx',

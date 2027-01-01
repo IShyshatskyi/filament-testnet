@@ -19,6 +19,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use network_common::common::proofs::SamSlotsListResponse;
+
 use super::sam_policy::{
     SamPolicy, SamPolicyError, SamPolicyFeature, FEATURE_DISCOVERY, FEATURE_ESCROW_OPEN,
     FEATURE_HINT_EXPAND,
@@ -33,6 +35,12 @@ pub const POLICY_EPOCH_GRACE: u32 = 1;
 /// Features that require a fresh adopted policy when the channel is configured.
 pub const DEFAULT_GATED_FEATURES: u32 =
     FEATURE_DISCOVERY | FEATURE_HINT_EXPAND | FEATURE_ESCROW_OPEN;
+
+/// How often the sync loop asks again for a policy it already holds, to pick up a reissue.
+pub const REISSUE_CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// One mirror request. The policy store is locked meanwhile, so a silent mirror must not hold it.
+const FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 const STORE_FILE: &str = "sam_policies.json";
 
@@ -123,6 +131,10 @@ struct DiskEntry {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct DiskStore {
+    /// The pack the entries came from (the signed blob does not name it). Absent in files written before
+    /// Dec 27, 2026: those entries are fetched again.
+    #[serde(default)]
+    pack: String,
     entries: Vec<DiskEntry>,
 }
 
@@ -130,8 +142,12 @@ struct DiskStore {
 #[derive(Debug, Clone)]
 pub struct SamPolicyStore {
     path: PathBuf,
+    /// The pack `by_epoch` holds; policies of another pack are never used for this one.
+    pack: String,
     /// epoch → verified policy
     by_epoch: BTreeMap<u32, SamPolicy>,
+    /// Epoch and time of the last request, for [`Self::refresh_due`].
+    asked: Option<(u32, std::time::Instant)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -283,20 +299,28 @@ impl SamPolicyStore {
         let path = base_dir.join(STORE_FILE);
         Ok(Self {
             path,
+            pack: FREE_POLICY_PACK.to_string(),
             by_epoch: BTreeMap::new(),
+            asked: None,
         })
     }
 
     /// Load from disk and drop any blob that fails verify under `channel` keys.
     /// When the channel is inactive, the store stays empty (disk is not trusted alone).
+    /// Entries of another pack are dropped too.
     pub fn reload(&mut self, channel: &SamPolicyChannel) -> Result<(), SamPolicyCacheError> {
         self.by_epoch.clear();
+        self.asked = None;
+        self.pack = channel.pack_id().to_string();
         if !channel.is_active() || !self.path.exists() {
             return Ok(());
         }
         let data = fs::read(&self.path).map_err(|e| SamPolicyCacheError::Io(e.to_string()))?;
         let disk: DiskStore =
             serde_json::from_slice(&data).map_err(|e| SamPolicyCacheError::Json(e.to_string()))?;
+        if disk.pack != self.pack {
+            return Ok(());
+        }
         for ent in disk.entries {
             let bytes = match hex::decode(ent.blob_hex.trim()) {
                 Ok(b) => b,
@@ -332,6 +356,14 @@ impl SamPolicyStore {
         None
     }
 
+    /// Whether the sync loop should ask the mirrors now: the policy is missing, or it was last asked for
+    /// [`REISSUE_CHECK_EVERY`] ago.
+    pub fn refresh_due(&self, channel: &SamPolicyChannel, trusted_epoch: u32) -> bool {
+        self.pack != channel.pack_id()
+            || self.get(trusted_epoch).is_none()
+            || !self.asked.is_some_and(|(e, at)| e == trusted_epoch && at.elapsed() < REISSUE_CHECK_EVERY)
+    }
+
     /// Persist a verified policy and prune to [`MAX_CACHED_POLICIES`] newest epochs.
     pub fn adopt(&mut self, policy: SamPolicy) -> Result<(), SamPolicyCacheError> {
         let epoch = policy.body.epoch;
@@ -360,7 +392,7 @@ impl SamPolicyStore {
                 adopted_at_unix: now,
             });
         }
-        let disk = DiskStore { entries };
+        let disk = DiskStore { pack: self.pack.clone(), entries };
         let tmp = self.path.with_file_name(".sam_policies.json.tmp");
         let data = serde_json::to_vec_pretty(&disk).map_err(|e| SamPolicyCacheError::Json(e.to_string()))?;
         fs::write(&tmp, &data).map_err(|e| SamPolicyCacheError::Io(e.to_string()))?;
@@ -541,22 +573,37 @@ pub fn policy_misconfigured_json(error: &str) -> serde_json::Value {
     })
 }
 
-/// Discovery helper: true when a slot should be hidden/disabled under the active policy.
-pub fn discovery_hides_slot(
-    ctx: Option<&PolicyAdmitCtx<'_>>,
-    slot_id: u16,
-    address: &[u8; 32],
-    meta_hash: Option<&[u8; 32]>,
-) -> bool {
-    admit_provider(
-        ctx,
-        SamPolicyFeature::DISCOVERY,
-        Some(slot_id),
-        address,
-        meta_hash,
-        false,
-    )
-    .is_err()
+/// `GET /sam/slots` for the wallet: the list as proved, with `policy_refusal` (the reason) on every slot
+/// that the client policy keeps out of provider discovery.
+pub fn slots_with_policy(list: &SamSlotsListResponse, ctx: &PolicyAdmitCtx<'_>) -> Value {
+    let mut out = json!(list);
+    if let Some(slots) = out["slots"].as_array_mut() {
+        for (entry, slot) in slots.iter_mut().zip(&list.slots) {
+            let mut address = [0u8; 32];
+            let _ = hex::decode_to_slice(&slot.address_hex, &mut address);
+            let admitted = admit_provider(Some(ctx), SamPolicyFeature::DISCOVERY, Some(slot.slot_id), &address, None, false);
+            if let Err(e) = admitted {
+                entry["policy_refusal"] = json!(e.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Whether the client policy lets a payment to `to_hex` carry short-address slot `slot_id`. The error is for the
+/// user; the same payment without the short address is not the policy's business.
+pub fn admit_hint(ctx: &PolicyAdmitCtx<'_>, slot_id: u16, to_hex: &str) -> Result<(), String> {
+    let mut address = [0u8; 32];
+    hex::decode_to_slice(to_hex.trim(), &mut address).map_err(|_| "invalid recipient hex".to_string())?;
+    match admit_provider(Some(ctx), SamPolicyFeature::HINT_EXPAND, Some(slot_id), &address, None, false) {
+        Ok(()) => Ok(()),
+        Err(PolicyAdmitError::StalePolicy(_) | PolicyAdmitError::Misconfigured(_)) => Err(format!(
+            "short address {slot_id} cannot be checked: the client policy is missing, outdated or invalid. Send without the short address, or refresh the policy"
+        )),
+        Err(_) => Err(format!(
+            "short address {slot_id} is blocked by the client policy. Send without the short address"
+        )),
+    }
 }
 
 /// `https://` or loopback `http://` only (same rule as IPP provider URLs).
@@ -672,7 +719,7 @@ pub async fn fetch_policy(
             continue;
         }
         let url = policy_url_for_epoch(base, &pack, epoch);
-        let mut req = http.get(&url);
+        let mut req = http.get(&url).timeout(FETCH_TIMEOUT);
         if let Some(tok) = channel.entitlement.as_ref() {
             req = req.header(reqwest::header::AUTHORIZATION, format!("Bearer {tok}"));
         }
@@ -712,7 +759,8 @@ pub async fn fetch_policy(
     Err(SamPolicyCacheError::Fetch(last))
 }
 
-/// Ensure the store has `Π(trusted)` (fetch if missing). Also backfill `Π(trusted-1)` when
+/// Fetch `Π(trusted)`. A policy already held is replaced only by one the issuer issued later, so an old
+/// copy on a mirror cannot undo a reissue, and a mirror that does not answer changes nothing. Also backfill `Π(trusted-1)` when
 /// grace needs it and that epoch is absent.
 pub async fn refresh_for_trusted_epoch(
     http: &reqwest::Client,
@@ -726,9 +774,15 @@ pub async fn refresh_for_trusted_epoch(
     if trusted_epoch == 0 {
         return Ok(store.evaluate_gate(channel, 0, SamPolicyFeature::DISCOVERY));
     }
+    if store.pack != channel.pack_id() {
+        store.reload(channel)?;
+    }
+    store.asked = Some((trusted_epoch, std::time::Instant::now()));
     let mut entitlement_err = None;
-    if store.get(trusted_epoch).is_none() {
+    {
+        let held = store.get(trusted_epoch).map(|p| p.body.issued_at_unix);
         match fetch_policy(http, channel, trusted_epoch).await {
+            Ok(p) if held.is_some_and(|at| p.body.issued_at_unix <= at) => {}
             Ok(p) => store.adopt(p)?,
             Err(SamPolicyCacheError::Entitlement(e)) => {
                 entitlement_err = Some(e.clone());
@@ -764,6 +818,8 @@ mod tests {
     use super::*;
     use crate::mmr_client::sam_policy::{SamPolicyBody, SCHEMA_VERSION};
     use ed25519_dalek::SigningKey;
+
+    use network_common::common::proofs::SamSlotListEntry;
 
     fn sk(seed: u8) -> SigningKey {
         SigningKey::from_bytes(&[seed; 32])
@@ -980,6 +1036,50 @@ mod tests {
         assert!(store.get(11).unwrap().denies_slot(42));
     }
 
+    /// CR-29: a reissue for the same epoch is picked up, an older copy is not, and each pack has its own policy.
+    #[tokio::test]
+    async fn a_reissue_is_picked_up_and_packs_do_not_mix() {
+        use axum::{extract::Path as P, routing::get, Router};
+        use std::sync::{Arc, Mutex};
+        let sk = sk(12);
+        let blob = |slot: u16, issued: u64| {
+            let mut b = body(11);
+            (b.deny_slots, b.issued_at_unix) = (vec![slot], issued);
+            b.sign(&sk).unwrap().encode().unwrap()
+        };
+        let free = Arc::new(Mutex::new(blob(1, 100)));
+        let (f, curated) = (free.clone(), blob(9, 50));
+        let app = Router::new()
+            .route("/epoch/{e}", get(move |P(_): P<u32>| { let b = f.lock().unwrap().clone(); async move { b } }))
+            .route("/pack/curated/epoch/{e}", get(move |P(_): P<u32>| { let b = curated.clone(); async move { b } }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ch = channel_for(&sk, vec![format!("http://{}", listener.local_addr().unwrap())]);
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = reqwest::Client::new();
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = SamPolicyStore::open(dir.path()).unwrap();
+        assert!(store.refresh_due(&ch, 11));
+
+        for (served, denied) in [(blob(1, 100), 1), (blob(2, 200), 2), (blob(1, 100), 2)] {
+            *free.lock().unwrap() = served;
+            refresh_for_trusted_epoch(&http, &mut store, &ch, 11).await.unwrap();
+            assert_eq!(store.get(11).unwrap().body.deny_slots, [denied]);
+        }
+        assert!(!store.refresh_due(&ch, 11), "the loop does not ask every round");
+        assert!(store.refresh_due(&ch, 12));
+
+        // The curated policy was issued earlier than the free one that is held, and still replaces it.
+        let curated = SamPolicyChannel { pack: "curated".into(), ..ch.clone() };
+        assert!(store.refresh_due(&curated, 11));
+        let mut from_disk = SamPolicyStore::open(dir.path()).unwrap();
+        from_disk.reload(&curated).unwrap();
+        assert!(from_disk.epochs().is_empty(), "the free pack's policy is not used for another pack");
+        refresh_for_trusted_epoch(&http, &mut store, &curated, 11).await.unwrap();
+        assert_eq!(store.get(11).unwrap().body.deny_slots, [9]);
+        from_disk.reload(&curated).unwrap();
+        assert_eq!(from_disk.get(11).unwrap().body.deny_slots, [9]);
+    }
+
     #[test]
     fn admit_denies_slot_address_and_honours_bypass() {
         let dir = tempfile::tempdir().unwrap();
@@ -1036,8 +1136,31 @@ mod tests {
             false
         )
         .is_ok());
-        assert!(discovery_hides_slot(Some(&ctx), 7, &[1u8; 32], None));
-        assert!(!discovery_hides_slot(Some(&ctx), 1, &[1u8; 32], None));
+        // The slot list names the refused slots, by number and by address.
+        let entry = |slot_id, b: u8| SamSlotListEntry { slot_id, address_hex: hex::encode([b; 32]), pending: false };
+        let list = SamSlotsListResponse {
+            epoch: 5,
+            registry_root: [0; 32],
+            slots: vec![entry(1, 1), entry(7, 1), entry(8, 9)],
+        };
+        let refused = |ctx: &PolicyAdmitCtx<'_>| -> Vec<bool> {
+            let v = slots_with_policy(&list, ctx);
+            assert_eq!(v["epoch"], 5);
+            v["slots"].as_array().unwrap().iter().map(|s| s["policy_refusal"].is_string()).collect()
+        };
+        assert_eq!(refused(&ctx), [false, true, true]);
+        // The same for a payment that carries the short address.
+        assert!(admit_hint(&ctx, 1, &"01".repeat(32)).is_ok());
+        assert!(admit_hint(&ctx, 7, &"01".repeat(32)).unwrap_err().contains("blocked by the client policy"));
+        assert!(admit_hint(&ctx, 1, &"09".repeat(32)).is_err());
+        // No policy for the epoch: closed. No issuer set: everything as without a policy.
+        let stale = PolicyAdmitCtx { trusted_epoch: 9, ..ctx };
+        assert_eq!(refused(&stale), [true, true, true]);
+        assert!(admit_hint(&stale, 1, &"01".repeat(32)).unwrap_err().contains("cannot be checked"));
+        let off = SamPolicyChannel::from_config(vec![], &[], String::new(), None).unwrap();
+        let off = PolicyAdmitCtx { channel: Ok(&off), ..ctx };
+        assert_eq!(refused(&off), [false, false, false]);
+        assert!(admit_hint(&off, 7, &"09".repeat(32)).is_ok());
     }
 
     #[test]

@@ -95,7 +95,7 @@ function TerminalMode({ state, toast, config, onExit, onNewSale, saleCount }) {
         amount_atoms:  config.amount_atoms,
         shard_id:      config.shard_id,
         memo:          config.memo,
-        expiry_height: config.expiry_blocks || TERMINAL_DEFAULT_EXPIRY,
+        expiry_blocks: config.expiry_blocks || TERMINAL_DEFAULT_EXPIRY,
       });
       if (!id) {
         toast(tr('inv.createFailed'), 'bad');

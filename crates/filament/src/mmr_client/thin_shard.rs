@@ -300,9 +300,6 @@ impl ThinShardState {
 
     /// The node's own shard checks on one record, without touching the state.
     fn check_work(&self, b: &FullShardBlockData) -> Result<[u8; 32], ThinSyncError> {
-        if b.merged_mining_proof.is_empty() {
-            return Err(ThinSyncError::BadPow("empty merged-mining sibling path"));
-        }
         // The record carries `beacon_coinbase`, which is part of the block hash: rebuild the header
         // with it, or every block that has one hashes to a different leaf than the node's.
         let header = b.to_header(self.params.shard_id);

@@ -1,6 +1,6 @@
 // src/view-contacts.jsx — Address book view (AB-3..AB-7, AB-UI-1..5)
 // Uses window.filamentContacts.*, the QR sheet and the scan import. The QR sheet is a modal dialog: focus moves to
-// Close on open and back to the opener on close. Shards are shown 1-indexed and stored 0-indexed.
+// Close on open and back to the opener on close. An address works on every shard, so no shard is asked for or shown.
 
 const BLANK = { name:'', address_hex:'', shard_id:0, notes:'' };
 
@@ -32,10 +32,6 @@ function ContactForm({ initial, onSave, onCancel, title }) {
         value={form.address_hex} onChange={e => set('address_hex', e.target.value)}
         placeholder={tr('send.toPlaceholder')} />
       <div id={`${id}-address-hint`} className="cnt-hint">{tr('acct.hexPlaceholder')}</div>
-
-      <label className="field-label" htmlFor={`${id}-shard`}>{tr('wallet.col.shard')}</label>
-      <input id={`${id}-shard`} className="text-input cnt-focus" type="number" min={1}
-        value={form.shard_id + 1} onChange={e => set('shard_id', Math.max(0, Number(e.target.value) - 1))} />
 
       <label className="field-label" htmlFor={`${id}-notes`}>{tr('contact.notes')}</label>
       <input id={`${id}-notes`} className="text-input cnt-focus" maxLength={256}
@@ -138,28 +134,140 @@ function ContactQrSheet({ contact, onClose }) {
   );
 }
 
-async function scanAndImportContact(toast, load) {
-  let uri;
-  try {
-    if (window.filamentMobile?.IS_MOBILE && window.filamentMobile?.scanQrCode) {
-      const result = await window.filamentMobile.scanQrCode();
-      uri = result?.text;
-    } else {
-      uri = window.prompt(tr('contact.pastePrompt', { example: 'shisha:?addr=…&name=…' }));
+function contactPreview(text) {
+  const raw = String(text || '').trim();
+  if (!/^(hcrn|shisha):/i.test(raw)) return null;
+  const q = raw.includes('?') ? raw.slice(raw.indexOf('?') + 1) : '';
+  const params = new URLSearchParams(q);
+  const addr = String(params.get('addr') || '').toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(addr)) return null;
+  return { name: params.get('name') || '', address: addr, uri: raw };
+}
+
+async function readQrText(source) {
+  if (typeof BarcodeDetector !== 'function') {
+    throw new Error(tr('contact.noReader'));
+  }
+  const detector = new BarcodeDetector({ formats: ['qr_code'] });
+  const codes = await detector.detect(source);
+  const text = codes && codes[0] && codes[0].rawValue;
+  if (!text) throw new Error(tr('contact.noCode'));
+  return text;
+}
+
+function ContactImportDialog({ onClose, toast, load }) {
+  const [text, setText] = React.useState('');
+  const [preview, setPreview] = React.useState(null);
+  const [busy, setBusy] = React.useState(false);
+  const [note, setNote] = React.useState('');
+  const videoRef = React.useRef(null);
+  const streamRef = React.useRef(null);
+
+  const stopCamera = () => {
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach(t => t.stop());
+      streamRef.current = null;
     }
-  } catch (e) {
-    const msg = e?.message || String(e);
-    if (msg !== 'cancelled') toast(tr('contact.scanFailed', { error: trServer(msg) }), 'error');
-    return;
-  }
-  if (!uri || !String(uri).trim()) return;
-  try {
-    await window.filamentContacts.importContactFromQr(String(uri).trim());
-    toast(tr('contact.imported'), 'ok');
-    load();
-  } catch (e) {
-    toast(tr('contact.importFailed', { error: trServer(e.message) }), 'error');
-  }
+  };
+  React.useEffect(() => () => stopCamera(), []);
+
+  const show = (raw) => {
+    setText(raw);
+    const p = contactPreview(raw);
+    setPreview(p);
+    setNote(p ? '' : tr('contact.badCard'));
+  };
+
+  const useCamera = async () => {
+    setNote('');
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
+      streamRef.current = stream;
+      if (videoRef.current) {
+        videoRef.current.srcObject = stream;
+        await videoRef.current.play();
+      }
+      const tick = async () => {
+        if (!streamRef.current || !videoRef.current) return;
+        try {
+          const raw = await readQrText(videoRef.current);
+          stopCamera();
+          show(raw);
+          return;
+        } catch (e) {
+          if (String(e.message) === tr('contact.noReader')) {
+            stopCamera();
+            setNote(tr('contact.noReader'));
+            return;
+          }
+        }
+        requestAnimationFrame(() => { tick(); });
+      };
+      tick();
+    } catch (e) {
+      setNote(tr('contact.scanFailed', { error: trServer(e.message || String(e)) }));
+    }
+  };
+
+  const usePicture = async (file) => {
+    if (!file) return;
+    setNote('');
+    try {
+      const bmp = await createImageBitmap(file);
+      show(await readQrText(bmp));
+    } catch (e) {
+      setNote(tr('contact.scanFailed', { error: trServer(e.message || String(e)) }));
+    }
+  };
+
+  const save = async () => {
+    if (!preview) return;
+    setBusy(true);
+    try {
+      await window.filamentContacts.importContactFromQr(preview.uri);
+      toast(tr('contact.imported'), 'ok');
+      load();
+      onClose();
+    } catch (e) {
+      toast(tr('contact.importFailed', { error: trServer(e.message) }), 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="qr-sheet" role="dialog" aria-modal="true" aria-label={tr('contact.importTitle')}>
+      <div className="qr-sheet-card">
+        <h3>{tr('contact.importTitle')}</h3>
+        <p className="cnt-hint">{tr('contact.importHelp')} {tr('contact.pastePrompt', { example: tr('contact.cardExample') })}</p>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 10 }}>
+          <button type="button" className="toolbtn cnt-focus" onClick={useCamera}>{busy ? tr('contact.scanning') : tr('contact.useCamera')}</button>
+          <label className="toolbtn cnt-focus">
+            {tr('contact.usePicture')}
+            <input type="file" accept="image/*" hidden onChange={e => usePicture(e.target.files && e.target.files[0])} />
+          </label>
+        </div>
+        <video ref={videoRef} muted playsInline style={{ width: '100%', maxHeight: 180, background: '#000', display: streamRef.current ? 'block' : 'none' }} />
+        <label className="field-label">{tr('contact.pasteLabel')}</label>
+        <textarea className="text-input mono cnt-focus" rows={3} value={text}
+          placeholder={tr('contact.cardExample')}
+          onChange={e => show(e.target.value)} />
+        {note && <div className="cnt-hint" role="status">{note}</div>}
+        {preview && (
+          <div style={{ marginTop: 10 }}>
+            <div className="k-label">{tr('contact.name')}</div>
+            <div>{preview.name || '—'}</div>
+            <div className="k-label" style={{ marginTop: 6 }}>{tr('contact.address')}</div>
+            <div className="mono" style={{ wordBreak: 'break-all' }}>{preview.address}</div>
+          </div>
+        )}
+        <div className="cnt-form-actions">
+          <button type="button" className="btn-primary cnt-focus" disabled={!preview || busy} onClick={save}>{tr('contact.saveCard')}</button>
+          <button type="button" className="toolbtn cnt-focus" onClick={() => { stopCamera(); onClose(); }}>{tr('common.cancel')}</button>
+        </div>
+      </div>
+    </div>
+  );
 }
 
 function ViewContacts({ state, toast }) {
@@ -169,13 +277,14 @@ function ViewContacts({ state, toast }) {
   const [editId,    setEditId]    = React.useState(null);
   const [search,    setSearch]    = React.useState('');
   const [qrContact, setQrContact] = React.useState(null);
-  const [scanBusy,  setScanBusy]  = React.useState(false);
+  const [scanOpen,  setScanOpen]  = React.useState(false);
 
   const load = React.useCallback(async () => {
     setLoading(true);
     try {
       const cs = await window.filamentContacts.listContacts();
       setContacts(cs || []);
+      window.dispatchEvent(new Event('filament-contacts'));
     } catch (e) {
       toast(tr('contact.loadFailed', { error: trServer(e.message) }), 'error');
     } finally {
@@ -219,9 +328,26 @@ function ViewContacts({ state, toast }) {
   };
 
   const handleScanImport = async () => {
-    setScanBusy(true);
-    await scanAndImportContact(toast, load);
-    setScanBusy(false);
+    if (window.filamentMobile?.IS_MOBILE && window.filamentMobile?.scanQrCode) {
+      try {
+        const result = await window.filamentMobile.scanQrCode();
+        const raw = result?.text;
+        if (!raw) return;
+        const preview = contactPreview(raw);
+        if (!preview) {
+          toast(tr('contact.badCard'), 'error');
+          return;
+        }
+        await window.filamentContacts.importContactFromQr(preview.uri);
+        toast(tr('contact.imported'), 'ok');
+        load();
+      } catch (e) {
+        const msg = e?.message || String(e);
+        if (msg !== 'cancelled') toast(tr('contact.scanFailed', { error: trServer(msg) }), 'error');
+      }
+      return;
+    }
+    setScanOpen(true);
   };
 
   const filtered = contacts.filter(c =>
@@ -237,6 +363,9 @@ function ViewContacts({ state, toast }) {
     <div className="stack cnt-view">
       {qrContact && (
         <ContactQrSheet contact={qrContact} onClose={() => setQrContact(null)} />
+      )}
+      {scanOpen && (
+        <ContactImportDialog onClose={() => setScanOpen(false)} toast={toast} load={load} />
       )}
 
       {showAdd && (
@@ -255,8 +384,8 @@ function ViewContacts({ state, toast }) {
             <Pill kind="acc">{tr('contact.saved', { n: contacts.length })}</Pill>
             {!formOpen && (
               <>
-                <button type="button" className="toolbtn cnt-focus" onClick={handleScanImport} disabled={scanBusy}>
-                  {scanBusy ? tr('contact.scanning') : tr('common.scanQr')}
+                <button type="button" className="toolbtn cnt-focus" onClick={handleScanImport}>
+                  {tr('common.scanQr')}
                 </button>
                 <button type="button" className="btn-primary cnt-focus" onClick={() => { setEditId(null); setShowAdd(true); }}>
                   <Icon name="plus" size={12} />
@@ -293,7 +422,6 @@ function ViewContacts({ state, toast }) {
                   <div className="row-head cnt-row-head">
                     <div className="cnt-row-identity">
                       <strong className="cnt-row-name" dir="auto">{c.name}</strong>
-                      <Pill>{shardLabel(c.shard_id ?? 0)}</Pill>
                     </div>
                     <div className="cnt-row-actions">
                       <button type="button" className="toolbtn cnt-focus" aria-label={tr('contact.showQr', { name: c.name })} onClick={() => setQrContact(c)}>{tr('contact.qr')}</button>

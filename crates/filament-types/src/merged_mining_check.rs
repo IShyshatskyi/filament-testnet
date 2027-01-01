@@ -63,7 +63,8 @@ fn validate_shard_rbits_floor(rbits: u32, asserted_s: u32) -> Result<(), MergedM
 /// * `genesis_asserted_s_bits`: kept for call-site symmetry with the beacon check; a shard block's
 ///   count of zero maps through the count-to-width mapping, with no genesis fallback.
 ///
-/// An empty merged-mining proof skips the proof and routing checks (legacy and test blocks).
+/// An empty path is checked like any other: it is the path of a one-leaf tree, so the root must be the
+/// block's own leaf and the shard id must be 0.
 pub fn verify_shard_id_and_mmn_with_ref_s(
     header: &FullShardHeader,
     _tree_depth: usize,
@@ -88,10 +89,6 @@ pub fn verify_shard_id_and_mmn_with_ref_s(
     }
 
     let proof = &header.merged_mining_proof;
-    if proof.is_empty() {
-        return Ok(());
-    }
-
     let bits = extract_sorting_bits(&pow_hash, asserted_s);
     if bits == 0 {
         return Err(MergedMiningError::HashSorting(

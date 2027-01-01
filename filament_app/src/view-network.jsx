@@ -224,6 +224,56 @@ function RunSection({ run, info }) {
   return body;
 }
 
+// The shards Filament follows, why, and how far each one is. Only those the user added can be taken off the list.
+function FollowedShardsCard() {
+  const followed = useFollowedShards();
+  const [busy, setBusy] = React.useState(null);
+  const [error, setError] = React.useState('');
+  const [number, setNumber] = React.useState('');   // as people count them, from 1
+  const change = async (id, act) => {
+    setBusy(id); setError('');
+    const r = await act(id);
+    setBusy(null);
+    if (!r.ok) setError(trServer(r.body?.error) || tr('common.notAvailable'));
+    return r.ok;
+  };
+  const wanted = /^[1-9]\d{0,4}$/.test(number.trim()) ? Number(number) - 1 : null;
+  const add = async e => {
+    e.preventDefault();
+    if (wanted != null && await change(wanted, followed.follow)) setNumber('');
+  };
+  if (!followed.shards) return null;   // an older service or the desktop app does not say
+  return (
+    <Card title={tr('net.followed')} right={<span className="mono dim">{followed.shards.length}</span>}>
+      <div className="hint" style={{ marginBottom:10 }}>{tr('net.follow.hint')}</div>
+      <div style={{ display:'flex', flexDirection:'column', gap:8, maxHeight:360, overflowY:'auto' }}>
+        {followed.shards.map(s => {
+          const problem = s.status === 'synced' ? null : syncProblem(s.problem);
+          return (
+            <div key={s.shard_id} style={{ display:'flex', flexWrap:'wrap', alignItems:'center', gap:8 }}>
+              <span style={{ minWidth:72 }}>{shardLabel(s.shard_id)}</span>
+              <Pill kind={s.status === 'synced' ? 'ok' : 'warn'}>{problem ? tr('wallet.sync.cannot') : chainStatusText(s.status)}</Pill>
+              {s.height > 0 && <span className="dim">{tr('wallet.sync.at', { height: s.height.toLocaleString() })}</span>}
+              <span className="dim">{(s.because || []).map(b => knownWord(`net.follow.${b}`, b)).join(', ')}</span>
+              {(s.because || []).includes('added') && (
+                <button type="button" className="toolbtn" disabled={busy != null} onClick={() => change(s.shard_id, followed.unfollow)}
+                  aria-label={`${tr('net.follow.stop')}: ${shardLabel(s.shard_id)}`}>{tr('net.follow.stop')}</button>
+              )}
+              {problem && <SyncProblemText problem={problem} />}
+            </div>
+          );
+        })}
+      </div>
+      <form className="field" onSubmit={add} style={{ display:'flex', flexDirection:'row', flexWrap:'wrap', alignItems:'center', gap:8, marginTop:12 }}>
+        <input inputMode="numeric" style={{ width:160 }} value={number} onChange={e => setNumber(e.target.value)}
+          placeholder={tr('net.follow.number')} aria-label={tr('net.follow.number')} />
+        <button type="submit" className="toolbtn" disabled={wanted == null || busy != null}>{tr('net.follow.add')}</button>
+      </form>
+      {error && <div role="alert" style={{ color:'var(--bad)' }}>{error}</div>}
+    </Card>
+  );
+}
+
 function ViewNetwork({ state }) {
   const info = state.network_info || null;
   const run = state.run_card ?? null;
@@ -235,6 +285,7 @@ function ViewNetwork({ state }) {
         <span className="mono dim" style={{ fontSize:11 }}>{info?.network || netNA()}</span>
       </div>
       <ThisFilamentCard info={info} chains={state.chains} peers={state.peers} />
+      <FollowedShardsCard />
       <div className="section-h">
         <span className="title">{tr('net.run')}</span>
         <span className="rule" />

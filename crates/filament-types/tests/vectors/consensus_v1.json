@@ -2029,6 +2029,58 @@
     },
     {
       "aux": {
+        "asserted_chain_count": 1,
+        "beacon_height": 77,
+        "beacon_merkle_root": "0b1997203287cd32f915c3a9c49062aa92cdcea92294641a89748eafa18dc388",
+        "bits": 50331649,
+        "coinbase_hash": "206a9d159ad4c456f4d8405a54eec4bf45e456b16f8ae6d1cdf89f16b6e4d155",
+        "delta": -5,
+        "merged_mining_root": "c83c7817fb1a2ec054e2896b5e3f17a0f050ffe9c0b040372a48994e4ebe0001",
+        "nonce": 43,
+        "prev_mmr_root": "a87e44e1543cd0ca555ce62ea439b9e6ad25fc5f4c8e0e8ea616b39146f20948",
+        "version": 536870912
+      },
+      "difficulty": 50331650,
+      "expected": null,
+      "genesis_s": 2,
+      "height": 5,
+      "initial": "0f00000000000000000000000000000000000000000000000000000000000000",
+      "prev_mmr_root": "9602cd7473c2ec1913fd10fbdeebc75329f8296d22764a369981ba5fe19e9f37",
+      "proof": [],
+      "ref_s": null,
+      "result": "proof_invalid",
+      "shard_id": 0,
+      "tree_depth": 2,
+      "tx_merkle_root": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+    },
+    {
+      "aux": {
+        "asserted_chain_count": 1,
+        "beacon_height": 77,
+        "beacon_merkle_root": "0b1997203287cd32f915c3a9c49062aa92cdcea92294641a89748eafa18dc388",
+        "bits": 50331649,
+        "coinbase_hash": "206a9d159ad4c456f4d8405a54eec4bf45e456b16f8ae6d1cdf89f16b6e4d155",
+        "delta": -5,
+        "merged_mining_root": "c83c7817fb1a2ec054e2896b5e3f17a0f050ffe9c0b040372a48994e4ebe0001",
+        "nonce": 43,
+        "prev_mmr_root": "a87e44e1543cd0ca555ce62ea439b9e6ad25fc5f4c8e0e8ea616b39146f20948",
+        "version": 536870912
+      },
+      "difficulty": 50331650,
+      "expected": null,
+      "genesis_s": 2,
+      "height": 5,
+      "initial": "0f00000000000000000000000000000000000000000000000000000000000000",
+      "prev_mmr_root": "9602cd7473c2ec1913fd10fbdeebc75329f8296d22764a369981ba5fe19e9f37",
+      "proof": [],
+      "ref_s": null,
+      "result": "hash_sorting",
+      "shard_id": 1,
+      "tree_depth": 2,
+      "tx_merkle_root": "dab22246517533a13f0127389c1b5a10fde04a28c01ccccc7cea4532817c3f2c"
+    },
+    {
+      "aux": {
         "asserted_chain_count": 4,
         "beacon_height": 77,
         "beacon_merkle_root": "4f9a8d358ecec419bbf2bf1cbcd14ac59e431132d5c25ccf994664b9f2001487",

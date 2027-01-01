@@ -87,7 +87,7 @@ function Sidebar({ active, onSelect, state, collapsed, onCollapse }) {
           <div>{state.network || '—'}</div>
           <div style={{ color:'var(--fg-5)' }}>{state.version ? `v${state.version}` : '—'}</div>
           <div style={{ color: state._backendConnected ? 'var(--ok)' : 'var(--fg-5)' }}>
-            {state._backendConnected ? `● ${tr('app.live')}` : `○ ${tr('app.mock')}`}
+            {state._backendConnected ? `● ${tr('app.live')}` : `○ ${tr(state._backendUrl || state._isTauri ? 'app.noUpdates' : 'app.mock')}`}
           </div>
         </div>
       </div>
@@ -107,7 +107,7 @@ function Topbar({ view, state, paused, onPause, onSelect, tick }) {
       <div className="tools">
         <AccountSwitcher tick={tick} onManage={()=>onSelect('accounts')} mainOnly={IS_TAURI && (view === 'providers' || view === 'scanpay')} />
         {beacon && (
-          <span className="dim mono" style={{ fontSize:11 }}>
+          <span className="dim mono topbar-height" style={{ fontSize:11 }}>
             #{beacon.height?.toLocaleString()}
           </span>
         )}
@@ -116,6 +116,8 @@ function Topbar({ view, state, paused, onPause, onSelect, tick }) {
           <Icon name={paused?'play':'pause'} size={12}/>
           {paused ? tr('app.resume') : tr('app.pause')}
         </button>
+        <LanguageSelect id="topbar-language" />
+        <ThemeToggle />
         <div className="topbar-bell" onClick={()=>onSelect('alerts')}>
           <Icon name="bell" size={16}/>
           {critCount > 0 && <span className="topbar-bell-badge">{critCount}</span>}
@@ -134,7 +136,7 @@ function StatusBar({ state }) {
     <div className="statusbar">
       <div className="stat">
         <span style={{ color: _backendConnected ? 'var(--ok)' : 'var(--fg-5)' }}>●</span>
-        <span>{_backendConnected ? tr('app.connected') : tr('app.mock')}</span>
+        <span>{_backendConnected ? tr('app.connected') : tr(state._backendUrl || state._isTauri ? 'app.noUpdates' : 'app.mock')}</span>
       </div>
       <div className="sep"/>
       <div className="stat"><Icon name="peers" size={11}/><span>{trn('app.peers', peers?.length || 0)}</span></div>
@@ -176,16 +178,31 @@ function App() {
   const initialView = () => {
     const hash = (window.location.hash || '').replace(/^#/, '');
     if (hash === 'terminal' || hash === 'scanpay') return hash;
-    return 'dashboard';
+    return verifyAddressOf(hash) ? 'proofs' : 'dashboard';
   };
   const [view,    setView]    = React.useState(initialView);
   const [tweaks,  setTweaks]  = React.useState(TWEAK_DEFAULTS);
   const [toasts,  toast]      = useToast();
   const [showSetup, setShowSetup] = React.useState(isFirstRun);
+  // The browser extension asks for a check of an address by the part behind the #, also while the app is open.
+  const [verifyTo, setVerifyTo] = React.useState(() => ({ address: verifyAddressOf(window.location.hash), n: 0 }));
+  React.useEffect(() => {
+    const onHash = () => {
+      const address = verifyAddressOf(window.location.hash);
+      if (address) { setVerifyTo(v => ({ address, n: v.n + 1 })); setView('proofs'); }
+    };
+    window.addEventListener('hashchange', onHash);
+    return () => window.removeEventListener('hashchange', onHash);
+  }, []);
   const [terminalLaunch, setTerminalLaunch] = React.useState(null);
   const [mcpAccept, setMcpAccept] = React.useState(null);
   const [navCollapsed, setNavCollapsed] = React.useState(() => {
-    try { return localStorage.getItem('filament_nav_collapsed') === '1'; } catch { return false; }
+    try {
+      const stored = localStorage.getItem('filament_nav_collapsed');
+      if (stored === '1' || stored === '0') return stored === '1';
+    } catch {}
+    // A phone starts with the menu closed so it does not cover the page.
+    return typeof window !== 'undefined' && window.innerWidth <= 600;
   });
   const toggleNavCollapsed = React.useCallback(() => {
     setNavCollapsed(c => {
@@ -293,7 +310,7 @@ function App() {
       case 'providers': return <ViewProviders {...p} />;
       case 'hardware':  return <ViewHardware  {...p} />;
       case 'chains':    return <ViewChains    {...p} />;
-      case 'proofs':    return <ViewProofs    {...p} />;
+      case 'proofs':    return <ViewProofs    {...p} key={verifyTo.n} verifyTo={verifyTo.address} />;
       case 'sync':      return <ViewSync      {...p} onNavigate={setView} />;
       case 'network':   return <ViewNetwork   {...p} />;
       case 'peers':     return <ViewPeers     {...p} />;

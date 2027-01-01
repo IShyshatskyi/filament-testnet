@@ -12,6 +12,7 @@ function ScanPayKvRow({ label, value, mono }) {
 function ViewScanPay({ state, toast }) {
   const [paste,   setPaste]   = React.useState('');
   const [parsed,  setParsed]  = React.useState(null);
+  const [scanNo,  setScanNo]  = React.useState(0);     // each scan starts a fresh Send form: nothing of the previous payment stays
   const [error,   setError]   = React.useState(null);
   const [busy,    setBusy]    = React.useState(false);
 
@@ -22,6 +23,7 @@ function ViewScanPay({ state, toast }) {
     setBusy(false);
     if (result?.to) {
       setParsed(result);
+      setScanNo(n => n + 1);
       setPaste(text || '');
       toast(tr('scan.loaded'), 'ok');
     } else {
@@ -52,7 +54,7 @@ function ViewScanPay({ state, toast }) {
     <div className="stack" style={{ maxWidth: 560 }}>
       <Card title={tr('app.nav.scanpay')} right={<Pill kind="acc">{tr('scan.intake')}</Pill>}>
         <p style={{ margin: '0 0 14px', fontSize: 13, color: 'var(--fg-3)', lineHeight: 1.5 }}>
-          {trRich('scan.intro', { scheme: 'shisha:' })}
+          {trRich('scan.intro', { scheme: 'hcrn:' })}
         </p>
 
         <div className="scan-actions">
@@ -68,7 +70,7 @@ function ViewScanPay({ state, toast }) {
             className="scan-paste mono"
             value={paste}
             onChange={e => setPaste(e.target.value)}
-            placeholder={tr('scan.pastePlaceholder', { example: 'shisha:?addr=…&amount=…' })}
+            placeholder={tr('scan.pastePlaceholder', { example: 'hcrn:?addr=…&amount=…' })}
             rows={3}
             spellCheck={false}
           />
@@ -94,7 +96,7 @@ function ViewScanPay({ state, toast }) {
             <div className="n-body">
               <div className="n-title">{tr('scan.unrecognized')}</div>
               <div className="n-text">
-                {trRich('scan.expected', { scheme: 'shisha:' })}
+                {trRich('scan.expected', { scheme: 'hcrn:' })}
               </div>
             </div>
           </div>
@@ -154,6 +156,7 @@ function ViewScanPay({ state, toast }) {
 
       {parsed && (
         <WalletSend
+          key={scanNo}
           state={state}
           toast={toast}
           initialTo={parsed.to}

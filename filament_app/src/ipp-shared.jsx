@@ -294,14 +294,21 @@ function IppPaymentRow({ pay, tips, variant = 'payer', onMarkDelivered, onReport
   const inWindow = tip != null && tip < pay.windowEnd;
   const paidOut = pay.mode === 'fiat' ? pay.providerStep === 'fiat_paid' : pay.chainStep === 'confirmed';
   // Live merchant row the provider no longer completes: its settle-by height is behind the verified tip.
-  const settleLapsed = merchant && pay.live && pay.providerStep === 'committed' && tip != null && tip >= pay.settleBy;
+  const pastSettle = merchant && pay.live && pay.providerStep === 'committed' && tip != null && tip >= pay.settleBy;
+  // Only the nodes can say that it did not arrive: a release at the window end sends the merchant no message.
+  const settleLapsed = pastSettle && pay.onChain === 'pending';
+  const unanswered = !merchant && pay.heldState === 'unanswered';
   const badge = merchant
     ? (disputed ? ['bad', tr('ipp.pay.disputedByPayer', { name: providerName })]
+      : pay.onChain === 'spent_elsewhere' ? ['bad', tr('ipp.pay.spentElsewhere')]
       : settleLapsed ? ['bad', tr('ipp.pay.lapsed', { height: `#${fmtHeight(pay.settleBy)}`, name: providerName })]
+      : pastSettle ? ['warn', tr('ipp.pay.notKnown', { height: `#${fmtHeight(pay.settleBy)}` })]
       : paidOut ? ['ok', pay.mode === 'fiat' ? tr('ipp.pay.fiatOut', { ref: pay.fiatRef }) : tr('ipp.pay.received')]
+      : pay.onChain === 'received' ? ['ok', tr('ipp.pay.inBlock', { height: `#${fmtHeight(pay.paidHeight)}`, n: pay.confirmations })]
       : pay.providerStep === 'committed' ? ['acc', tr('ipp.pay.deliver', { name: providerName })]
       : ['acc', tr('ipp.pay.settling')])
     : (disputed ? ['bad', tr('ipp.pay.returns')]
+      : unanswered ? ['warn', tr('ipp.held.state.unanswered')]
       : (pay.providerStep === 'released' || pay.providerStep === 'fiat_paid')
         ? (pay.chainStep === 'confirmed' ? ['ok', tr('ipp.pay.paid')] : ['acc', tr('ipp.pay.confirming')])
         : ['acc', tr('offer.mock.held', { name: providerName })]);
@@ -336,12 +343,15 @@ function IppPaymentRow({ pay, tips, variant = 'payer', onMarkDelivered, onReport
         <IppTrack kind="chain" label={tr('ipp.chain')} steps={CHAIN_STEPS} current={pay.chainStep} />
       </div>
       <div className="ipp-pay-meta hint">
+        {/* Without a commitment there are no agreed heights to show. */}
+        {unanswered ? tr('ipp.held.unansweredHint') : <>
         {tr('ipp.pay.windowEnds', { height: `#${fmtHeight(pay.windowEnd)}` })}
         {' '}({tip == null
           ? tr('ipp.notSynced')
           : [inWindow ? tr('ipp.left', { time: ippBlocksToText(pay.windowEnd - tip, pay.isBeacon) }) : tr('ipp.pay.windowEnded'),
              pay.tipFromCheck && tr('ipp.pay.asOf', { height: `#${fmtHeight(tip)}` })].filter(Boolean).join(' · ')})
         {' · '}{tr(merchant ? 'ipp.pay.settleByProvider' : 'ipp.pay.settleBy', { height: `#${fmtHeight(pay.settleBy)}` })}
+        </>}
         {pay.mode === 'fiat' && <> · {tr('ipp.pay.rate', { rate: pay.rate })}</>}
         {pay.caseRef && <> · {trRich('ipp.pay.case', { ref: pay.caseRef })}{p?.dispute ? <> (<span dir="ltr">{p.dispute}</span>)</> : ''}</>}
         {pay.txid && <> · {trRich('ipp.pay.tx', { txid: shortHash(pay.txid) })}</>}
@@ -350,7 +360,7 @@ function IppPaymentRow({ pay, tips, variant = 'payer', onMarkDelivered, onReport
       <div className="ipp-bal-actions">
         {merchant ? (
           <>
-            {!disputed && !settleLapsed && pay.providerStep === 'committed' && (
+            {!disputed && !pastSettle && pay.onChain !== 'spent_elsewhere' && pay.providerStep === 'committed' && (
               <button type="button" className="toolbtn primary" onClick={() => onMarkDelivered(pay)}>{tr('ipp.pay.markDelivered')}</button>
             )}
             {paidOut && !pay.refunded && onPostSettlementRefund && (
@@ -361,7 +371,7 @@ function IppPaymentRow({ pay, tips, variant = 'payer', onMarkDelivered, onReport
           </>
         ) : (
           <>
-            {!disputed && pay.providerStep === 'committed' && (pay.live ? tip == null || inWindow : inWindow) && (
+            {!disputed && (unanswered || (pay.providerStep === 'committed' && (pay.live ? tip == null || inWindow : inWindow))) && (
               <button type="button" className="toolbtn" onClick={() => onReport(pay)}>{tr('ipp.pay.report')}</button>
             )}
             {!pay.live && !disputed && pay.providerStep === 'committed' && (
@@ -385,7 +395,7 @@ function ippLiveBalance(v) {
   const isBeacon = v.shard_id === null || v.shard_id === undefined;
   const payments = (v.payments || []).map(p => ({
     id: p.payment_request_id, state: p.state, txid: p.txid_hex, merchant: p.merchant_hex,
-    amount: p.amount_atoms / IPP_ATOMS, fee: p.fee_atoms / IPP_ATOMS,
+    amount: p.amount_atoms / IPP_ATOMS, fee: p.fee_atoms / IPP_ATOMS, amountAtoms: p.amount_atoms, feeAtoms: p.fee_atoms,
     windowEnd: p.window_end_height, settleBy: p.settle_by_height,
     outpoints: p.outpoints || [], caseRef: p.dispute_case_ref || null,
   }));
@@ -592,6 +602,14 @@ function IppLiveScanPayOffer({ shardId, amount, merchantTo, requestId, toast, st
     [prepaid.balances, shardId, amount, currentLocale()],
   );
 
+  // One id per payment on this screen: a second click after a lost answer sends the same payment again.
+  const reqId = React.useMemo(
+    () => (requestId && String(requestId).trim()) || `scan-${Date.now().toString(36)}`,
+    [requestId, shardId, amount, to],
+  );
+  // Not while a request is running: its payment has no answer yet.
+  const unanswered = busyId == null && prepaid.balances.find(b => b.payments.some(p => p.id === reqId && p.state === 'unanswered'));
+
   const pay = async (o) => {
     if (!merchantToOk(to)) {
       toast(tr('offer.badMerchant'), 'err');
@@ -601,8 +619,6 @@ function IppLiveScanPayOffer({ shardId, amount, merchantTo, requestId, toast, st
       toast(tr('offer.unavailable'), 'err');
       return;
     }
-    const reqId = (requestId && String(requestId).trim())
-      || `scan-${Date.now().toString(36)}`;
     setBusyId(o.bal.id);
     const r = await window.filamentIpp.pay(o.bal.id, {
       to_hex: to,
@@ -611,7 +627,7 @@ function IppLiveScanPayOffer({ shardId, amount, merchantTo, requestId, toast, st
       payment_request_id: reqId,
     });
     setBusyId(null);
-    if (!r.ok) { toast(tr('offer.failed', { error: trServer(r.error) }), 'err'); return; }
+    if (!r.ok) { toast(tr('offer.failed', { error: trServer(r.error) }), 'err'); prepaid.refresh?.(); return; }
     setResult({ ...r.data, providerName: o.bal.providerName, balId: o.bal.id });
     toast(tr('offer.committedToast'), 'ok');
     prepaid.refresh?.();
@@ -717,7 +733,13 @@ function IppLiveScanPayOffer({ shardId, amount, merchantTo, requestId, toast, st
         </div>
       </div>
       <div className="ipp-scan isw-live-options">
-        {options.map(o => (
+        {unanswered && (
+          <div className="alert-banner warn" role="alert">
+            <span aria-hidden="true"><Icon name="alert" size={14} /></span>
+            <div className="body">{tr('offer.unanswered', { name: unanswered.providerName })}</div>
+          </div>
+        )}
+        {!unanswered && options.map(o => (
           <div key={o.bal.id} className="ipp-scan-opt isw-live-option" role="group" aria-label={o.bal.providerName}>
             <div className="ipp-identity isw-live-identity">
               <div className="isw-live-provider">
@@ -750,10 +772,10 @@ function IppLiveScanPayOffer({ shardId, amount, merchantTo, requestId, toast, st
             </button>
           </div>
         ))}
-        {options.length === 0 && (
+        {!unanswered && options.length === 0 && (
           <div className="empty-state">{tr('offer.impossible')}</div>
         )}
-        {reasons.length > 0 && (
+        {!unanswered && reasons.length > 0 && (
           <ul className="ipp-scan-reasons isw-live-reasons" aria-label={tr('offer.why')}>
             {reasons.map(r => <li key={r}>{r}</li>)}
           </ul>
@@ -835,11 +857,33 @@ window.IppScanPayOffer = IppScanPayOffer;
 // Spendable = on-chain wallet. Prepaid = live escrows when a backend is up; labelled mock
 // only in offline demo.
 
+/** What unfinished payments use: being sent, change coming back, stuck, and the total the balance still shows. */
+function InFlightLines({ flight, total, beaconTotal }) {
+  const rows = [['Shard Coin', flight.shard, total], ['Beacon Coin', flight.beacon, beaconTotal]].filter(([, t]) => t.held > 0 || t.maturing > 0);
+  if (!rows.length) return null;
+  const amount = (v, unit) => ({ amount: fmtCoins(v, 4, unit) });
+  return (
+    <div className="ipp-wsum-lines wallet-inflight" role="status">
+      {rows.map(([unit, t, all]) => (
+        <React.Fragment key={unit}>
+          {t.stuck > 0 && <div className="hint wsend-hint-warn">{tr('wallet.inFlight.stuck', amount(t.stuck, unit))}</div>}
+          {t.sending > 0 && <div className="hint">{tr('wallet.inFlight.sending', amount(t.sending, unit))}</div>}
+          {t.change > 0 && <div className="hint">{tr('wallet.inFlight.change', amount(t.change, unit))}</div>}
+          {t.maturing > 0 && <div className="hint">{tr('wallet.inFlight.maturing', amount(t.maturing, unit))}</div>}
+          {all != null && <div className="hint">{tr('wallet.inFlight.total', amount(all, unit))}</div>}
+        </React.Fragment>
+      ))}
+    </div>
+  );
+}
+
 function IppWalletSummary({ state, onNavigate }) {
   // R-48: in the desktop app escrows belong to the main account only; under another account the strip says so
   // instead of showing main's balances beside that account's coins.
   const selectedAcct = useSelectedAccount();
   const mainOnlyNote = IS_TAURI && selectedAcct !== 'main';
+  const sentList = useSentList();
+  const inFlight = fundsInFlight(sentList.sent, state?.utxos);
   const tips = React.useMemo(() => ippTipsFromState(state), [state]);
   const prepaid = useIppPrepaidBalances(state);
   const balances = prepaid.balances;
@@ -860,8 +904,10 @@ function IppWalletSummary({ state, onNavigate }) {
     <div className="ipp-wsum isw-summary" role="group" aria-label={tr('wallet.overview')}>
       <div className="ipp-wsum-cell ipp-wsum-spend">
         <div className="k-label">{tr('wallet.spendable')}</div>
-        <div className="ipp-sum">{fmtCoins(state?.balance, 4)}</div>
+        <div className="ipp-sum">{fmtCoins(state?.balance == null ? state?.balance : Math.max(0, state.balance - inFlight.shard.held - inFlight.shard.maturing), 4)}</div>
         <div className="hint">{tr('wallet.spendableHint')}</div>
+        <InFlightLines flight={inFlight} total={state?.balance} beaconTotal={state?.beacon_balance} />
+        <div className="ipp-sum wallet-beacon-sum">{fmtCoins(state?.beacon_balance == null ? state?.beacon_balance : Math.max(0, state.beacon_balance - inFlight.beacon.held - inFlight.beacon.maturing), 4, 'Beacon Coin')}</div>
       </div>
       <div className="ipp-wsum-cell ipp-wsum-prepaid">
         <div className="k-label">
@@ -911,7 +957,7 @@ function ippLivePaymentsFromBalances(balances) {
         category: 'Instant payment',
         windowEnd: p.windowEnd,
         settleBy: p.settleBy,
-        providerStep: p.caseRef ? 'disputed' : (spent ? 'released' : 'committed'),
+        providerStep: p.caseRef ? 'disputed' : (spent ? 'released' : p.state === 'unanswered' ? 'signed' : 'committed'),
         chainStep: spent ? 'confirmed' : null,
         txid: p.txid || null,
         caseRef: p.caseRef || null,
@@ -937,7 +983,9 @@ function ippLiveIncomingFromInbox(rows, tips) {
     const tip = nodeTip ?? row.tip_at_check ?? null;
     const delivered = row.local_status === 'delivery_confirmed';
     const fiat = c.settlement === 'fiat' && c.fiat ? c.fiat : null;
-    out.push({
+    // What this wallet's nodes say about the payment: received | pending | spent_elsewhere | unknown.
+    const chain = row.on_chain || { state: 'unknown' };
+    const item = {
       id: row.payment_request_id,
       live: true,
       provider: null,
@@ -965,7 +1013,16 @@ function ippLiveIncomingFromInbox(rows, tips) {
       txid: delivered ? (row.delivery?.broadcast?.txid_hex || null) : null,
       order: row.payment_request_id,
       commitmentLive: c,
-    });
+      onChain: chain.state,
+    };
+    // In a block without a delivery confirm: the provider released it at the window end.
+    if (chain.state === 'received') {
+      Object.assign(item, {
+        providerStep: 'released', chainStep: chain.final ? 'confirmed' : 'in_block',
+        paidHeight: chain.height, confirmations: chain.confirmations,
+      });
+    }
+    out.push(item);
   }
   return out;
 }

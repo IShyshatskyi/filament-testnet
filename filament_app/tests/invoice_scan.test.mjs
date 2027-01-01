@@ -21,7 +21,8 @@ function load(httpFetch) {
 }
 
 const TO = 'ab'.repeat(32);
-const URI = `shisha:${TO}?amount=123456712&shard=3&memo=a%26b&invoice_id=AAAA`;
+const URI = `hcrn:${TO}?amount=123456712&shard=3&memo=a%26b&invoice_id=AAAA`;
+const OLD_URI = `shisha:${TO}?amount=123456712&shard=3&memo=a%26b&invoice_id=AAAA`;
 
 test('browser: the invoice link is sent to the server the way its route reads it', async () => {
   const calls = [];
@@ -36,7 +37,9 @@ test('browser: the invoice link is sent to the server the way its route reads it
 test('an invoice that cannot be read is refused, not turned into a bare address', async () => {
   const w = load(async () => null);
   assert.equal(await w.parse(URI), null);
+  assert.equal(await w.parse(OLD_URI), null);
   assert.equal((await w.parse(`shisha:${TO}`)).to, TO);
+  assert.equal((await w.parse(`hcrn:${TO}`)).to, TO);
   assert.equal((await w.parse(TO)).to, TO);
 });
 
@@ -51,6 +54,6 @@ test('Scan to Pay hands the invoice to the Send form, which sends it only to its
   assert.match(read('view-scan-pay.jsx'), /initialInvoiceId=\{parsed\.invoice_id/);
   assert.match(read('view-scan-pay.jsx'), /initialF2fKey=\{parsed\.f2f_pubkey_hex/);
   const wallet = read('view-wallet.jsx');
-  assert.match(wallet, /invoiceProofFor\(initialTo, initialInvoiceId, initialF2fKey\)/);
+  assert.match(wallet, /invoiceProofFor\(initialTo, initialInvoiceId, initialF2fKey, initialAmount\)/);
   assert.match(wallet, /invoiceProof\?\.to === to/);
 });

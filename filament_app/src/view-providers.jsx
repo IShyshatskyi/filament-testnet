@@ -214,7 +214,7 @@ function IppPaymentsTab({ payments, setPayments, tips, onReleased, toast, live, 
 
 function IppIncomingTab({ incoming, setIncoming, tips, onMirrorReleased, toast, live }) {
   const [viewing, setViewing] = React.useState(null);
-  const [liveRows, setLiveRows] = React.useState(null);
+  const [inbox, setInbox] = React.useState(null);
   const [liveErr, setLiveErr] = React.useState('');
   const [busyId, setBusyId] = React.useState('');
   const update = (id, patch) => setIncoming(rs => rs.map(x => x.id === id ? { ...x, ...patch } : x));
@@ -224,17 +224,24 @@ function IppIncomingTab({ incoming, setIncoming, tips, onMirrorReleased, toast, 
     const r = await window.filamentIpp.merchantInbox();
     if (!r.ok) {
       setLiveErr(trServer(r.error) || tr('ipp.inbox.unavailable'));
-      setLiveRows([]);
+      setInbox(prev => prev ?? []);
       return;
     }
     setLiveErr('');
-    setLiveRows(ippLiveIncomingFromInbox(r.data || [], tips));
-  }, [live, tips, account]);
-  React.useEffect(() => { loadInbox(); }, [loadInbox]);
+    setInbox(r.data || []);
+  }, [live, account]);
+  // Each load asks the wallet's nodes about the payments, so it runs on its own clock, not on every new tip.
+  React.useEffect(() => {
+    setInbox(null);
+    loadInbox();
+    if (!live) return undefined;
+    const t = setInterval(loadInbox, 15_000);
+    return () => clearInterval(t);
+  }, [live, loadInbox]);
 
   if (live) {
-    const rows = liveRows || [];
-    const loading = liveRows === null;
+    const rows = ippLiveIncomingFromInbox(inbox || [], tips);
+    const loading = inbox === null;
     const deliveredLive = async (pay) => {
       if (busyId) return;
       setBusyId(pay.id);
@@ -391,15 +398,18 @@ function IppProvidersTab({ role = 'payer', live = false, onOpenSlot }) {
                     <div className="ipp-bal-title">{tr('offer.samSlot', { n: s.slot_id })}</div>
                     <div className="hint">{tr('ipp.sam.registryEpoch', { epoch: slots.epoch })}</div>
                   </div>
-                  <Pill kind="ok">{tr('ipp.sam.occupiedPill')}</Pill>
+                  {s.policy_refusal
+                    ? <Pill kind="warn">{tr('ipp.sam.blockedPill')}</Pill>
+                    : <Pill kind="ok">{tr('ipp.sam.occupiedPill')}</Pill>}
                 </div>
                 <dl className="ipp-terms">
                   <dt>{tr('acct.address')}</dt>
                   <dd className="mono">{shortHash(s.address_hex, 10, 8)}</dd>
                 </dl>
+                {s.policy_refusal && <div className="hint">{trServer(s.policy_refusal)}</div>}
                 {typeof onOpenSlot === 'function' && (
                   <div className="ipp-bal-actions">
-                    <button type="button" className="toolbtn primary"
+                    <button type="button" className="toolbtn primary" disabled={!!s.policy_refusal}
                             onClick={() => onOpenSlot(s.slot_id)}>{tr('ipp.sam.openWith')}</button>
                   </div>
                 )}
@@ -686,7 +696,7 @@ function IppMerchantTab({ toast, live }) {
     }),
   };
   const requestJson = JSON.stringify(paymentRequest, null, 2);
-  const requestUri = `shisha:pay?ipp=1&amount=${paymentRequest.amount_atoms}&cat=${cat.id}&w=${cat.windowBlocks}&prov=${accepted.map(r => r.provider).join(',')}`;
+  const requestUri = `hcrn:pay?ipp=1&amount=${paymentRequest.amount_atoms}&cat=${cat.id}&w=${cat.windowBlocks}&prov=${accepted.map(r => r.provider).join(',')}`;
 
   return (
     <div className="stack ipp-merchant-stack">
@@ -1113,7 +1123,7 @@ function ViewProviders({ state, toast }) {
   const [opening, setOpening] = React.useState(false);
   const [openSlotPrefill, setOpenSlotPrefill] = React.useState(null);
   const [topUpBal, setTopUpBal] = React.useState(null);
-  const pendingCount = displayPayments.filter(p => p.providerStep === 'committed').length;
+  const pendingCount = displayPayments.filter(p => p.providerStep === 'committed' || p.heldState === 'unanswered').length;
   const id = React.useId();
   const tabRefs = React.useRef({});
   const openRef = React.useRef(null);

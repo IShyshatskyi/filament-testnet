@@ -560,13 +560,13 @@ pub fn attach_short_addr_hints(
 }
 
 /// The size TX-12 charges and NC-155 counts for one transaction (plan §8): descriptor, outputs
-/// (value only for a hinted one), inputs, length-prefixed witnesses, and the hint record itself.
-/// Other extension records are not counted (unchanged TX-12 rule). Without hints this is exactly
-/// the pre-SAM `flat_tx_size_bytes`.
+/// (value only for a hinted one), inputs, length-prefixed witnesses and every extension record
+/// (`extensions`: the transaction's records, the hint record and the validity window included).
 pub fn compact_flat_tx_size_bytes(
     out_len: u32,
     in_len: u32,
     witnesses: &[WitnessEntry],
+    extensions: &[ExtensionRecord],
     hints: Option<&ShortAddrHints>,
 ) -> u64 {
     let hinted = hints.map_or(0, |h| h.len() as u64);
@@ -576,7 +576,7 @@ pub fn compact_flat_tx_size_bytes(
         + hinted * COMPACT_OUTPUT_SIZE as u64
         + in_len as u64 * FlatInput::SIZE as u64
         + witnesses.iter().map(|w| 4 + w.witness_data.len() as u64).sum::<u64>()
-        + hints.map_or(0, |h| h.record_size() as u64)
+        + extensions.iter().map(|e| (ExtensionRecord::HEADER_SIZE + e.payload.len()) as u64).sum::<u64>()
 }
 
 #[cfg(test)]
@@ -770,13 +770,13 @@ mod tests {
         let w = vec![WitnessEntry { witness_data: vec![0; 65] }];
         let one = ShortAddrHints::new(vec![h(0, 7)]).unwrap();
         // §1 table: 183 -> 163, 143 -> 123, 903 -> 351.
-        assert_eq!(compact_flat_tx_size_bytes(2, 1, &w, None), 183);
-        assert_eq!(compact_flat_tx_size_bytes(2, 1, &w, Some(&one)), 163);
-        assert_eq!(compact_flat_tx_size_bytes(1, 1, &w, None), 143);
-        assert_eq!(compact_flat_tx_size_bytes(1, 1, &w, Some(&one)), 123);
+        assert_eq!(compact_flat_tx_size_bytes(2, 1, &w, &[], None), 183);
+        assert_eq!(compact_flat_tx_size_bytes(2, 1, &w, &[one.to_extension()], Some(&one)), 163);
+        assert_eq!(compact_flat_tx_size_bytes(1, 1, &w, &[], None), 143);
+        assert_eq!(compact_flat_tx_size_bytes(1, 1, &w, &[one.to_extension()], Some(&one)), 123);
         let all = ShortAddrHints::new((0..20).map(|i| h(i, 2)).collect()).unwrap();
-        assert_eq!(compact_flat_tx_size_bytes(20, 1, &w, None), 903);
-        assert_eq!(compact_flat_tx_size_bytes(20, 1, &w, Some(&all)), 351);
+        assert_eq!(compact_flat_tx_size_bytes(20, 1, &w, &[], None), 903);
+        assert_eq!(compact_flat_tx_size_bytes(20, 1, &w, &[all.to_extension()], Some(&all)), 351);
     }
 }
 

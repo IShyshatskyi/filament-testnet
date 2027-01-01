@@ -1,7 +1,10 @@
 // src/view-proofs.jsx — TX inclusion proof verification + chain weight proof inspector
 // The MMR peaks card is marked ILLUSTRATIVE: its hashes are placeholders.
 
-function ViewProofs({ state, toast }) {
+// `#verify=<address>`: fills in the recipient of the check below, nothing else.
+const verifyAddressOf = hash => /^#?verify=([0-9a-f]{64})(?:&|$)/.exec(hash || '')?.[1] ?? null;
+
+function ViewProofs({ state, toast, verifyTo }) {
   const [tab, setTab] = React.useState('verify');
   const id = React.useId();
   const tabRefs = React.useRef([]);
@@ -40,7 +43,7 @@ function ViewProofs({ state, toast }) {
         <div key={t.id} id={`${id}-panel-${t.id}`} role="tabpanel"
           aria-labelledby={`${id}-tab-${t.id}`} hidden={tab !== t.id}
           tabIndex={0} className="prf-panel">
-          {tab === t.id && t.id === 'verify' && <ProofVerifyTx state={state} toast={toast} />}
+          {tab === t.id && t.id === 'verify' && <ProofVerifyTx state={state} toast={toast} verifyTo={verifyTo} />}
           {tab === t.id && t.id === 'weight' && <ProofChainWeight state={state} />}
           {tab === t.id && t.id === 'batch' && <ProofBatch state={state} />}
         </div>
@@ -58,11 +61,11 @@ function ViewProofs({ state, toast }) {
 // Texts: proof.check.<name> in src/locales; a check the app does not know yet is shown by its name.
 const proofCheckText = name => (`proof.check.${name}` in I18N_CATALOGS.en ? tr(`proof.check.${name}`) : name);
 
-function ProofVerifyTx({ state, toast }) {
+function ProofVerifyTx({ state, toast, verifyTo }) {
   const [shardId, setShardId] = React.useState('0');
   const [height,  setHeight]  = React.useState('');
   const [outIdx,  setOutIdx]  = React.useState('0');
-  const [recipient, setRecipient] = React.useState('');
+  const [recipient, setRecipient] = React.useState(verifyTo || '');
   const [amount,  setAmount]  = React.useState('');
   const [result,  setResult]  = React.useState(null);
   const [busy,    setBusy]    = React.useState(false);

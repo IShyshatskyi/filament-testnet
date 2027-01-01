@@ -23,11 +23,19 @@ pub struct Alert {
     pub body: String,
     /// The screen the alert belongs to.
     pub view: &'static str,
+    /// Address of the account it is about; `None` for the whole service.
+    pub account: Option<String>,
 }
 
 impl Alert {
     fn new(severity: &'static str, category: &'static str, title: &str, body: String, view: &'static str) -> Self {
-        Self { severity, category, title: title.into(), body, view }
+        Self { severity, category, title: title.into(), body, view, account: None }
+    }
+
+    /// The alert is about the account with this address.
+    pub fn of(mut self, address: &str) -> Self {
+        self.account = (!address.is_empty()).then(|| address.to_string());
+        self
     }
 }
 
@@ -40,6 +48,30 @@ fn short(s: &str) -> &str {
 
 pub fn tx_submitted(amount_atoms: u64, to: &str) -> Alert {
     Alert::new("INFO", "wallet", "Transaction submitted", format!("Sent {amount_atoms} atoms to {}…", short(to)), "wallet")
+}
+
+/// `to` is neither a contact nor an account of this wallet.
+pub fn tx_to_stranger(amount_atoms: u64, to: &str) -> Alert {
+    Alert::new("WARN", "wallet", "Payment to an address not in your contacts", format!("{amount_atoms} atoms to {}…", short(to)), "contacts")
+}
+
+/// `error` is the reason the caller was given.
+pub fn tx_failed(amount_atoms: u64, to: &str, error: &str) -> Alert {
+    Alert::new("WARN", "wallet", "Payment not sent", format!("{amount_atoms} atoms to {}…: {error}", short(to)), "wallet")
+}
+
+pub fn tx_expired(txid: &str, expiry: u32) -> Alert {
+    Alert::new("WARN", "wallet", "Payment expired",
+        format!("txid {}… was not seen in a block up to height {expiry}, its last one. Check the history before you send it again.", short(txid)),
+        "wallet")
+}
+
+pub fn tx_signed(txid: &str, to: &str) -> Alert {
+    Alert::new("INFO", "wallet", "Transaction signed", format!("Schnorr-signed tx {} → {}…", short(txid), short(to)), "wallet")
+}
+
+pub fn portal_signed(address: &str) -> Alert {
+    Alert::new("INFO", "wallet", "Portal auth challenge signed", format!("addr {}…", short(address)), "wallet")
 }
 
 pub fn tx_broadcast(txid: &str) -> Alert {
@@ -162,6 +194,9 @@ pub struct Notification {
     pub title: String,
     pub body: String,
     pub view_hint: Option<String>,
+    /// Address of the account the alert is about; absent for the whole service.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
 }
 
 /// What the app reads: newest first.
@@ -191,6 +226,10 @@ impl NotifRing {
     }
 
     pub fn push(&mut self, severity: &str, category: &str, title: &str, body: &str, view_hint: Option<&str>) {
+        self.push_for(severity, category, title, body, view_hint, None);
+    }
+
+    fn push_for(&mut self, severity: &str, category: &str, title: &str, body: &str, view_hint: Option<&str>, account: Option<String>) {
         let id = self.next_id;
         self.next_id += 1;
         self.items.push_front(Notification {
@@ -201,6 +240,7 @@ impl NotifRing {
             title: title.into(),
             body: body.into(),
             view_hint: view_hint.map(String::from),
+            account,
         });
         if self.items.len() > MAX_ALERTS {
             self.items.pop_back();
@@ -208,7 +248,7 @@ impl NotifRing {
     }
 
     pub fn alert(&mut self, a: Alert) {
-        self.push(a.severity, a.category, &a.title, &a.body, Some(a.view));
+        self.push_for(a.severity, a.category, &a.title, &a.body, Some(a.view), a.account);
     }
 
     /// Raise `a` when the condition `key` begins, not again while it holds.

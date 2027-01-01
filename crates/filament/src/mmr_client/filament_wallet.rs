@@ -10,6 +10,7 @@ use bitcoin::secp256k1::SecretKey;
 use network_common::transaction::invoice_commitment::{
     build_invoice_commitment_extension, InvoiceCommitmentInput,
 };
+use network_common::common::coinbase_maturity::is_coinbase_output_index;
 use network_common::transaction::types::{Transaction, TxInput, TxOutput};
 use crate::wallet::transaction_builder::{with_short_recipient, SchnorrSigner};
 
@@ -66,6 +67,9 @@ pub struct UtxoEntry {
     pub value: f64,       // coins
     pub confirmations: u32,
     pub coinbase: bool,
+    /// Blocks until nodes accept a spend of this block reward; 0 = spendable now.
+    #[serde(default)]
+    pub matures_in: u32,
     pub shard_id: u16,
     /// The output is on the beacon chain (`shard_id` is then 0 and meaningless).
     #[serde(default)]
@@ -340,13 +344,16 @@ async fn fetch_indexer_wallet(
         for u in page.get("utxos")?.as_array()? {
             let Some((beacon, shard_id)) = chain_of(u) else { continue };
             let height = u.get("height")?.as_u64()? as u32;
+            let output_idx = u.get("output_idx")?.as_u64()? as u16;
             let tip = tips.get(&(beacon, shard_id)).copied().unwrap_or(height);
             utxos.push(UtxoEntry {
                 height,
-                output_idx: u.get("output_idx")?.as_u64()? as u16,
+                output_idx,
                 value: u.get("value")?.as_u64()? as f64 / ATOMS_PER_COIN,
                 confirmations: tip.saturating_sub(height) + 1,
-                coinbase: false,
+                // The position alone tells a block reward (consensus rule CB-2).
+                coinbase: is_coinbase_output_index(output_idx),
+                matures_in: 0,
                 shard_id,
                 beacon,
             });
@@ -426,6 +433,26 @@ impl FilamentWallet {
             f2f_seckey,
             f2f_pubkey,
             signing_key: None,
+        }
+    }
+
+    /// What a request to a provider or a node needs of this wallet (address, key, endpoints), without
+    /// coins and history. Take it under the wallet's lock and release the lock before asking the
+    /// network: a slow answer must not stop the rest of the wallet (CR-143).
+    pub fn request_copy(&self) -> Self {
+        Self {
+            address: self.address.clone(),
+            utxos: Vec::new(),
+            history: Vec::new(),
+            keystone_endpoints: self.keystone_endpoints.clone(),
+            unreached_endpoints: Vec::new(),
+            indexer_endpoints: self.indexer_endpoints.clone(),
+            indexer_balance: None,
+            holds: self.holds.clone(),
+            http: self.http.clone(),
+            f2f_seckey: self.f2f_seckey,
+            f2f_pubkey: self.f2f_pubkey,
+            signing_key: self.signing_key,
         }
     }
 
@@ -562,6 +589,18 @@ impl FilamentWallet {
         Ok(())
     }
 
+    /// The key in `hex` (64 characters) if it is the key of this wallet's address. Errors never repeat the input.
+    pub fn key_for_this_address(&self, hex: &str) -> Result<SecretKey, String> {
+        use bitcoin::secp256k1::{Keypair, Secp256k1};
+        let raw = hex::decode(hex).ok().filter(|b| b.len() == 32).ok_or("the secret key must be 64 hex characters")?;
+        let key = SecretKey::from_slice(&raw).map_err(|_| "this is not a valid secret key")?;
+        let address = hex::encode(Keypair::from_secret_key(&Secp256k1::new(), &key).x_only_public_key().0.serialize());
+        if !self.address.eq_ignore_ascii_case(&address) {
+            return Err("this secret key belongs to another address, not to the active account".into());
+        }
+        Ok(key)
+    }
+
     /// Drop the spending key from memory (lock). The address stays.
     pub fn detach_signing_key(&mut self) {
         self.signing_key = None;
@@ -690,7 +729,10 @@ impl FilamentWallet {
         };
 
         // Adopt the freshest (highest max-height) response.
-        if let Some((_, utxos, history, _, bal)) = candidates.into_iter().max_by_key(|c| c.3) {
+        if let Some((_, mut utxos, history, _, bal)) = candidates.into_iter().max_by_key(|c| c.3) {
+            for u in &mut utxos {
+                u.matures_in = self.holds.matures_in(u);
+            }
             self.utxos = utxos;
             self.history = history;
             self.indexer_balance = bal;
@@ -739,7 +781,7 @@ impl FilamentWallet {
         fallback
     }
 
-    /// Select UTXOs for a given spend amount (FA-6). With `Some(shard)` only that shard's
+    /// Select UTXOs for a given spend amount (FA-6). Block rewards that are not mature yet are left out. With `Some(shard)` only that shard's
     /// outputs are used: shards are independent ledgers, so one
     /// transaction can never spend outputs of two chains. (It used to fall back to other
     /// shards, building transactions no node accepts — fixed Oct 30, 2026.)
@@ -768,7 +810,7 @@ impl FilamentWallet {
 
         // That shard only, largest first.
         let mut sorted: Vec<&UtxoEntry> = self.utxos.iter()
-            .filter(|u| u.confirmations >= 1)
+            .filter(|u| u.confirmations >= 1 && u.matures_in == 0)
             .filter(|u| keep(u))
             .collect();
         // Coins of an earlier payment that is not in a block yet are not free, though the indexer lists them.
@@ -807,7 +849,7 @@ impl FilamentWallet {
     pub fn spendable_atoms_on_shard(&self, shard_id: u16) -> u64 {
         self.utxos
             .iter()
-            .filter(|u| !u.beacon && u.shard_id == shard_id && u.confirmations >= 1 && !self.holds.holds(u))
+            .filter(|u| !u.beacon && u.shard_id == shard_id && u.confirmations >= 1 && u.matures_in == 0 && !self.holds.holds(u))
             .map(|u| (u.value * ATOMS_PER_COIN).round() as u64)
             .sum()
     }
@@ -927,7 +969,7 @@ impl FilamentWallet {
     /// and sends nothing. `current_height` is the shard's verified tip (TE-1 locktime, TE-2
     /// expiry); the txid returned is the one the node reports.
     pub async fn submit_transaction(&self, req: &SendRequest, current_height: u32) -> Result<SendResponse, String> {
-        self.submit_transaction_capped(req, current_height, None).await
+        self.submit_transaction_capped(req, current_height, None, None).await
     }
 
     /// [`Self::submit_transaction`] with an upper bound on the expiry (SAM-12c, see `prepare_hinted_send`).
@@ -936,8 +978,9 @@ impl FilamentWallet {
         req: &SendRequest,
         current_height: u32,
         expiry_cap: Option<u32>,
+        one_time_key: Option<SecretKey>,
     ) -> Result<SendResponse, String> {
-        let (signed, held) = self.sign_send_held(req, current_height, None, expiry_cap)?;
+        let (signed, held) = self.sign_send_held_with(req, current_height, None, expiry_cap, one_time_key)?;
         let answer = crate::mmr_client::keystone_submit::submit_raw_tx(
             &self.http,
             &self.keystone_endpoints,
@@ -958,8 +1001,22 @@ impl FilamentWallet {
         invoice_commitment: Option<&InvoiceCommitmentInput>,
         expiry_cap: Option<u32>,
     ) -> Result<(SignedSend, HeldCoins), String> {
+        self.sign_send_held_with(req, current_height, invoice_commitment, expiry_cap, None)
+    }
+
+    /// [`Self::sign_send_held`] with a key for this payment only (a watch-only account), from
+    /// [`Self::key_for_this_address`]. `None` signs with the wallet's held key.
+    pub fn sign_send_held_with(
+        &self,
+        req: &SendRequest,
+        current_height: u32,
+        invoice_commitment: Option<&InvoiceCommitmentInput>,
+        expiry_cap: Option<u32>,
+        one_time_key: Option<SecretKey>,
+    ) -> Result<(SignedSend, HeldCoins), String> {
         let _one = self.holds.select_one_at_a_time();
-        let signed = self.sign_send_capped(req, current_height, invoice_commitment, expiry_cap)?;
+        let key = one_time_key.or(self.signing_key);
+        let signed = self.sign_send_keyed(req, current_height, invoice_commitment, expiry_cap, key)?;
         let held = self.holds.hold_attempt(&signed.tx, (!req.beacon).then_some(req.shard_id));
         Ok((signed, held))
     }
@@ -1008,8 +1065,18 @@ impl FilamentWallet {
         invoice_commitment: Option<&InvoiceCommitmentInput>,
         expiry_cap: Option<u32>,
     ) -> Result<SignedSend, String> {
-        let key = self
-            .signing_key
+        self.sign_send_keyed(req, current_height, invoice_commitment, expiry_cap, self.signing_key)
+    }
+
+    fn sign_send_keyed(
+        &self,
+        req: &SendRequest,
+        current_height: u32,
+        invoice_commitment: Option<&InvoiceCommitmentInput>,
+        expiry_cap: Option<u32>,
+        key: Option<SecretKey>,
+    ) -> Result<SignedSend, String> {
+        let key = key
             .ok_or("no signing key attached — unlock the hot key (desktop) or start Filament with --signing-key-file")?;
         let selected = if req.beacon {
             self.select_beacon_utxos(req.amount_atoms, req.fee_atoms)?
@@ -1186,6 +1253,7 @@ mod invoice_commitment_sign_tests {
             value: coins,
             confirmations: 10,
             coinbase: false,
+            matures_in: 0,
             shard_id,
             beacon: false,
         }
@@ -1489,8 +1557,14 @@ mod indexer_refresh_tests {
         let mut w = FilamentWallet::new(addr.clone(), None);
         assert!(w.refresh_from_keystone().await.unwrap().responded.is_empty(), "no indexer configured → no-op");
         w.set_indexer_endpoints(vec![ep.clone()]);
+        w.coin_holds().set_maturity(64, 16);
         let out = w.refresh_from_keystone().await.unwrap();
         assert_eq!(out.responded, vec![ep]);
+        // CR-80: output 0 of a block is its reward; 20 of 64 blocks have passed.
+        assert_eq!(
+            w.utxos().iter().map(|u| (u.coinbase, u.matures_in)).collect::<Vec<_>>(),
+            [(true, 44), (false, 0), (false, 0)]
+        );
         let u: Vec<(u32, u16, u32, u16, bool)> =
             w.utxos().iter().map(|u| (u.height, u.output_idx, u.confirmations, u.shard_id, u.beacon)).collect();
         assert_eq!(
@@ -1630,7 +1704,7 @@ mod endpoint_gate_tests {
         ).x_only_public_key().0.serialize();
         let mut wallet = FilamentWallet::new(hex::encode(me), None);
         wallet.attach_hot_key(key).unwrap();
-        wallet.set_utxos(vec![UtxoEntry { height: 10, output_idx: 0, value: 2.0, confirmations: 10, coinbase: false, shard_id: 0, beacon: false }]);
+        wallet.set_utxos(vec![UtxoEntry { height: 10, output_idx: 0, value: 2.0, confirmations: 10, coinbase: false, matures_in: 0, shard_id: 0, beacon: false }]);
         let req = SendRequest { to: hex::encode(payee), amount_atoms: 100_000_000, fee_atoms: 10_000, shard_id: 0, beacon: false, short_slot_id: Some(7) };
         let uncapped = wallet.sign_send(&req, 50, None).unwrap();
         assert_eq!(uncapped.tx.expiration_height, 194);

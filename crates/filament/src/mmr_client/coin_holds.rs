@@ -10,6 +10,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use network_common::common::coinbase_maturity::{beacon_coinbase_maturity, shard_coinbase_maturity};
 use network_common::transaction::Transaction;
 use serde::{Deserialize, Serialize};
 
@@ -46,6 +47,8 @@ struct State {
     /// The beacon genesis hash (hex) of the network the coins are on, when known.
     network: Option<String>,
     file: Option<PathBuf>,
+    /// Blocks a block reward waits before it can be spent: (beacon, shards). `None` until the network is known.
+    maturity: Option<(u32, u32)>,
 }
 
 /// `coin_holds.json`: the coins of accepted payments.
@@ -114,6 +117,20 @@ impl CoinHolds {
         if changed || !s.holds.is_empty() {
             s.save();
         }
+    }
+
+    /// The waiting time of block rewards on this network, from its genesis settings.
+    pub fn set_maturity(&self, epoch_length: u32, shard_calibration: u32) {
+        locked(&self.state).maturity =
+            Some((beacon_coinbase_maturity(epoch_length), shard_coinbase_maturity(epoch_length, shard_calibration)));
+    }
+
+    /// Blocks until nodes accept a spend of `u` (0 = now). Their rule: the tip is at least the maturity above the
+    /// height of the reward.
+    pub fn matures_in(&self, u: &UtxoEntry) -> u32 {
+        let Some((beacon, shard)) = locked(&self.state).maturity.filter(|_| u.coinbase) else { return 0 };
+        let maturity = if u.beacon { beacon } else { shard };
+        maturity.saturating_sub(u.confirmations.saturating_sub(1))
     }
 
     /// Keep this while selecting, signing and holding, so that two payments cannot pick the same coins.
@@ -211,7 +228,7 @@ mod tests {
     const COIN: u64 = 100_000_000;
 
     fn utxo(shard_id: u16, height: u32, coins: f64) -> UtxoEntry {
-        UtxoEntry { height, output_idx: 0, value: coins, confirmations: 3, coinbase: false, shard_id, beacon: false }
+        UtxoEntry { height, output_idx: 0, value: coins, confirmations: 3, coinbase: false, matures_in: 0, shard_id, beacon: false }
     }
 
     fn wallet(utxos: Vec<UtxoEntry>) -> FilamentWallet {
@@ -309,6 +326,25 @@ mod tests {
     }
 
     /// The desktop app has no sent-transaction record: a file remembers the coins of its accepted payments.
+    /// CR-80: a block reward is not picked before nodes accept it; other coins and mature rewards are.
+    #[test]
+    fn a_block_reward_waits_until_it_is_mature() {
+        let holds = CoinHolds::default();
+        let coin = |confirmations, coinbase, beacon| UtxoEntry { confirmations, coinbase, beacon, ..utxo(0, 100, 1.0) };
+        assert_eq!(holds.matures_in(&coin(1, true, false)), 0, "network not known yet");
+        holds.set_maturity(64, 16); // beacon 4 blocks, shards 64
+        assert_eq!([1, 4, 5].map(|c| holds.matures_in(&coin(c, true, true))), [4, 1, 0]);
+        assert_eq!([1, 64, 65].map(|c| holds.matures_in(&coin(c, true, false))), [64, 1, 0]);
+        assert_eq!(holds.matures_in(&coin(1, false, false)), 0, "not a reward");
+
+        let fresh = UtxoEntry { matures_in: 3, ..utxo(0, 10, 5.0) };
+        let w = wallet(vec![fresh, utxo(0, 11, 1.0)]);
+        let picked = w.select_utxos_for_amount(50_000_000, 1_000, Some(0)).unwrap();
+        assert_eq!(picked.iter().map(|u| u.height).collect::<Vec<_>>(), [11], "the larger coin is an immature reward");
+        assert!(w.select_utxos_for_amount(200_000_000, 1_000, Some(0)).is_err());
+        assert_eq!(w.spendable_atoms_on_shard(0), 100_000_000);
+    }
+
     #[test]
     fn a_file_holds_coins_over_a_restart_on_the_same_network_only() {
         let dir = tempfile::tempdir().unwrap();

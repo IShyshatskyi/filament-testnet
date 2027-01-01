@@ -391,3 +391,32 @@ impl ShardGenesisConfig {
         u128_to_rbits((d_beacon / cal).max(1))
     }
 }
+/// Blocks a beacon coinbase output waits before it can be spent, from the network's epoch length.
+pub fn beacon_coinbase_maturity(epoch_length: u32) -> u32 {
+    (epoch_length / 256).max(1) * 4
+}
+
+/// The same wait for a shard coinbase output, in shard blocks.
+pub fn shard_coinbase_maturity(epoch_length: u32, shard_calibration: u32) -> u32 {
+    beacon_coinbase_maturity(epoch_length) * shard_calibration
+}
+
+/// Is this output of a block a coinbase output? Every block has one reward output, at index 0; the
+/// premine outputs of block 0 follow it and are ordinary outputs.
+pub fn is_coinbase_output_index(output_idx: u16) -> bool {
+    output_idx == 0
+}
+
+#[cfg(test)]
+mod coinbase_maturity_tests {
+    use super::*;
+
+    #[test]
+    fn maturity_follows_the_epoch_length() {
+        for (epoch, beacon, shard) in [(64, 4, 64), (256, 4, 64), (4096, 64, 1024)] {
+            assert_eq!((beacon_coinbase_maturity(epoch), shard_coinbase_maturity(epoch, 16)), (beacon, shard));
+        }
+        assert!(is_coinbase_output_index(0) && !is_coinbase_output_index(1));
+    }
+}
+

@@ -23,6 +23,12 @@ function useSentList() {
   return { ...data, reload: () => setBump(b => b + 1) };
 }
 
+/** The contact's name with the short address after it, or the short address alone. */
+function PayeeName({ address }) {
+  const name = contactName(useContacts(), address);
+  return name ? <span title={address}><strong dir="auto">{name}</strong> <span className="dim">{shortHash(address)}</span></span> : <span title={address}>{shortHash(address)}</span>;
+}
+
 const sentCoins = tx => (tx.amount_atoms == null ? tr('common.notAvailable') : fmtCoins(tx.amount_atoms / 1e8, 4, tx.beacon ? 'Beacon Coin' : 'Shard Coin'));
 const sentAtoms = v => (v == null ? tr('common.notAvailable') : tr('sent.atoms', { atoms: Number(v).toLocaleString('en-US') }));
 const sentAgeOf = tx => sentAge(tx.created_at_ms ? (Date.now() - tx.created_at_ms) / 1000 : null);
@@ -98,6 +104,7 @@ function SentRebroadcast({ detail, onDone }) {
     <section className="stx-choice" aria-label={tr('sent.again.title')}>
       <h3>{tr('sent.again.title')}</h3>
       <p className="stx-choice-text">{tr('sent.again.text')}</p>
+      {(detail.stuck?.actions || []).includes('replace') && <div className="stx-notice">{tr('sent.again.final')}</div>}
       <SentNodePicker nodes={nodes} selected={selected} onChange={setSelected} marks />
       <div className="stx-actions">
         <button type="button" className="toolbtn primary" onClick={send} disabled={busy || !selected.length}>{busy ? tr('send.sending') : tr('sent.again.submit')}</button>
@@ -225,7 +232,7 @@ function SentFixDrawer({ txid, onClose, onChanged }) {
         {tx && <>
           <dl className="stx-summary">
             <div><dt>{tr('sent.col.tx')}</dt><dd><span className="mono">{shortHash(tx.txid)}</span> <CopyButton text={tx.txid} aria-label={tr('sent.copyTxid')} /></dd></div>
-            <div><dt>{tr('sent.col.to')}</dt><dd className="mono">{shortHash(tx.to)}</dd></div>
+            <div><dt>{tr('sent.col.to')}</dt><dd className="mono"><PayeeName address={tx.to} /></dd></div>
             <div><dt>{tr('wallet.col.amount')}</dt><dd className="mono">{sentCoins(tx)}</dd></div>
             <div><dt>{tr('send.feeRow')}</dt><dd>{sentAtoms(tx.fee_atoms)}</dd></div>
             <div><dt>{tr('sent.col.age')}</dt><dd>{sentAgeOf(tx)}</dd></div>
@@ -256,7 +263,7 @@ function SentRow({ tx, onFix }) {
     <tr className={tx.stage === 'stuck' ? 'stx-stuck-row' : ''}>
       <td className="mono">{shortHash(tx.txid)}
         {tx.replaces && <div className="stx-replaces">{tr('sent.replaces', { txid: shortHash(tx.replaces) })}</div>}</td>
-      <td className="mono">{shortHash(tx.to)}</td>
+      <td className="mono"><PayeeName address={tx.to} /></td>
       <td className="mono">{sentCoins(tx)}</td>
       <td className="dim">{sentAtoms(tx.fee_atoms)}</td>
       <td className="dim">{sentAgeOf(tx)}</td>

@@ -569,7 +569,13 @@ pub enum ClientEvent {
         heaviest_height: u32,
     },
 
-    /// Hard disagreement may clear: heaviest tip is now pow-checked.
+    /// No chain is in dispute any more: the peers agree, or Filament holds the checked heaviest tip.
+    PeerDisagreementCleared {
+        chain_label: String,
+        reason: String,
+    },
+
+    /// The heaviest tip in dispute is now pow-checked. The disagreement itself may go on.
     DivergencePowChecked {
         chain_label: String,
         reason: String,
@@ -1004,11 +1010,6 @@ impl MultiChainClient {
         self.thin_shards.get(&shard_id)?.anchor.map(|a| <[u8; 32]>::from(a.root))
     }
 
-    /// Thin sync saw two Keystones on different chains for a shard.
-    pub async fn report_shard_disagreement(&self, verified_peers: Vec<(String, u128, u32)>) {
-        self.emit_event(ClientEvent::PeerDisagreement { chain_type: ChainType::Shard, verified_peers }).await;
-    }
-
     /// Access the tip-divergence escalation registry (tests / sync loop).
     pub fn divergence_escalation_mut(
         &mut self,
@@ -1016,66 +1017,94 @@ impl MultiChainClient {
         &mut self.divergence_escalation
     }
 
-    /// Begin escalation after a disagreement warn (idempotent for same heaviest tip).
-    pub async fn begin_divergence_escalation(
+    /// Verified peers are on different chains. Tells the user and prepares the check of the heaviest
+    /// tip. `local` is the height and root of the tip Filament holds, `roots` those of `verified_peers`
+    /// (may be empty). Returns `true` when `execute_planned_action` has something to do.
+    pub async fn note_disagreement(
         &mut self,
         chain: super::divergence_escalation::EscalationChain,
-        verified_peers: &[(String, u128, u32)],
-        local_height: u32,
-    ) {
-        use super::divergence_escalation::claims_from_verified_peers;
-        let claims = claims_from_verified_peers(verified_peers);
-        let cached = self
-            .divergence_escalation
-            .get(chain)
-            .and_then(|s| s.cached_weight);
-        let (label, phase, reason, peer, height) = {
-            let st = self
-                .divergence_escalation
-                .begin(chain, claims, local_height, cached);
-            (
-                st.chain.label(),
-                format!("{:?}", st.phase).to_ascii_lowercase(),
-                st.last_reason.clone(),
-                st.heaviest_peer.clone(),
-                st.heaviest_height,
-            )
+        verified_peers: Vec<(String, u128, u32)>,
+        roots: &[[u8; 32]],
+        local: (u32, Option<[u8; 32]>),
+    ) -> bool {
+        use super::divergence_escalation::{claims_from_verified_peers, EscalationChain};
+        let mut claims = claims_from_verified_peers(&verified_peers);
+        for (c, r) in claims.iter_mut().zip(roots) {
+            c.root = Some(*r);
+        }
+        let st = self.divergence_escalation.begin(chain, claims, local.0, local.1).clone();
+        if st.is_settled() {
+            // The heaviest tip is checked and ours: nothing to warn about.
+            self.disagreement_over(chain, "heaviest tip checked and adopted").await;
+            return false;
+        }
+        self.divergence_escalation.mark_open(chain);
+        let chain_type = match chain {
+            EscalationChain::Beacon => ChainType::Beacon,
+            EscalationChain::Shard(_) => ChainType::Shard,
         };
-        let _ = self
-            .emit_event(ClientEvent::DivergenceEscalation {
-                chain_label: label,
-                phase,
-                reason,
-                heaviest_peer: peer,
-                heaviest_height: height,
-            })
-            .await;
-        // Ladder I/O is driven by `execute_planned_action` (filament_server);
-        // do not call `plan_next` here or the first ForkProof step is skipped.
-    }
-
-    /// Mark the chain pow-checked and emit clear signal for the disagreement UI.
-    pub async fn mark_divergence_pow_checked(
-        &mut self,
-        chain: super::divergence_escalation::EscalationChain,
-        reason: impl Into<String>,
-    ) {
-        let reason = reason.into();
-        let (label, peer, height) = {
-            self.divergence_escalation.mark_pow_checked(chain, reason.clone());
-            match self.divergence_escalation.get(chain) {
-                Some(st) => (st.chain.label(), st.heaviest_peer.clone(), st.heaviest_height),
-                None => return,
-            }
-        };
-        self.emit_event(ClientEvent::DivergencePowChecked {
-            chain_label: label,
-            reason,
-            heaviest_peer: peer,
-            heaviest_height: height,
+        self.emit_event(ClientEvent::PeerDisagreement { chain_type, verified_peers }).await;
+        self.emit_event(ClientEvent::DivergenceEscalation {
+            chain_label: st.chain.label(),
+            phase: st.phase.as_str().into(),
+            reason: st.last_reason.clone(),
+            heaviest_peer: st.heaviest_peer.clone(),
+            heaviest_height: st.heaviest_height,
         })
         .await;
-        let _ = self.divergence_escalation.clear_if_pow_checked(chain);
+        st.is_active()
+    }
+
+    /// The peers agree again on `chain`, or Filament holds the checked heaviest tip. The message goes
+    /// when no other chain is in dispute.
+    pub async fn disagreement_over(
+        &mut self,
+        chain: super::divergence_escalation::EscalationChain,
+        reason: &str,
+    ) {
+        if self.divergence_escalation.close(chain) {
+            self.emit_event(ClientEvent::PeerDisagreementCleared {
+                chain_label: chain.label(),
+                reason: reason.into(),
+            })
+            .await;
+        }
+    }
+
+    /// Take over the result of `execute_planned_action`, which ran on `state`, a copy.
+    pub async fn finish_divergence_step(
+        &mut self,
+        state: super::divergence_escalation::EscalationState,
+        outcome: super::divergence_escalation::LadderOutcome,
+    ) {
+        use super::divergence_escalation::LadderOutcome;
+        let chain = state.chain;
+        let (chain_label, heaviest_peer, heaviest_height) =
+            (chain.label(), state.heaviest_peer.clone(), state.heaviest_height);
+        if !self.divergence_escalation.store_result(state) {
+            return; // the disputed tip changed while the requests ran
+        }
+        let event = match outcome {
+            LadderOutcome::PowChecked { reason } => {
+                log::info!("divergence escalation: {chain:?} pow-checked ({reason})");
+                ClientEvent::DivergencePowChecked { chain_label, reason, heaviest_peer, heaviest_height }
+            }
+            LadderOutcome::Failed { reason } => {
+                log::warn!("divergence escalation: {chain:?} failed ({reason})");
+                ClientEvent::DivergenceEscalation { chain_label, phase: "failed".into(), reason, heaviest_peer, heaviest_height }
+            }
+            LadderOutcome::Pending { reason, phase } => ClientEvent::DivergenceEscalation {
+                chain_label,
+                phase: phase.as_str().into(),
+                reason,
+                heaviest_peer,
+                heaviest_height,
+            },
+        };
+        self.emit_event(event).await;
+        if self.divergence_escalation.get(chain).is_some_and(|s| s.is_settled()) {
+            self.disagreement_over(chain, "heaviest tip checked and adopted").await;
+        }
     }
 
     /// Beacon tip height: the thin state when thin sync is running, else the
@@ -1085,12 +1114,6 @@ impl MultiChainClient {
             return slot.tip_height();
         }
         self.get_beacon_state().await.map(|st| st.tip.height()).unwrap_or(0)
-    }
-
-    /// Thin sync saw two Keystones on different chains (same event the
-    /// full-summary reconcile emits).
-    pub async fn report_beacon_disagreement(&self, verified_peers: Vec<(String, u128, u32)>) {
-        self.emit_event(ClientEvent::PeerDisagreement { chain_type: ChainType::Beacon, verified_peers }).await;
     }
 
     /// Bitcoin anchor hash used to verify inclusion proofs (beacon genesis).
@@ -1750,6 +1773,8 @@ impl MultiChainClient {
             .iter()
             .map(|(id, w, h, _)| (id.clone(), *w, *h))
             .collect();
+        let roots: Vec<[u8; 32]> =
+            candidates.iter().map(|(_, _, _, s)| s.recent_blocks_proof.root.into()).collect();
         let (winner_idx, disagreement) =
             pick_reconciliation_winner(&verified_peers, disagreement_height_tolerance);
 
@@ -1773,23 +1798,13 @@ impl MultiChainClient {
             verified_peers,
         };
 
+        let chain = super::divergence_escalation::EscalationChain::Beacon;
         if outcome.disagreement {
-            self.emit_event(ClientEvent::PeerDisagreement {
-                chain_type: ChainType::Beacon,
-                verified_peers: outcome.verified_peers.clone(),
-            })
-            .await;
-            let local_h = self
-                .beacon
-                .as_ref()
-                .map(|b| b.state().height())
-                .unwrap_or(0);
-            self.begin_divergence_escalation(
-                super::divergence_escalation::EscalationChain::Beacon,
-                &outcome.verified_peers,
-                local_h,
-            )
-            .await;
+            let local = self.beacon.as_ref().map(|b| b.state()).map(|st| (st.height(), Some(st.mmr_root_bytes())));
+            self.note_disagreement(chain, outcome.verified_peers.clone(), &roots, local.unwrap_or((0, None))).await;
+        } else if outcome.winning_peer.is_some() && self.thin_beacon.is_none() {
+            // With thin sync, its round decides (it compares the chains, not only the heights).
+            self.disagreement_over(chain, "peers agree").await;
         }
 
         Ok(outcome)
@@ -1829,6 +1844,8 @@ impl MultiChainClient {
             .iter()
             .map(|(id, w, h, _)| (id.clone(), *w, *h))
             .collect();
+        let roots: Vec<[u8; 32]> =
+            candidates.iter().map(|(_, _, _, s)| s.recent_blocks_proof.root.into()).collect();
         let (winner_idx, disagreement) =
             pick_reconciliation_winner(&verified_peers, disagreement_height_tolerance);
 
@@ -1852,24 +1869,14 @@ impl MultiChainClient {
             verified_peers,
         };
 
+        let sid = u16::try_from(shard_id).unwrap_or(u16::MAX);
+        let chain = super::divergence_escalation::EscalationChain::Shard(sid);
         if outcome.disagreement {
-            self.emit_event(ClientEvent::PeerDisagreement {
-                chain_type: ChainType::Shard,
-                verified_peers: outcome.verified_peers.clone(),
-            })
-            .await;
-            let local_h = self
-                .shards
-                .get(&shard_id)
-                .map(|h| h.state().height())
-                .unwrap_or(0);
-            let sid = u16::try_from(shard_id).unwrap_or(u16::MAX);
-            self.begin_divergence_escalation(
-                super::divergence_escalation::EscalationChain::Shard(sid),
-                &outcome.verified_peers,
-                local_h,
-            )
-            .await;
+            let local = self.shards.get(&shard_id).map(|h| h.state()).map(|st| (st.height(), Some(st.mmr_root_bytes())));
+            self.note_disagreement(chain, outcome.verified_peers.clone(), &roots, local.unwrap_or((0, None))).await;
+        } else if outcome.winning_peer.is_some() && !self.thin_shards.contains_key(&sid) {
+            // With thin sync, its round decides (it compares the chains, not only the heights).
+            self.disagreement_over(chain, "peers agree").await;
         }
 
         Ok(outcome)

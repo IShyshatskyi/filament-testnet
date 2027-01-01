@@ -6,7 +6,9 @@
 //! per transaction. A light client proves that an output is in a block by receiving the owning
 //! transaction's slices, recomputing its leaf, and walking a path to that root.
 
-use crate::transaction_impl::{ExtensionRecord, FlatInput, FlatOutput, WitnessEntry};
+use crate::short_addr::{compact_flat_tx_size_bytes, find_short_addr_hints};
+use crate::transaction_impl::{ExtensionRecord, FlatInput, FlatOutput, Transaction, WitnessEntry};
+use crate::txid::{CONSENSUS_EXT_VALIDITY_WINDOW, VALIDITY_EXTENSION_PAYLOAD_LEN};
 use serde::{Deserialize, Serialize};
 
 /// Consensus extension type of the shard coinbase "rule amount" marker.
@@ -120,6 +122,22 @@ pub struct ShardBlockBody {
 }
 
 impl ShardBlockBody {
+    /// Bytes one transaction adds to a compact block body; the minimum fee counts these. The validity
+    /// window is a record of its own, and every input has a witness entry (empty when it is missing).
+    pub fn tx_wire_size(tx: &Transaction) -> usize {
+        let mut witnesses = tx.witnesses.clone();
+        witnesses.resize_with(tx.inputs.len(), || WitnessEntry { witness_data: Vec::new() });
+        let carried: Vec<_> =
+            tx.extensions.iter().filter(|e| e.header.extension_type != CONSENSUS_EXT_VALIDITY_WINDOW).cloned().collect();
+        let hints = find_short_addr_hints(&carried, tx.outputs.len()).ok().flatten();
+        let window = tx.version != 1 || tx.locktime != 0 || tx.expiration_height != 0;
+        let window_bytes = if window { ExtensionRecord::HEADER_SIZE + VALIDITY_EXTENSION_PAYLOAD_LEN } else { 0 };
+        let rest = compact_flat_tx_size_bytes(
+            tx.outputs.len() as u32, tx.inputs.len() as u32, &witnesses, &carried, hints.as_ref(),
+        );
+        rest as usize + window_bytes
+    }
+
     /// Leaf of transaction `idx`. A slice that lies outside its vector hashes as if absent.
     pub fn tx_leaf_hash(&self, idx: usize) -> Option<[u8; 32]> {
         let d = self.descriptors.get(idx)?;
@@ -312,5 +330,41 @@ mod beacon_epoch_record_proof_tests {
         let mut short = proof;
         short.payload.pop();
         assert!(short.verify(&root).is_none());
+    }
+}
+
+#[cfg(test)]
+mod tx_size_tests {
+    use super::*;
+    use crate::short_addr::{ShortAddrHint, ShortAddrHints};
+    use crate::transaction_impl::{TxInput, TxOutput};
+
+    /// The same cases and numbers hold for the node's implementation.
+    #[test]
+    fn transaction_size_counts_every_byte_the_body_holds() {
+        let tx = |outs: usize, ins: u32, signed: bool, locktime: u32| {
+            let mut t = Transaction::new(1, locktime);
+            for i in 0..ins {
+                t.add_input(TxInput { prev_height: 1 + i, prev_output_idx: 0 });
+                if signed {
+                    t.witnesses.push(WitnessEntry { witness_data: vec![0; 65] });
+                }
+            }
+            for _ in 0..outs {
+                t.add_output(TxOutput { value: 5, recipient: [7; 32] });
+            }
+            t
+        };
+        let hint = |t: &mut Transaction| {
+            t.extensions.push(ShortAddrHints::new(vec![ShortAddrHint { out_idx: 0, slot_id: 7 }]).unwrap().to_extension())
+        };
+        assert_eq!(ShardBlockBody::tx_wire_size(&tx(1, 1, true, 0)), 143);
+        assert_eq!(ShardBlockBody::tx_wire_size(&tx(1, 1, true, 9)), 160, "validity window");
+        assert_eq!(ShardBlockBody::tx_wire_size(&tx(1, 2, false, 0)), 88, "missing witnesses are empty entries");
+        let mut hinted = tx(2, 1, true, 9);
+        hint(&mut hinted);
+        assert_eq!(ShardBlockBody::tx_wire_size(&hinted), 180);
+        hint(&mut hinted); // two hint records are malformed: no output is short
+        assert_eq!(ShardBlockBody::tx_wire_size(&hinted), 224);
     }
 }

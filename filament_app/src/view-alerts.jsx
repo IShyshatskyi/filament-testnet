@@ -2,8 +2,12 @@
 
 function ViewAlerts({ state }) {
   const [filter, setFilter] = React.useState('all');
+  const [account, setAccount] = React.useState('all');
+  const { items: accounts } = useAccounts();
+  const known = (accounts || []).filter(a => !isEmptyAddress(a.address));
+  const nameOf = address => { const a = known.find(k => k.address === address); return a ? acctLabel(a) : address.slice(0, 8) + '…'; };
   const [dismissed, setDismissed] = React.useState(new Set());
-  const alerts = (state.alerts || []).filter(a => !dismissed.has(a.id));
+  const alerts = alertsForAccount(state.alerts, account).filter(a => !dismissed.has(a.id));
   const visible = alerts.filter(a => filter === 'all' || a.severity === filter);
 
   const dismiss    = id => setDismissed(prev => new Set([...prev, id]));
@@ -17,6 +21,15 @@ function ViewAlerts({ state }) {
       title={tr('app.nav.alerts')}
       right={
         <>
+          {known.length > 0 && (
+            <label className="acct-switch">
+              <Icon name="wallet" size={12} />
+              <select value={account} aria-label={tr('alert.account')} onChange={e => setAccount(e.target.value)}>
+                <option value="all">{tr('alert.allAccounts')}</option>
+                {known.map(a => <option key={a.id} value={a.address}>{acctLabel(a)}</option>)}
+              </select>
+            </label>
+          )}
           <div className="sb-seg">
             {FILTERS.map(f => (
               <button key={f} type="button" className={filter === f ? 'active' : ''}
@@ -66,6 +79,7 @@ function ViewAlerts({ state }) {
                   <div style={{ fontSize: 10.5, color: 'var(--fg-5)', marginTop: 2 }}>
                     {knownWord(`alert.cat.${a.category || 'system'}`, a.category)} ·{' '}
                     {new Date(a.ts_ms).toLocaleTimeString()}
+                    {a.account && <> · <span dir="auto" title={a.account}>{nameOf(a.account)}</span></>}
                     {a.view_hint && (
                       <>
                         {' · '}

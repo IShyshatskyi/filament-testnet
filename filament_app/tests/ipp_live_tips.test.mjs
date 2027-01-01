@@ -67,6 +67,25 @@ test('inbox rows fall back to the tip verified at check time, else n/a', () => {
   assert.equal(helpers.ippLiveIncomingFromInbox([row(0, 41)], live)[0].tipHeight, 50);
 });
 
+test('an inbox row shows what the nodes say about its payment (CR-142)', () => {
+  const none = helpers.ippTipsFromState({ chains: [] });
+  const map = (on_chain, local_status = 'verified') => helpers.ippLiveIncomingFromInbox([{
+    payment_request_id: 'r', provider_pk_hex: 'ab'.repeat(32), sender_pk_hex: 'cd'.repeat(32), provider_url: 'https://p.example',
+    local_status, on_chain, commitment: { chain_id: 1, amount_atoms: 1e8, fee_atoms: 0, settlement: 'crypto' },
+  }], none)[0];
+  const early = map({ state: 'received', height: 70, confirmations: 3, final: false });
+  assert.deepEqual([early.providerStep, early.chainStep, early.paidHeight, early.confirmations], ['released', 'in_block', 70, 3]);
+  assert.equal(map({ state: 'received', height: 70, confirmations: 300, final: true }).chainStep, 'confirmed');
+  for (const state of ['pending', 'unknown', 'spent_elsewhere']) {
+    const r = map({ state });
+    assert.deepEqual([r.providerStep, r.chainStep, r.onChain], ['committed', null, state], state);
+  }
+  // A service that does not report it: not known, never "received".
+  assert.deepEqual([map(undefined).onChain, map(undefined).chainStep], ['unknown', null]);
+  // "No longer completes" needs the nodes to say the payment is not on chain.
+  assert.match(shared, /const settleLapsed = pastSettle && pay\.onChain === 'pending';/);
+});
+
 test('live open dialog refuses a policy-only open without a verified tip', () => {
   const live = read('src/ipp-live.jsx');
   assert.match(live, /const unlockH = tip == null \? null : tip \+ Number\(lock\)/);
@@ -82,8 +101,8 @@ test('peer rows never default to a brand or product name', () => {
 
 test('a live merchant row past settle-by hides Mark delivered', () => {
   const src = fs.readFileSync(new URL('../src/ipp-shared.jsx', import.meta.url), 'utf8');
-  assert.match(src, /settleLapsed = merchant && pay\.live && pay\.providerStep === 'committed' && tip != null && tip >= pay\.settleBy/);
-  assert.match(src, /!disputed && !settleLapsed && pay\.providerStep === 'committed'/);
+  assert.match(src, /pastSettle = merchant && pay\.live && pay\.providerStep === 'committed' && tip != null && tip >= pay\.settleBy/);
+  assert.match(src, /!disputed && !pastSettle && pay\.onChain !== 'spent_elsewhere' && pay\.providerStep === 'committed'/);
   assert.match(src, /tipFromCheck: nodeTip == null && tip != null/);
 });
 

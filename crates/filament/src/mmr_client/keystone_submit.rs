@@ -210,7 +210,7 @@ mod tests {
     }
 
     fn utxo(shard_id: u16, height: u32, idx: u16, coins: f64) -> UtxoEntry {
-        UtxoEntry { height, output_idx: idx, value: coins, confirmations: 3, coinbase: false, shard_id, beacon: false }
+        UtxoEntry { height, output_idx: idx, value: coins, confirmations: 3, coinbase: false, matures_in: 0, shard_id, beacon: false }
     }
 
     /// FIL-SEND-1: the wallet signs locally, the node gets raw bytes it admits, and only the

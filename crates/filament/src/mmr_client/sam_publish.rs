@@ -8,9 +8,10 @@
 //! - `POST /sam/release` — owner frees the slot; the deposit enters the transaction's value.
 
 use bitcoin::secp256k1::SecretKey;
+use network_common::blocks::ShardBlockBody;
 use network_common::transaction::{
-    meta_hash_of_encoded, SamOp, SamProviderMeta, EMPTY_SAM_SLOT_META_HASH, FIRST_ASSIGNABLE_SAM_SLOT,
-    MAX_SAM_SLOTS,
+    meta_hash_of_encoded, ExtensionRecord, SamOp, SamProviderMeta, EMPTY_SAM_SLOT_META_HASH,
+    FIRST_ASSIGNABLE_SAM_SLOT, MAX_SAM_SLOTS, VALIDITY_EXTENSION_PAYLOAD_LEN,
 };
 use network_common::transaction::types::{Transaction, TxInput, TxOutput};
 use serde::{Deserialize, Serialize};
@@ -279,10 +280,14 @@ impl SamOwnerOpSigned {
     }
 }
 
-/// Rough TX-12 size for fee estimation (SamOp body not counted; witnesses assumed Schnorr).
-fn estimate_size(n_inputs: usize, n_outputs: usize) -> u64 {
+/// TX-12 size for fee estimation, before signing: the slot operation's record and the validity window (these
+/// transactions always carry an expiry) are counted, witnesses assumed Schnorr.
+fn estimate_size(n_inputs: usize, n_outputs: usize, op: &SamOp) -> u64 {
+    let record = |payload: usize| (ExtensionRecord::HEADER_SIZE + payload) as u64;
     let wit: u64 = n_inputs as u64 * (4 + 65);
     28 + n_outputs as u64 * 40 + n_inputs as u64 * 6 + wit
+        + record(VALIDITY_EXTENSION_PAYLOAD_LEN)
+        + record(op.to_extension().payload.len())
 }
 
 impl FilamentWallet {
@@ -394,7 +399,7 @@ impl FilamentWallet {
             );
         }
 
-        let fee_guess = fee_override.unwrap_or_else(|| min_fee_atoms_for_size(estimate_size(1, 2)));
+        let fee_guess = fee_override.unwrap_or_else(|| min_fee_atoms_for_size(estimate_size(1, 2, op)));
         let selected = self.select_beacon_utxos(0, fee_guess)?;
         let in_atoms: Vec<u64> = selected
             .iter()
@@ -402,7 +407,7 @@ impl FilamentWallet {
             .collect();
         let total_in: u64 = in_atoms.iter().sum();
 
-        let fee = fee_override.unwrap_or_else(|| min_fee_atoms_for_size(estimate_size(selected.len(), 2)));
+        let fee = fee_override.unwrap_or_else(|| min_fee_atoms_for_size(estimate_size(selected.len(), 2, op)));
         let available = total_in
             .checked_add(refund)
             .ok_or_else(|| "inputs + refund overflow".to_string())?;
@@ -441,7 +446,7 @@ impl FilamentWallet {
         let mut signed_tx = tx;
         signed_tx.witnesses = witnesses;
 
-        let size = estimate_size(signed_tx.inputs.len(), signed_tx.outputs.len());
+        let size = ShardBlockBody::tx_wire_size(&signed_tx) as u64;
         let floor = min_fee_atoms_for_size(size);
         if fee < floor {
             return Err(format!("fee {fee} is below TX-12 floor {floor} for a {size}-byte tx"));
@@ -525,7 +530,7 @@ impl FilamentWallet {
         // +1 atom so selection leaves room for a positive change output (ST-2).
         let fee_guess = req
             .fee_atoms
-            .unwrap_or_else(|| min_fee_atoms_for_size(estimate_size(1, 2)))
+            .unwrap_or_else(|| min_fee_atoms_for_size(estimate_size(1, 2, &op)))
             .saturating_add(1);
         let selected = self.select_beacon_utxos(req.deposit_atoms, fee_guess)?;
         let in_atoms: Vec<u64> = selected
@@ -535,7 +540,7 @@ impl FilamentWallet {
         let total_in: u64 = in_atoms.iter().sum();
 
         let fee = req.fee_atoms.unwrap_or_else(|| {
-            min_fee_atoms_for_size(estimate_size(selected.len(), 2))
+            min_fee_atoms_for_size(estimate_size(selected.len(), 2, &op))
         });
         let need = req
             .deposit_atoms
@@ -577,7 +582,7 @@ impl FilamentWallet {
         let mut signed_tx = tx;
         signed_tx.witnesses = witnesses;
 
-        let size = estimate_size(signed_tx.inputs.len(), signed_tx.outputs.len());
+        let size = ShardBlockBody::tx_wire_size(&signed_tx) as u64;
         let floor = min_fee_atoms_for_size(size);
         if fee < floor {
             return Err(format!("fee {fee} is below TX-12 floor {floor} for a {size}-byte tx"));
@@ -631,6 +636,7 @@ pub fn test_beacon_utxo(height: u32, coins: f64) -> UtxoEntry {
         value: coins,
         confirmations: 10,
         coinbase: false,
+        matures_in: 0,
         shard_id: 0,
         beacon: true,
     }
@@ -731,7 +737,7 @@ mod tests {
             deposit_atoms: 50_000_000, // 0.5 SHI
             self_assessed_value_atoms: 1_000_000_000,
             address_hex: String::new(),
-            fee_atoms: Some(1_000),
+            fee_atoms: Some(1_008),
         };
         let signed = w.sign_sam_rent(&req, 100).unwrap();
         assert_eq!(signed.slot_id, 4);
@@ -762,7 +768,7 @@ mod tests {
         let out_sum: u64 = signed.tx.outputs.iter().map(|o| o.value).sum();
         assert_eq!(
             network_common::transaction::fee_with_registry_flow(in_sum, out_sum, Some(&op)),
-            Some(1_000)
+            Some(1_008)
         );
     }
 

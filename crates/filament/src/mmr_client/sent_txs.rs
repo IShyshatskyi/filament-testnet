@@ -99,7 +99,7 @@ pub struct SentTx {
     /// True after a `PaymentProof` for this send was handed to the relay.
     #[serde(default)]
     pub payment_proof_sent: bool,
-    /// The multi-shard invoice this send is one leg of (`/wallet/send-multi`).
+    /// The invoice this send pays, in full (one allowed shard) or as one leg (`/wallet/send-multi`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invoice_leg: Option<InvoiceLegRef>,
     /// The network it was sent on: beacon genesis hash (hex), or `EARLIER_NETWORK`; `None` when not known yet.
@@ -107,8 +107,8 @@ pub struct SentTx {
     pub network: Option<String>,
 }
 
-/// The invoice commitment preimage a multi-shard leg was signed under, kept so the payer can export
-/// the portal claim later (`GET /wallet/claim-bundle/{invoice_id}`).
+/// The invoice commitment preimage an invoice payment was signed under, kept so that the invoice is not paid twice
+/// and the payer can export the portal claim of a multi-shard one (`GET /wallet/claim-bundle/{invoice_id}`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct InvoiceLegRef {
     /// Invoice id (16 bytes) as lowercase hex.
@@ -287,8 +287,7 @@ impl SentStore {
 
     /// The sends of `owner` that can matter on the network in use (all but those known to be of another one).
     pub fn list_here(&self, owner: &str) -> Vec<SentTx> {
-        let elsewhere = |t: &SentTx| t.network.is_some() && self.network.is_some() && t.network != self.network;
-        self.items.iter().filter(|t| t.owner == owner && !elsewhere(t)).cloned().collect()
+        self.items.iter().filter(|t| t.owner == owner && !self.elsewhere(t)).cloned().collect()
     }
 
     pub fn list(&self, owner: &str) -> Vec<SentTx> {
@@ -306,6 +305,32 @@ impl SentStore {
             })
             .cloned()
             .collect()
+    }
+
+    /// Recorded payments of exactly this amount to this address that name no invoice, from any account, on the
+    /// network in use, newest first. Any shard counts: a link can be paid from another one the second time.
+    pub fn same_payments(&self, to: &str, amount_atoms: u64, beacon: bool) -> Vec<SentTx> {
+        self.items
+            .iter()
+            .filter(|t| {
+                t.invoice_leg.is_none()
+                    && t.beacon == beacon
+                    && t.amount_atoms == amount_atoms
+                    && t.to.eq_ignore_ascii_case(to)
+                    && !self.elsewhere(t)
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Known to be of another network than the one in use.
+    fn elsewhere(&self, t: &SentTx) -> bool {
+        t.network.is_some() && self.network.is_some() && t.network != self.network
+    }
+
+    /// Sends since `since_ms` that owe a merchant a payment proof, from any account, newest first.
+    pub fn proofs_owed(&self, since_ms: u64) -> Vec<SentTx> {
+        self.items.iter().filter(|t| t.proof_pending() && t.created_at_ms >= since_ms).cloned().collect()
     }
 
     pub fn get(&self, owner: &str, txid: &str) -> Option<SentTx> {

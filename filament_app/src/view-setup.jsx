@@ -57,6 +57,7 @@ function ViewSetup({ onDone }) {
             <span style={{ textTransform:'uppercase' }}>{tr('setup.step', { n: step + 1, total: STEPS.length })}</span>
             <span style={{ color:'var(--fg-3)' }}>· {tr(`setup.name.${STEPS[step]}`)}</span>
             <LanguageSelect />
+            <ThemeToggle />
           </div>
         </div>
 

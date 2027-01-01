@@ -72,7 +72,7 @@ impl std::fmt::Display for ThinSyncError {
 
 impl std::error::Error for ThinSyncError {}
 
-fn decode_headers_hex(hex_str: &str) -> Result<Vec<WireBeaconHeader>, ThinSyncError> {
+pub(crate) fn decode_headers_hex(hex_str: &str) -> Result<Vec<WireBeaconHeader>, ThinSyncError> {
     let bytes = hex::decode(hex_str).map_err(|_| ThinSyncError::BadResponse("headers are not valid hex".into()))?;
     if bytes.len() % WIRE_BEACON_HEADER_SIZE != 0 {
         return Err(ThinSyncError::BadResponse("headers are not whole 150-byte records".into()));

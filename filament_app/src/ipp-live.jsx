@@ -570,7 +570,7 @@ function IppProviderPanel({ bal, onDone, toast }) {
       payment_request_id: reqId.trim(),
     });
     setBusy(false);
-    if (!r.ok) { toast(tr('offer.failed', { error: trServer(r.error) }), 'err'); return; }
+    if (!r.ok) { toast(tr('offer.failed', { error: trServer(r.error) }), 'err'); onDone?.(); return; }
     setCommitment(r.data);
     toast(tr('ipp.panel.committed'), 'ok');
     onDone?.();
@@ -631,7 +631,7 @@ function IppProviderPanel({ bal, onDone, toast }) {
 // States come from the backend (escrow_api::held_state); heights are the escrow chain's.
 
 const IPP_HELD_KIND = {
-  held: 'acc', releasing: 'acc', late: 'warn', at_risk: 'bad', recoverable: 'bad', spent: 'ok', unknown: 'warn',
+  unanswered: 'warn', held: 'acc', releasing: 'acc', late: 'warn', at_risk: 'bad', recoverable: 'bad', spent: 'ok', unknown: 'warn',
 };
 
 function IppHeldPayments({ bal, toast, onRefresh }) {
@@ -651,6 +651,17 @@ function IppHeldPayments({ bal, toast, onRefresh }) {
     setBusy('');
     if (!r.ok) { toast(tr('ipp.report.failed', { error: trServer(r.error) }), 'err'); return; }
     toast(tr('ipp.report.done', { ref: r.data.case_ref }), 'ok');
+    onRefresh?.();
+  };
+  // The provider did not answer: the same request again gets its commitment, and never a second payment.
+  const again = async (p) => {
+    setBusy(p.id);
+    const r = await window.filamentIpp.pay(bal.id, {
+      to_hex: p.merchant, amount_atoms: p.amountAtoms, fee_atoms: p.feeAtoms, payment_request_id: p.id,
+    });
+    setBusy('');
+    if (!r.ok) { toast(tr('offer.failed', { error: trServer(r.error) }), 'err'); return; }
+    toast(tr('ipp.panel.committed'), 'ok');
     onRefresh?.();
   };
   const alerts = bal.payments.filter(p => IPP_HELD_ALERT[p.state]);
@@ -680,13 +691,16 @@ function IppHeldPayments({ bal, toast, onRefresh }) {
                 <Pill kind={kind || 'acc'}>{kind ? tr(`ipp.held.state.${p.state}`) : p.state}</Pill>
                 {p.caseRef && <Pill kind="warn">{tr('ipp.held.dispute', { ref: p.caseRef })}</Pill>}
               </div>
-              <div className="hint">
+              {p.state === 'unanswered' && <div className="hint">{tr('ipp.held.unansweredHint')}</div>}
+              {p.state !== 'unanswered' && <div className="hint">
                 {tr('ipp.pay.windowEnds', { height: `#${fmtHeight(p.windowEnd)}` })}{tip != null && inWindow ? ` (${tr('ipp.left', { time: ippBlocksToText(p.windowEnd - tip, bal.isBeacon) })})` : ''}
                 {' · '}{tr('ipp.pay.settleBy', { height: `#${fmtHeight(p.settleBy)}` })} · {trRich('ipp.pay.tx', { txid: shortHash(p.txid) })}
-              </div>
+              </div>}
               <div className="ipp-held-actions">
-                <button type="button" className="toolbtn ghost" onClick={() => copy(p)}>{tr('offer.copy')}</button>
-                {p.state === 'held' && !p.caseRef && inWindow && (
+                {p.state === 'unanswered'
+                  ? <button type="button" className="toolbtn" disabled={busy === p.id} onClick={() => again(p)}>{tr('ipp.held.again')}</button>
+                  : <button type="button" className="toolbtn ghost" onClick={() => copy(p)}>{tr('offer.copy')}</button>}
+                {!p.caseRef && (p.state === 'unanswered' || (p.state === 'held' && inWindow)) && (
                   <button type="button" className="toolbtn" disabled={busy === p.id} onClick={() => dispute(p)}>{tr('ipp.pay.report')}</button>
                 )}
               </div>
@@ -701,17 +715,23 @@ function IppHeldPayments({ bal, toast, onRefresh }) {
 // ── Merchant side (NH-G9) ─────────────────────────────────────────────────────
 // 1 check the payer's offer through this wallet's own nodes; 2 confirm delivery.
 
-const IPP_CHECKS = ['signature', 'merchant', 'chain', 'policy', 'timing', 'tip', 'outputs'];
+const IPP_CHECKS = ['signature', 'merchant', 'chain', 'policy', 'timing', 'tip', 'outputs', 'endpoint'];
 
 function IppMerchantCheck({ result }) {
   const c = result.commitment;
+  const seen = result.seen_before;
+  const at = (unix) => new Date(unix * 1000).toLocaleString();
+  const kind = !result.ok ? 'bad' : seen ? 'warn' : 'ok';
   return (
     <div className="ipp-live-result" role="status">
-      <div className={`alert-banner ${result.ok ? 'ok' : 'bad'}`}>
-        <span aria-hidden="true"><Icon name={result.ok ? 'check' : 'alert'} size={14} /></span>
-        <div className="body">{result.ok
-          ? tr('ipp.check.passed')
-          : tr('ipp.check.notPaid')}</div>
+      <div className={`alert-banner ${kind}`}>
+        <span aria-hidden="true"><Icon name={kind === 'ok' ? 'check' : 'alert'} size={14} /></span>
+        <div className="body">
+          {!result.ok ? tr('ipp.check.notPaid') : !seen ? tr('ipp.check.passed') : null}
+          {seen && <div>{seen.delivered_at_unix != null
+            ? tr('ipp.check.seenDelivered', { time: at(seen.delivered_at_unix) })
+            : tr('ipp.check.seenBefore', { time: at(seen.checked_at_unix) })}</div>}
+        </div>
       </div>
       <ul className="ipp-check-list">
         {result.lines.map(l => (
@@ -757,7 +777,8 @@ function IppMerchantDelivery({ toast }) {
     if (!r.ok) { toast(tr('ipp.check.failed', { error: trServer(r.error) }), 'err'); return; }
     setCheck(r.data);
     if (r.data.commitment) { setReqId(r.data.commitment.payment_request_id); }
-    if (r.data.provider_url && !url) setUrl(r.data.provider_url);
+    // The address the check settled on (the agreement's when it has one), not one left from an earlier offer.
+    if (r.data.ok) setUrl(r.data.provider_url);
   };
   const confirm = async () => {
     setBusy(true); setTxid('');

@@ -259,6 +259,12 @@ wallet port off the public internet.
 **Sent transactions.** Filament keeps what `/wallet/send`, `/wallet/broadcast`, rebroadcast and replace
 submitted in `<data_dir>/sent_txs.json` (mode 0600: signed transactions, never keys; the newest 500, up to
 60 days). A send is kept when a node accepted it, or when none refused it (the answer may have been lost).
+The desktop app keeps its payments in the same file. An invoice that already has a payment there which is
+in a block, or may still be, is not paid again unasked: `/wallet/send` and `/wallet/send-multi` answer 409
+`invoice_already_sent`, and payments of invoices are made one at a time. A payment link that names an amount but no
+invoice is known by its address and amount: with `"from_link": true`, `/wallet/send` answers 409 `link_already_paid`
+when the same amount already went to that address. With `"pay_again": true`, `/wallet/send` sends in both cases; the
+wallet page asks the user first. A payment without either field is never held back.
 
 | Route | Does |
 |---|---|

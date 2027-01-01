@@ -58,6 +58,12 @@ pub struct MerchantInboxRow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery: Option<MerchantDeliveryRecord>,
     pub local_status: MerchantLocalStatus,
+    /// What the reserved escrow outputs held at the check; with it the payment can be looked up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escrow_total_atoms: Option<u64>,
+    /// Block of the payment, once it was final on this wallet's nodes; not asked about again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub received_final_height: Option<u32>,
 }
 
 #[derive(Debug)]
@@ -148,6 +154,7 @@ impl MerchantInboxStore {
         sender_pk_hex: String,
         unlock_height: u32,
         tip_at_check: Option<u32>,
+        escrow_total_atoms: Option<u64>,
     ) -> Result<MerchantInboxRow, MerchantInboxError> {
         let payment_request_id = commitment.payment_request_id.clone();
         if payment_request_id.trim().is_empty() {
@@ -181,6 +188,8 @@ impl MerchantInboxStore {
             tip_at_check,
             delivery,
             local_status,
+            escrow_total_atoms,
+            received_final_height: None,
         };
         if let Some(pos) = pos {
             rows[pos] = row.clone();
@@ -189,6 +198,19 @@ impl MerchantInboxStore {
         }
         self.save_all(&rows)?;
         Ok(row)
+    }
+
+    /// The payment is in a block with the wallet's finality margin on top.
+    pub fn mark_received_final(&self, provider_pk_hex: &str, payment_request_id: &str, height: u32) -> Result<(), MerchantInboxError> {
+        let pk = norm_pk(provider_pk_hex);
+        let _g = lock();
+        let mut rows = self.load_all()?;
+        let row = rows
+            .iter_mut()
+            .find(|r| r.provider_pk_hex == pk && r.payment_request_id == payment_request_id)
+            .ok_or(MerchantInboxError::NotFound)?;
+        row.received_final_height = Some(height);
+        self.save_all(&rows)
     }
 
     /// Patch after a successful delivery confirm.
@@ -281,6 +303,7 @@ mod tests {
                 "cd".repeat(32),
                 500,
                 Some(42),
+                None,
             )
             .unwrap();
         assert_eq!(row.local_status, MerchantLocalStatus::Verified);
@@ -295,6 +318,7 @@ mod tests {
                 "cd".repeat(32),
                 500,
                 Some(43),
+                None,
             )
             .unwrap();
         assert_eq!(again.tip_at_check, Some(43));
@@ -314,6 +338,7 @@ mod tests {
                 None,
                 "cd".repeat(32),
                 100,
+                None,
                 None,
             )
             .unwrap();
@@ -339,6 +364,7 @@ mod tests {
                 "cd".repeat(32),
                 100,
                 Some(1),
+                None,
             )
             .unwrap();
         assert_eq!(again.local_status, MerchantLocalStatus::DeliveryConfirmed);
@@ -374,6 +400,7 @@ mod tests {
                     None,
                     "cd".repeat(32),
                     100,
+                    None,
                     None,
                 )
                 .unwrap();
@@ -411,6 +438,7 @@ mod tests {
                 "cd".repeat(32),
                 100,
                 None,
+                None,
             )
             .unwrap();
         let notif = BroadcastNotif {
@@ -432,6 +460,7 @@ mod tests {
                         "cd".repeat(32),
                         100,
                         Some(i),
+                        None,
                     )
                     .unwrap();
                 })

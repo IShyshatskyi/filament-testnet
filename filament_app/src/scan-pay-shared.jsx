@@ -14,7 +14,7 @@ async function parseScannedPaymentText(text) {
   const trimmed = (text || '').trim();
   if (!trimmed) return null;
 
-  if (trimmed.toLowerCase().startsWith('shisha:')) {
+  if (/^(hcrn|shisha):/i.test(trimmed)) {
     const inv = window.filamentInvoice
       ? await window.filamentInvoice.importInvoiceFromUri(trimmed).catch(() => null)
       : null;
@@ -32,7 +32,7 @@ async function parseScannedPaymentText(text) {
     if (trimmed.includes('?')) return null;
   }
 
-  const clean = trimmed.replace(/^shisha:/i, '').split('?')[0].trim();
+  const clean = trimmed.replace(/^(hcrn|shisha):/i, '').split('?')[0].trim();
   if (clean.length === 64 && /^[0-9a-f]+$/i.test(clean)) {
     return { to: clean.toLowerCase(), amount_atoms: 0, shard_id: 0, memo: '' };
   }

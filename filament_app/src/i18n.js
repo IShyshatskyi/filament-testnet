@@ -19,12 +19,15 @@ const I18N_LOCALES = [
 const I18N_STORE_KEY = 'filament_lang';
 const i18nInfo = id => I18N_LOCALES.find(l => l.id === id);
 
-// The saved choice, else the first system language the app has, else English.
+// The saved choice, else the one the browser extension opened the page with (?lang=), else the first system
+// language the app has, else English.
 function i18nInitialLocale() {
   try {
     const saved = localStorage.getItem(I18N_STORE_KEY);
     if (i18nInfo(saved)) return saved;
   } catch (_) { /* no storage */ }
+  const asked = typeof location === 'undefined' ? null : new URLSearchParams(location.search).get('lang');
+  if (i18nInfo(asked)) return asked;
   const wanted = typeof navigator === 'undefined' ? [] : (navigator.languages || [navigator.language]);
   for (const tag of wanted) {
     const id = String(tag || '').toLowerCase().split('-')[0];

@@ -64,7 +64,7 @@ test('live balance carries held payments and the last pay height from the backen
   assert.match(providers, /'ipp\.lastPay\.left'/);
   assert.match(en['ipp.lastPay.left'], /Instant payments until/);
   const live = read('src/ipp-live.jsx');
-  for (const st of ['held', 'releasing', 'late', 'at_risk', 'recoverable', 'spent', 'unknown']) {
+  for (const st of ['unanswered', 'held', 'releasing', 'late', 'at_risk', 'recoverable', 'spent', 'unknown']) {
     assert.match(live, new RegExp(`\\b${st}: '`), st);
     assert.ok(en[`ipp.held.state.${st}`], st);
   }

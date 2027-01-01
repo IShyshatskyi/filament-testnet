@@ -91,6 +91,7 @@ const _sseListeners = {
   tx_mempool:    new Set(),
   tx_confirmed:  new Set(),
   tx_left_block: new Set(),
+  tx_expired: new Set(),
   // F2F-2: relay message received
   f2f:           new Set(),
   // G-3 / FUD-5: inclusion / confirmation / reorg
@@ -198,14 +199,22 @@ function useWalletData(tick, paused) {
   React.useEffect(() => {
     if (paused || (!IS_TAURI && !FILAMENT_API_URL)) return;
     const q = acctQuery(account);
+    let cancelled = false;
+    // Drop the previous account's address at once, so Receive cannot show it under the new name (R-23). A refresh of the
+    // same account keeps what is on screen until the answer comes: blanking it made the whole page jump every 5 seconds.
+    setData(prev => (prev && prev.account === account ? prev : null));
     Promise.all([
       apiFetch('/wallet/balance' + q, 'get_wallet_balance', acctArgs(account)),
       apiFetch('/wallet/utxos'   + q, 'get_wallet_utxos',   acctArgs(account)),
       apiFetch('/wallet/history' + q, 'get_wallet_history', acctArgs(account)),
       apiFetch('/wallet/address' + q, 'get_wallet_address', acctArgs(account)),
     ]).then(([bal, utxos, history, addr]) => {
-      if (bal) setData({ balance: bal.confirmed, balance_unconfirmed: bal.unconfirmed, beacon_balance: bal.beacon_confirmed || 0, beacon_balance_unconfirmed: bal.beacon_unconfirmed || 0, balance_partial: !!bal.too_many_outputs, utxos: utxos || [], tx_history: history || [], address: addr?.address || '', account });
+      // A slower answer for the account that was selected before must not replace the one on screen (R-23).
+      if (cancelled) return;
+      if (!bal) setData(null);   // no answer: show no number rather than an old one
+      else setData({ balance: bal.confirmed, balance_unconfirmed: bal.unconfirmed, beacon_balance: bal.beacon_confirmed || 0, beacon_balance_unconfirmed: bal.beacon_unconfirmed || 0, balance_partial: !!bal.too_many_outputs, utxos: utxos || [], tx_history: history || [], address: addr?.address || '', account });
     });
+    return () => { cancelled = true; };
   }, [tick, paused, refreshBump, account]);
 
   const onTx = React.useCallback(tx => {
@@ -228,6 +237,7 @@ function useWalletData(tick, paused) {
   // (`tx_pending` with a height, sent once per change) refreshes the history too.
   const onTxInBlock = React.useCallback(d => { if (d && d.height != null) setRefreshBump(b => b + 1); }, []);
   _useSSEEvent('tx_pending', onTxInBlock);
+  _useSSEEvent('tx_expired', onTxConfirmed);      // same effect: its coins can be spent again
   _useSSEEvent('tx_left_block', onTxConfirmed);   // same effect: re-read the history
 
   return data;
@@ -265,10 +275,16 @@ function usePendingTxWatch() {
     }));
   }, []);
 
+  // Expired: the alert says so; the banner has nothing left to wait for.
+  const onTxGone = React.useCallback(d => {
+    setPending(prev => { const n = { ...prev }; delete n[d.txid]; return n; });
+  }, []);
+
   _useSSEEvent('tx_pending',    onPending);
   _useSSEEvent('tx_mempool',    onMempool);
   _useSSEEvent('tx_confirmed',  onConfirmed);
   _useSSEEvent('tx_left_block', onLeftBlock);
+  _useSSEEvent('tx_expired', onTxGone);
 
   return { pending };
 }
@@ -386,7 +402,7 @@ function usePeerDisagreement() {
     });
   }, []);
   const onPowChecked = React.useCallback(d => {
-    onClear();
+    // The message stays: it goes with 'peer_disagreement_cleared', when the nodes agree or this tip is ours.
     if (d) {
       setEscalation({
         chain_label: d.chain_label,
@@ -396,7 +412,7 @@ function usePeerDisagreement() {
         heaviest_height: d.heaviest_height,
       });
     }
-  }, [onClear]);
+  }, []);
   _useSSEEvent('peer_disagreement', onEvent);
   _useSSEEvent('peer_disagreement_cleared', onClear);
   _useSSEEvent('divergence_escalation', onEscalation);
@@ -484,21 +500,31 @@ function useNotifications(tick) {
 }
 
 // `opts.beacon` sends beacon-chain coins (FIL-BEACON-1); `opts.account` is the sending account (default: the selected one).
-async function sendTransaction(to, amount_atoms, fee_atoms, shard_id = 0, opts = {}) {
-  const beacon  = !!opts.beacon;
-  const account = opts.account !== undefined ? opts.account : selectedAccountId();
-  const q = acctQuery(account);
+function sendBody(to, amount_atoms, fee_atoms, shard_id, opts) {
+  const beacon = !!opts.beacon;
   const body = { to, amount_atoms, fee_atoms, shard_id, beacon };
-  // A6.3: paying a shisha: invoice — schedule a PaymentProof after inclusion.
-  if (opts.invoice_id && opts.f2f_pubkey_hex) {
+  // Paying an invoice: its id alone binds the payment to it and lets a second payment be refused. The merchant's
+  // key, when the invoice has one, also schedules a PaymentProof after inclusion (A6.3).
+  if (opts.invoice_id) {
     body.invoice_id = opts.invoice_id;
-    body.f2f_pubkey_hex = opts.f2f_pubkey_hex;
+    if (opts.f2f_pubkey_hex) body.f2f_pubkey_hex = opts.f2f_pubkey_hex;
   }
+  // From a link with an amount but no invoice: refused when the same amount already went to that address.
+  if (opts.from_link) body.from_link = true;
+  if (opts.pay_again) body.pay_again = true;   // the user confirmed a second payment
   // SAM-11: optional short-address hint on payment output 0 (`to` must already be the slot address).
   if (opts.short_slot_id != null && opts.short_slot_id !== '') {
     const n = Number(opts.short_slot_id);
     if (Number.isInteger(n)) body.short_slot_id = n;
   }
+  if (opts.secret_key_hex) body.secret_key_hex = opts.secret_key_hex;
+  return body;
+}
+
+async function sendTransaction(to, amount_atoms, fee_atoms, shard_id = 0, opts = {}) {
+  const account = opts.account !== undefined ? opts.account : selectedAccountId();
+  const q = acctQuery(account);
+  const body = sendBody(to, amount_atoms, fee_atoms, shard_id, opts);
   return apiFetch(
     '/wallet/send' + q,
     'send_transaction',
@@ -507,40 +533,42 @@ async function sendTransaction(to, amount_atoms, fee_atoms, shard_id = 0, opts =
   );
 }
 
+/** Refused as a repeat, which the user may confirm: 'invoice', 'link' or null. The desktop command gives only the text. */
+function repeatOf(error) {
+  if (/^this invoice already has payments sent from here/.test(error)) return 'invoice';
+  return /^the same amount was already sent from here/.test(error) ? 'link' : null;
+}
+
 /**
  * L-UI-5: like `sendTransaction`, but a failed call says why instead of resolving to `null`.
  * Resolves to the server's reply on success, else `{ error, status }` (`status` 0 = nothing answered;
  * `error` is the server's own text when it sent one, e.g. "shard 3 not synced yet ..." with status 503).
- * Tauri mode and the no-backend case keep the old behaviour (a failure has no detail there).
+ * `repeat` is set when the send was refused as a second payment (see `repeatOf`): `opts.pay_again` sends it.
+ * In the desktop app `error` is the command's own text. With no backend a failure has no detail.
  */
 async function sendTransactionDetailed(to, amount_atoms, fee_atoms, shard_id = 0, opts = {}) {
   // `opts.keystones`: send only through these nodes (offered only when the node lists `targeted`).
   const only = opts.keystones && opts.keystones.length ? { keystones: opts.keystones } : {};
-  if (IS_TAURI || !FILAMENT_API_URL) {
+  if (IS_TAURI) {
+    const account = opts.account !== undefined ? opts.account : selectedAccountId();
+    const args = { ...sendBody(to, amount_atoms, fee_atoms, shard_id, opts), account: (account && account !== 'main') ? account : null };
+    return window.__TAURI__.core.invoke('send_transaction', { args }).catch(e => ({ error: String(e), status: 0, repeat: repeatOf(String(e)) }));
+  }
+  if (!FILAMENT_API_URL) {
     const r = await sendTransaction(to, amount_atoms, fee_atoms, shard_id, opts);
     return r?.txid ? r : { error: '', status: 0 };
   }
-  const beacon  = !!opts.beacon;
   const account = opts.account !== undefined ? opts.account : selectedAccountId();
   const ctrl  = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 10000);
   try {
     const r = await fetch(FILAMENT_API_URL + '/wallet/send' + acctQuery(account), {
       signal: ctrl.signal, method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        to, amount_atoms, fee_atoms, shard_id, beacon, ...only,
-        ...(opts.invoice_id && opts.f2f_pubkey_hex
-          ? { invoice_id: opts.invoice_id, f2f_pubkey_hex: opts.f2f_pubkey_hex }
-          : {}),
-        ...(opts.short_slot_id != null && opts.short_slot_id !== ''
-          && Number.isInteger(Number(opts.short_slot_id))
-          ? { short_slot_id: Number(opts.short_slot_id) }
-          : {}),
-      }),
+      body: JSON.stringify({ ...sendBody(to, amount_atoms, fee_atoms, shard_id, opts), ...only }),
     });
     clearTimeout(timer);
     const j = await r.json().catch(() => null);
-    return r.ok ? j : { error: (j && j.error) || '', status: r.status };
+    return r.ok ? j : { error: (j && j.error) || '', status: r.status, repeat: repeatOf((j && j.error) || ''), problem: j?.problem };
   } catch {
     clearTimeout(timer);
     return { error: '', status: 0 };
@@ -606,15 +634,16 @@ async function postConfig(cfg) {
 // ── Invoice commands (Phase 10 + PD-8/9) ─────────────────────────────────────
 
 /**
- * Create a new invoice.  Returns the base64url invoice id on success.
+ * Create a new invoice, open for `expiry_blocks` beacon blocks from now (0: no end).
+ * Returns the base64url invoice id on success.
  */
-async function createInvoice({ recipient_hex, amount_atoms, shard_id, memo, expiry_height }) {
+async function createInvoice({ recipient_hex, amount_atoms, shard_id, memo, expiry_blocks }) {
   return apiFetch(
     '/invoice/create',
     'create_invoice',
-    { args: { recipient_hex, amount_atoms, shard_id, memo, expiry_height } },
+    { args: { recipient_hex, amount_atoms, shard_id, memo, expiry_blocks } },
     { method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ recipient_hex, amount_atoms, shard_id, memo, expiry_height }) },
+      body: JSON.stringify({ recipient_hex, amount_atoms, shard_id, memo, expiry_blocks }) },
   );
 }
 
@@ -728,6 +757,19 @@ async function importContactFromQr(uri) {
 async function exportContactAsQr(id) {
   if (IS_TAURI) return tauriInvoke('export_contact_as_qr', { id });
   return httpFetch(`/contacts/${id}/qr`);
+}
+
+/** The address book, read again after every change to it. */
+function useContacts() {
+  const [contacts, setContacts] = React.useState([]);
+  React.useEffect(() => {
+    let live = true;
+    const load = () => Promise.resolve(window.filamentContacts?.listContacts()).then(cs => { if (live) setContacts(cs || []); }).catch(() => {});
+    load();
+    window.addEventListener('filament-contacts', load);
+    return () => { live = false; window.removeEventListener('filament-contacts', load); };
+  }, []);
+  return contacts;
 }
 
 window.filamentContacts = {
@@ -1540,11 +1582,11 @@ window.filamentTxWatch = { usePendingTxWatch };
 
 // ── Sent transactions and the stuck-transaction flow ─────────────────────────
 // Resolves to `{ ok, status, body }` so a screen can branch on the error `code`; status 0 = nothing answered.
-async function sentRequest(path, body) {
+async function sentRequest(path, body, account = selectedAccountId()) {
   const ctrl  = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 15000);
   try {
-    const q = acctQuery(selectedAccountId());
+    const q = acctQuery(account);
     const url = FILAMENT_API_URL + path + (q ? (path.includes('?') ? '&' + q.slice(1) : q) : '');
     const opts = body === undefined ? {} : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) };
     const r = await fetch(url, { signal: ctrl.signal, ...opts });
@@ -1561,12 +1603,19 @@ window.filamentSent = IS_TAURI ? {
   // No desktop commands for these yet: report "not offered".
   list: async () => ({ ok: false, status: 404, body: {} }),
 } : FILAMENT_API_URL ? {
-  list:        ()           => sentRequest('/wallet/sent?status=1'),
+  list:        account      => sentRequest('/wallet/sent?status=1', undefined, account),
+  utxosOf:     account      => sentRequest('/wallet/utxos', undefined, account),
   detail:      txid         => sentRequest(_sentPath(txid)),
   hex:         txid         => sentRequest(_sentPath(txid, '/hex')),
   rebroadcast: (txid, urls) => sentRequest(_sentPath(txid, '/rebroadcast'), { keystones: urls }),
   replace:     (txid, req)  => sentRequest(_sentPath(txid, '/replace'), req),
 } : makeMockSent();
+// Shards this Filament follows. The desktop app and the demo have no such route yet: "not offered".
+window.filamentShards = !IS_TAURI && FILAMENT_API_URL ? {
+  list:   ()      => sentRequest('/sync/shards'),
+  follow: shardId => sentRequest('/sync/shards', { shard_id: shardId }),
+  unfollow: shardId => sentRequest('/sync/shards', { shard_id: shardId, remove: true }),
+} : { list: async () => ({ ok: false, status: 404, body: {} }) };
 window.filamentEvents = { on: subscribeSSE };
 
 // Export mobile helpers to window for use in view components.

@@ -222,7 +222,9 @@ Notes:
   those. See [docs/reference.md](docs/reference.md), section 7.
 * `--thin-sync` is off by default until it has run against a live fleet. Without it Filament polls the
   older, much larger chain summary.
-* Add `--thin-shard N` to follow shard `N`; an open invoice also starts following its shard.
+* Filament follows every shard where your account holds a coin, and the shard of an open invoice. To follow another
+  one, enter its number on the wallet's Network page, or add `--thin-shard N`. The page counts shards from 1; the flag
+  and the API count from 0. In builds up to `testnet-2026-12-27` only the flag and open invoices did this.
 * The local API listens on loopback (`127.0.0.1:7380`). It refuses other websites; which web origins may
   call it is in [docs/reference.md](docs/reference.md), section 7. **Builds from before this check answered any
   website, so rebuild before running with a signing key.** Keep a Keystone's wallet port off the public

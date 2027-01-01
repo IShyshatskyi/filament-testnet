@@ -22,6 +22,9 @@ pub const TXID_DOMAIN_TAG: &[u8] = b"shisha/txid/v1";
 /// Extension type of the consensus validity-window record (not hashed).
 pub const CONSENSUS_EXT_VALIDITY_WINDOW: u16 = 0x0001;
 
+/// Payload of that record: version (1 byte), locktime (4), expiration height (4).
+pub const VALIDITY_EXTENSION_PAYLOAD_LEN: usize = 9;
+
 /// `chain_id` of the beacon chain.
 pub const BEACON_CHAIN_ID: u16 = 0;
 
