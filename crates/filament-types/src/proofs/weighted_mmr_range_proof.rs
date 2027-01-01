@@ -12,7 +12,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::weighted_hash::{
-    bag_peaks_weighted, hash_pair_weighted, rbits_add, rbits_to_u128_approx, WeightedHash,
+    bag_peaks_weighted, bag_peaks_weighted_u128, hash_pair_weighted, rbits_add, rbits_to_u128_approx, WeightedHash,
 };
 use crate::genesis::BeaconGenesisConfig;
 use super::mmr_peaks::peak_descriptors;
@@ -119,10 +119,21 @@ impl WeightedMMRRangeProof {
 
         // Step 3: the claimed peaks bag to the claimed root.
         let anchor = WeightedHash::from_anchor(&genesis_anchor);
-        if bag_peaks_weighted(&self.peaks, anchor) != self.root {
-            return Err("the peaks do not bag to the claimed root".into());
+        // The node's MMR root is the canonical one: its rBits field is the exact sum of the peaks'
+        // weights. The cascaded bag differs in that field whenever the sum is inexact, so accept
+        // either; the 28 hash bytes are what bind the peaks.
+        let cascaded = bag_peaks_weighted(&self.peaks, anchor);
+        let canonical = bag_peaks_weighted_u128(&self.peaks, anchor).0;
+        if cascaded == self.root || canonical == self.root {
+            Ok(())
+        } else if cascaded.hash_bytes() == self.root.hash_bytes() {
+            Err(format!(
+                "peaks bag to the root's hash but not its rBits (root {:#010x}, cascaded {:#010x}, canonical {:#010x})",
+                self.root.rbits(), cascaded.rbits(), canonical.rbits()
+            ))
+        } else {
+            Err("peaks do not bag to the root (anchor or a peak differs)".into())
         }
-        Ok(())
     }
 
     pub fn verify(&self) -> bool {
@@ -318,5 +329,37 @@ mod positional_verify_tests {
         proof.start = 4;
         proof.end = 5; // leaf 4 sits under the height-1 peak and needs one sibling
         assert!(!proof.verify());
+    }
+
+    /// Peaks whose weights do not add up exactly: a node's root carries the exact sum, a one-by-one
+    /// bag another value in the same field. Both are accepted, any other weight is refused.
+    #[test]
+    fn a_root_with_the_exact_weight_sum_is_accepted() {
+        use crate::genesis::BeaconGenesisConfig;
+        use crate::weighted_hash::{bag_peaks_weighted, bag_peaks_weighted_u128, WeightedHash};
+        let anchor_bytes = BeaconGenesisConfig::devnet().bitcoin_anchor_hash;
+        let anchor = WeightedHash::from_anchor(&anchor_bytes);
+        let t = tree(15);
+        let mut range = t.range(14, 15);
+        let mut batch = t.batch(&[14]);
+        // Leaf 14 is a peak of its own. Give the other peaks weights that round when added one by one.
+        for (i, r) in [0x0500_ffffu32, 0x0400_fff1, 0x0300_ff01].into_iter().enumerate() {
+            range.peaks[i] = WeightedHash::from_parts(range.peaks[i].hash_bytes(), r);
+        }
+        batch.peaks = range.peaks.clone();
+        let cascaded = bag_peaks_weighted(&range.peaks, anchor);
+        let canonical = bag_peaks_weighted_u128(&range.peaks, anchor).0;
+        assert_ne!(cascaded, canonical, "the weights must be inexact for this test to mean anything");
+        for root in [cascaded, canonical] {
+            range.root = root;
+            batch.root = root;
+            assert_eq!(range.check_with_anchor(anchor_bytes), Ok(()));
+            assert!(batch.verify_with_anchor(anchor_bytes));
+        }
+        let wrong = WeightedHash::from_parts(canonical.hash_bytes(), canonical.rbits() ^ 0x0001_0000);
+        range.root = wrong;
+        batch.root = wrong;
+        assert!(range.check_with_anchor(anchor_bytes).is_err());
+        assert!(!batch.verify_with_anchor(anchor_bytes));
     }
 }

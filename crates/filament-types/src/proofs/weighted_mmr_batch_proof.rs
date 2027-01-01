@@ -13,7 +13,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::weighted_hash::{bag_peaks_weighted, hash_pair_weighted, WeightedHash};
+use crate::weighted_hash::{bag_peaks_weighted, bag_peaks_weighted_u128, hash_pair_weighted, WeightedHash};
 use crate::genesis::BeaconGenesisConfig;
 use super::mmr_peaks::peak_descriptors;
 
@@ -99,7 +99,9 @@ impl WeightedMMRBatchProof {
         }
 
         let anchor = WeightedHash::from_anchor(&genesis_anchor);
+        // Canonical (exact rBits sum) or cascaded: see `WeightedMMRRangeProof::check_with_anchor`.
         bag_peaks_weighted(&self.peaks, anchor) == self.root
+            || bag_peaks_weighted_u128(&self.peaks, anchor).0 == self.root
     }
 
     pub fn verify(&self) -> bool {
